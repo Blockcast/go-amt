@@ -88,6 +88,9 @@ func ListenMulticastUDP4(network string, ifi *net.Interface, saddr netip.Addr, g
 		}
 	}
 
+	// ECN: ask for the TOS byte as an IP_TOS cmsg; best effort, counted by ECNControlMessageLen.
+	_ = syscall.SetsockoptInt(sock, syscall.IPPROTO_IP, syscall.IP_RECVTOS, 1)
+
 	// Bind the group, not 0.0.0.0. With IP_MULTICAST_ALL cleared, UDP early
 	// demux finds the one socket whose filter admits the group, and since
 	// Linux 6.9 marks it prefetched (sock_pfree), so inet_steal_sock re-picks

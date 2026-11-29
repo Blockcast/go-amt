@@ -6,6 +6,7 @@ import (
 	"go/token"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"golang.org/x/net/ipv4"
@@ -366,5 +367,11 @@ func TestRawSockoptsAreAllClassified(t *testing.T) {
 	if seen == 0 {
 		t.Fatal("no Setsockopt* call found in any non-test file of this package; " +
 			"either the raw socket options moved or this guard is inspecting nothing")
+	}
+}
+
+func TestECNControlMessageLenMatchesTheABI(t *testing.T) {
+	if got := syscall.CmsgSpace(1); got != ECNControlMessageLen {
+		t.Fatalf("CmsgSpace(1)=%d, ECNControlMessageLen=%d", got, ECNControlMessageLen)
 	}
 }

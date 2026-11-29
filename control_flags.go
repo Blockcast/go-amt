@@ -30,7 +30,7 @@ import (
 // otherwise be pushed straight back to a local copy.
 const (
 	ControlFlags4 ipv4.ControlFlags = ipv4.FlagDst | ipv4.FlagInterface | ipv4.FlagTTL
-	ControlFlags6 ipv6.ControlFlags = ipv6.FlagDst | ipv6.FlagInterface | ipv6.FlagHopLimit
+	ControlFlags6 ipv6.ControlFlags = ipv6.FlagDst | ipv6.FlagInterface | ipv6.FlagHopLimit | ipv6.FlagTrafficClass
 )
 
 // TimestampControlMessageLen is the OOB space the one timestamp control message
@@ -79,6 +79,11 @@ const TimestampControlMessageLen = 32
 // unix.CmsgSpace instead of trusting the literal.
 const GROControlMessageLen = 24
 
+// ECNControlMessageLen is the OOB space the raw IP_TOS cmsg (IP_RECVTOS, set on
+// linux v4 sockets) occupies: a 1-byte payload, CmsgSpace(1) = 24 on a 64-bit ABI.
+// v6 gets its traffic class via ControlFlags6, so only the v4 arm needs this term.
+const ECNControlMessageLen = 24
+
 // ControlMessageOOBLen returns the per-slot OOB buffer length a ReadBatch
 // caller must allocate to receive everything a socket opened by this package
 // can emit.
@@ -112,6 +117,6 @@ const GROControlMessageLen = 24
 func ControlMessageOOBLen() int { return controlMessageOOBLen }
 
 var controlMessageOOBLen = max(
-	len(ipv4.NewControlMessage(ControlFlags4)),
+	len(ipv4.NewControlMessage(ControlFlags4))+ECNControlMessageLen,
 	len(ipv6.NewControlMessage(ControlFlags6)),
 ) + TimestampControlMessageLen + GROControlMessageLen
