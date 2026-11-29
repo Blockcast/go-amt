@@ -282,6 +282,9 @@ var sockoptsCoveredByGROLen = map[string]bool{
 	"UDP_GRO": true,
 }
 
+// sockoptsCoveredByECNLen: IP_RECVTOS emits an IP_TOS cmsg (CmsgSpace(1)).
+var sockoptsCoveredByECNLen = map[string]bool{"IP_RECVTOS": true}
+
 // sockbufOptParams are the parameter names sockbuf_*.go uses to plumb
 // SO_RCVBUF/SO_RCVBUFFORCE through to setsockopt. They are accepted by name,
 // and only in those files, because the option value is not visible at the call
@@ -352,7 +355,7 @@ func TestRawSockoptsAreAllClassified(t *testing.T) {
 				return true
 			}
 			switch {
-			case sockoptsWithoutCmsg[name], timestampSockoptsCoveredBy32[name], sockoptsCoveredByGROLen[name]:
+			case sockoptsWithoutCmsg[name], timestampSockoptsCoveredBy32[name], sockoptsCoveredByGROLen[name], sockoptsCoveredByECNLen[name]:
 			case sockbufOptParams[name] && strings.HasPrefix(path, "sockbuf_"):
 			default:
 				t.Errorf("%s sets socket option %q, which is not classified against "+
