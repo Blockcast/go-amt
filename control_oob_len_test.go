@@ -278,7 +278,8 @@ var sockoptsWithoutCmsg = map[string]bool{
 // anything in a RECEIVE buffer. If it is ever set as a socket option it needs
 // classifying on its own merits rather than inheriting this entry.
 var sockoptsCoveredByECNLen = map[string]bool{
-	"IP_RECVTOS": true, // IP_TOS cmsg, ECNControlMessageLen
+	"IP_RECVTOS":      true, // IP_TOS cmsg, ECNControlMessageLen
+	"IPV6_RECVTCLASS": true, // IPV6_TCLASS cmsg (CmsgSpace(4)=24); relay socket reads use their own 128-byte OOB
 }
 
 var sockoptsCoveredByGROLen = map[string]bool{
