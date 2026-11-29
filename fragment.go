@@ -56,6 +56,9 @@ type datagram struct {
 	src, dst     netip.Addr
 	sport, dport uint16
 	payload      []byte // aliases the read buffer unless it was reassembled
+	// ecn is the inner header's ECN field. shortcut: a reassembled datagram
+	// carries the completing fragment's, not RFC 3168's any-CE rule.
+	ecn ECN
 }
 
 // fragKey is RFC 791's reassembly key less the protocol: only UDP is
@@ -139,7 +142,7 @@ func (d *decapsulator) decap(ip []byte, now time.Time) (datagram, bool) {
 		}
 		d.reassembled.Add(1)
 	}
-	return d.udp(src, dst, payload)
+	return d.udp(src, dst, payload, innerECN(ip))
 }
 
 // decap6 parses ip, an inner IPv6 packet. Only UDP straight after the fixed
@@ -159,12 +162,12 @@ func (d *decapsulator) decap6(ip []byte) (datagram, bool) {
 		d.unsupported.Add(1)
 		return datagram{}, false
 	}
-	return d.udp(netip.AddrFrom16([16]byte(ip[8:24])), netip.AddrFrom16([16]byte(ip[24:40])), ip[40:total])
+	return d.udp(netip.AddrFrom16([16]byte(ip[8:24])), netip.AddrFrom16([16]byte(ip[24:40])), ip[40:total], innerECN(ip))
 }
 
 // udp returns the datagram in payload, a whole UDP header and data from src
 // to dst.
-func (d *decapsulator) udp(src, dst netip.Addr, payload []byte) (datagram, bool) {
+func (d *decapsulator) udp(src, dst netip.Addr, payload []byte, ecn ECN) (datagram, bool) {
 	if len(payload) < 8 {
 		d.truncated.Add(1)
 		return datagram{}, false
@@ -179,6 +182,7 @@ func (d *decapsulator) udp(src, dst netip.Addr, payload []byte) (datagram, bool)
 		sport:   binary.BigEndian.Uint16(payload[0:2]),
 		dport:   binary.BigEndian.Uint16(payload[2:4]),
 		payload: payload[8:ulen],
+		ecn:     ecn,
 	}, true
 }
 

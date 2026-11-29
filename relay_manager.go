@@ -102,12 +102,20 @@ type DataPacket struct {
 	Data      []byte
 	Source    net.Addr
 	Timestamp time.Time
+	// ECN is the RFC 6040 decapsulated ECN field. ECNOK is false when the
+	// field is unknown, which a caller must not read as Not-ECT.
+	ECN   ECN
+	ECNOK bool
 }
 
 // SubscriptionCallbacks defines callbacks for subscription events
 type SubscriptionCallbacks struct {
 	// OnPacket is called when data is received for this subscription
 	OnPacket func(data []byte, src net.Addr) error
+
+	// OnPacketECN, when set, is called in place of OnPacket and also gets the
+	// RFC 6040 decapsulated ECN field. ecnOK false means unknown, not Not-ECT.
+	OnPacketECN func(data []byte, src net.Addr, ecn ECN, ecnOK bool) error
 
 	// OnStateChange is called when subscription state changes
 	OnStateChange func(old, new SubscriptionState)
@@ -277,6 +285,11 @@ type RelayManagerConfig struct {
 
 	// KeepaliveInterval is the interval for sending keepalive requests
 	KeepaliveInterval time.Duration
+
+	// RequestECN sets the AMT E flag on Requests (RFC 9601 section 6.1.4), so a
+	// relay that understands it carries ECN through the tunnel. Off by default:
+	// a caller that sets nothing gets the Requests it always sent (BLO-58854, E8).
+	RequestECN bool
 
 	// TransportFactory, when non-nil, constructs the Transport in place of
 	// CreatePlatformTransport. Production callers leave it nil; it exists so a
@@ -934,7 +947,7 @@ func (rm *RelayManager) performHandshake() error {
 			rm.transport.AdoptAdvertisedRelay(buffer[:n])
 
 			// Send request
-			request, err := rm.protocol.CreateRequestMessage(false)
+			request, err := rm.createRequest()
 			if err != nil {
 				return fmt.Errorf("failed to create request: %w", err)
 			}
@@ -1182,7 +1195,7 @@ func (rm *RelayManager) readLoop(ctx context.Context, generation uint64) {
 				continue
 			}
 			rm.transport.AdoptAdvertisedRelay(buffer[:n])
-			request, err := rm.protocol.CreateRequestMessage(false)
+			request, err := rm.createRequest()
 			if err != nil {
 				continue
 			}
@@ -1231,15 +1244,20 @@ func (rm *RelayManager) routeDataToSubscription(data []byte) {
 	sub.lastPacketTime.Store(time.Now())
 
 	// Send to callback or channel
-	if sub.cb().OnPacket != nil {
+	cb := sub.cb()
+	if cb.OnPacket != nil || cb.OnPacketECN != nil {
 		srcUDP := &net.UDPAddr{
 			IP:   srcIP,
 			Port: srcPort,
 		}
-		if err := sub.cb().OnPacket(payloadData, srcUDP); err != nil {
-			if sub.cb().OnError != nil {
-				sub.cb().OnError(err)
-			}
+		var err error
+		if cb.OnPacketECN != nil {
+			err = cb.OnPacketECN(payloadData, srcUDP, d.ecn, true)
+		} else {
+			err = cb.OnPacket(payloadData, srcUDP)
+		}
+		if err != nil && cb.OnError != nil {
+			cb.OnError(err)
 		}
 	}
 
@@ -1248,6 +1266,8 @@ func (rm *RelayManager) routeDataToSubscription(data []byte) {
 		Data:      payloadData,
 		Source:    &net.UDPAddr{IP: srcIP, Port: srcPort},
 		Timestamp: time.Now(),
+		ECN:       d.ecn,
+		ECNOK:     true,
 	})
 }
 
@@ -1277,7 +1297,7 @@ func (rm *RelayManager) keepaliveLoop(ctx context.Context, generation uint64) {
 				return
 			} else {
 				// Send keepalive request
-				request, err := rm.protocol.CreateRequestMessage(false)
+				request, err := rm.createRequest()
 				if err != nil {
 					continue
 				}
@@ -1431,4 +1451,13 @@ func CloseRelayManager(relayAddr net.UDPAddr) error {
 		return nil
 	}
 	return rm.Close()
+}
+
+// createRequest builds a Request, with the E flag when the config asks for it.
+func (rm *RelayManager) createRequest() ([]byte, error) {
+	req, err := rm.protocol.CreateRequestMessage(false)
+	if err == nil && rm.config.RequestECN {
+		req = requestECN(req)
+	}
+	return req, err
 }

@@ -270,7 +270,7 @@ func (mc *ManagedConn) Open() error {
 	}
 
 	sub, err := rm.Subscribe(key, SubscriptionCallbacks{
-		OnPacket: func(data []byte, src net.Addr) error {
+		OnPacketECN: func(data []byte, src net.Addr, ecn ECN, ecnOK bool) error {
 			select {
 			case <-done:
 				return nil
@@ -278,6 +278,8 @@ func (mc *ManagedConn) Open() error {
 				Data:      data,
 				Source:    src,
 				Timestamp: time.Now(),
+				ECN:       ecn,
+				ECNOK:     ecnOK,
 			}:
 			default:
 				// Buffer full, drop packet
@@ -570,6 +572,7 @@ func (mc *ManagedConn) ReadBatch(ms []ipv4.Message, flags int) (int, error) {
 			}
 			ms[i].N = copy(ms[i].Buffers[0], pkt.Data)
 			ms[i].Addr = pkt.Source
+			putPacketECN(&ms[i], pkt)
 			count++
 		default:
 			// No more packets available
@@ -586,6 +589,7 @@ func (mc *ManagedConn) ReadBatch(ms []ipv4.Message, flags int) (int, error) {
 				}
 				ms[i].N = copy(ms[i].Buffers[0], pkt.Data)
 				ms[i].Addr = pkt.Source
+				putPacketECN(&ms[i], pkt)
 				count++
 			}
 			return count, nil

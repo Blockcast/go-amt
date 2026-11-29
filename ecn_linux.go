@@ -4,7 +4,9 @@ package amt
 
 import (
 	"encoding/binary"
+	"golang.org/x/net/ipv4"
 	"syscall"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
@@ -32,4 +34,27 @@ func ParseECN(oob []byte) (ecn ECN, ok bool) {
 		}
 	}
 	return 0, false
+}
+
+// putECN writes an IPv4 IP_TOS control message carrying e into oob, the same
+// message the native socket delivers, so one ParseECN reads both paths. It
+// returns the bytes used, or 0 when oob has no room.
+func putECN(oob []byte, e ECN) int {
+	if len(oob) < ECNControlMessageLen {
+		return 0
+	}
+	h := (*syscall.Cmsghdr)(unsafe.Pointer(&oob[0]))
+	h.Level, h.Type = unix.IPPROTO_IP, unix.IP_TOS
+	h.SetLen(syscall.CmsgLen(1))
+	oob[syscall.CmsgLen(0)] = byte(e)
+	return syscall.CmsgSpace(1)
+}
+
+// putPacketECN fills a tunnel-read message's OOB with pkt's ECN, or leaves NN 0
+// ("unavailable") when it is unknown or there is no room.
+func putPacketECN(msg *ipv4.Message, pkt *DataPacket) {
+	msg.NN = 0
+	if pkt.ECNOK {
+		msg.NN = putECN(msg.OOB, pkt.ECN)
+	}
 }
