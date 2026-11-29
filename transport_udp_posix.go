@@ -23,6 +23,7 @@ func openUDPConn(cfg TransportConfig) (net.PacketConn, error) {
 	if cfg.EnableTimestamp {
 		_ = syscall.SetsockoptInt(sock, syscall.SOL_SOCKET, syscall.SO_TIMESTAMP, 1)
 	}
+	enableOuterECN(sock, family == syscall.AF_INET6)
 	if err := applyForcedBuffers(sock, cfg.RcvBufBytes, cfg.SndBufBytes); err != nil {
 		_ = syscall.Close(sock)
 		return nil, err

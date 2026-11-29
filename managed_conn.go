@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	m "github.com/blockcast/go-amt/messages"
@@ -49,6 +50,10 @@ type ManagedConn struct {
 	// deciding the delivery path (BLO-28640).
 	Mode AMTMode
 
+	// RequestECN sets the AMT E flag on tunnel requests and applies RFC 6040
+	// decapsulation to tunnelled datagrams (off by default; see RelayManagerConfig).
+	RequestECN bool
+
 	// DRIAD discovery configuration (RFC 8777)
 	// When EnableDRIAD is true and RelayAddr is empty, discovers relay via DNS
 	EnableDRIAD bool
@@ -57,6 +62,7 @@ type ManagedConn struct {
 	// Internal state
 	rm         *RelayManager
 	sub        *Subscription
+	subID      uint64 // this connection's holder id on sub
 	readBuffer chan *DataPacket
 	done       chan struct{}
 	mu         sync.RWMutex
@@ -213,7 +219,49 @@ func (mc *ManagedConn) Open() error {
 	// can observe a connection that claims to be tunnelling before it has a
 	// subscription to tunnel through.
 
-	// Build transport config
+	// Re-check before the expensive relay work. Close cannot interrupt the probe
+	// above, but there is no reason to run a full AMT handshake against a
+	// connection the caller has already closed just to unsubscribe from it again
+	// at the commit point below.
+	mc.mu.RLock()
+	closedDuringProbe := mc.closed
+	mc.mu.RUnlock()
+	if closedDuringProbe {
+		return fmt.Errorf("connection closed while opening")
+	}
+
+	rm, sub, subID, err := mc.subscribeRelay(done, readBuffer, relayHandshakeTimeout, useDRIAD, nil)
+	if err != nil {
+		return err
+	}
+
+	mc.mu.Lock()
+	if mc.closed {
+		// Close ran during the handshake, so it saw a nil sub and could not have
+		// unsubscribed this one. Undo it here rather than leaving the relay
+		// manager holding a subscription for a closed connection.
+		mc.mu.Unlock()
+		if unsubErr := rm.UnsubscribeHolder(sub.Key(), subID); unsubErr != nil {
+			return fmt.Errorf("connection closed while opening, and unsubscribing failed: %w", unsubErr)
+		}
+		return fmt.Errorf("connection closed while opening")
+	}
+	mc.usingTunnel = true
+	mc.rm = rm
+	mc.sub = sub
+	mc.subID = subID
+	mc.mu.Unlock()
+
+	return nil
+}
+
+// subscribeRelay builds the relay manager config, gets the shared RelayManager
+// and subscribes this connection's (S,G,port) on it. Open and MoveToTunnel share
+// it. gate, when non-nil, is asked about every datagram and drops it on false;
+// MoveToTunnel uses it to keep a standby tunnel from queueing duplicates of what
+// the native socket is still delivering.
+func (mc *ManagedConn) subscribeRelay(done chan struct{}, readBuffer chan *DataPacket,
+	relayHandshakeTimeout time.Duration, useDRIAD bool, gate func() bool) (*RelayManager, *Subscription, uint64, error) {
 	transportCfg := TransportConfig{
 		RelayAddr:       mc.RelayAddr,
 		Timeout:         gatewayOpenTimeout(relayHandshakeTimeout),
@@ -226,51 +274,31 @@ func (mc *ManagedConn) Open() error {
 		transportCfg.MTU = mc.IFace.MTU
 	}
 
-	// Get or create RelayManager for this relay
 	var config RelayManagerConfig
 	if useDRIAD {
-		// Use DRIAD discovery
 		config = DefaultRelayManagerConfigWithDRIAD(mc.SrcAddr)
 		config.DNSServers = mc.DNSServers
 	} else {
 		config = DefaultRelayManagerConfig(mc.RelayAddr)
 	}
 	config.TransportConfig = transportCfg
-
-	// Re-check before the expensive relay work. Close cannot interrupt the probe
-	// above, but there is no reason to run a full AMT handshake against a
-	// connection the caller has already closed just to unsubscribe from it again
-	// at the commit point below.
-	mc.mu.RLock()
-	closedDuringProbe := mc.closed
-	mc.mu.RUnlock()
-	if closedDuringProbe {
-		return fmt.Errorf("connection closed while opening")
-	}
+	config.RequestECN = mc.RequestECN
 
 	// For DRIAD, use source address as registry key since relay is unknown
 	registryKey := mc.RelayAddr
 	if useDRIAD {
-		// Use a placeholder key based on source address for DRIAD
-		registryKey = net.UDPAddr{
-			IP:   mc.SrcAddr.AsSlice(),
-			Port: m.DefaultPort,
-		}
+		registryKey = net.UDPAddr{IP: mc.SrcAddr.AsSlice(), Port: m.DefaultPort}
 	}
 
 	rm, err := GetOrCreateRelayManager(registryKey, &config)
 	if err != nil {
-		return fmt.Errorf("failed to get relay manager: %w", err)
+		return nil, nil, 0, fmt.Errorf("failed to get relay manager: %w", err)
 	}
-	// Create subscription
-	key := SubscriptionKey{
-		Source: mc.SrcAddr,
-		Group:  mc.GroupAddr,
-		Port:   mc.GroupPort,
-	}
-
-	sub, err := rm.Subscribe(key, SubscriptionCallbacks{
-		OnPacket: func(data []byte, src net.Addr) error {
+	sub, id, err := rm.SubscribeHolder(SubscriptionKey{Source: mc.SrcAddr, Group: mc.GroupAddr, Port: mc.GroupPort}, SubscriptionCallbacks{
+		OnPacketECN: func(data []byte, src net.Addr, ecn ECN, ecnOK bool) error {
+			if gate != nil && !gate() {
+				return nil
+			}
 			select {
 			case <-done:
 				return nil
@@ -278,40 +306,108 @@ func (mc *ManagedConn) Open() error {
 				Data:      data,
 				Source:    src,
 				Timestamp: time.Now(),
+				ECN:       ecn,
+				ECNOK:     ecnOK,
 			}:
 			default:
 				// Buffer full, drop packet
 			}
 			return nil
 		},
-		OnStateChange: func(old, new SubscriptionState) {
-			// Could log state changes here
-		},
-		OnError: func(err error) {
-			// Could log errors here
-		},
+		OnStateChange: func(old, new SubscriptionState) {},
+		OnError:       func(err error) {},
 	})
 	if err != nil {
-		return fmt.Errorf("failed to subscribe: %w", err)
+		return nil, nil, 0, fmt.Errorf("failed to subscribe: %w", err)
+	}
+	return rm, sub, id, nil
+}
+
+// MoveToTunnel moves an open native connection to an AMT tunnel without closing
+// it (ALIGN-1). It starts a tunnel beside the native join, and when the tunnel
+// delivers its first datagram it switches delivery to the tunnel and releases the
+// native join; readers blocked on the native socket are woken and continue on
+// the tunnel. If no datagram arrives within timeout, the tunnel is dropped and
+// the connection stays on native. The caller decides when to call it and passes
+// the first-data timeout from the policy table; go-amt keeps no default (a
+// non-positive timeout is an error). Needs RelayAddr or EnableDRIAD. Calling it on
+// a connection already on the tunnel returns nil.
+//
+// shortcut: the first tunnel datagram is queued while native may still be
+// delivering, so one datagram can arrive twice. ROUTE objects tolerate that;
+// upgrade to a sequence check if a caller does not.
+func (mc *ManagedConn) MoveToTunnel(timeout time.Duration) error {
+	if timeout <= 0 {
+		return fmt.Errorf("MoveToTunnel needs a positive first-data timeout")
+	}
+	mc.waitOpen()
+	mc.openMu.Lock()
+	defer mc.openMu.Unlock()
+
+	mc.mu.RLock()
+	closed, tunnel, native := mc.closed, mc.usingTunnel, mc.native()
+	done, readBuffer := mc.done, mc.readBuffer
+	mc.mu.RUnlock()
+	switch {
+	case closed:
+		return fmt.Errorf("connection closed")
+	case tunnel:
+		return nil
+	case native == nil:
+		return fmt.Errorf("connection is not open")
+	case len(mc.RelayAddr.IP) == 0 && !mc.EnableDRIAD:
+		return fmt.Errorf("no AMT relay configured to move to")
+	}
+
+	first := make(chan struct{})
+	var live atomic.Bool
+	var once sync.Once
+	gate := func() bool {
+		isFirst := false
+		once.Do(func() { isFirst = true; close(first) })
+		return isFirst || live.Load()
+	}
+	_, relayHandshakeTimeout := resolveTimeouts(mc.Timeout, mc.ProbeWindow, mc.RelayHandshakeTimeout)
+	rm, sub, subID, err := mc.subscribeRelay(done, readBuffer, relayHandshakeTimeout, mc.EnableDRIAD && len(mc.RelayAddr.IP) == 0, gate)
+	if err != nil {
+		return err
+	}
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-first:
+	case <-done:
+		_ = rm.UnsubscribeHolder(sub.Key(), subID)
+		return fmt.Errorf("connection closed while moving")
+	case <-timer.C:
+		_ = rm.UnsubscribeHolder(sub.Key(), subID)
+		return fmt.Errorf("no AMT data within %s, staying on native", timeout)
 	}
 
 	mc.mu.Lock()
 	if mc.closed {
-		// Close ran during the handshake, so it saw a nil sub and could not have
-		// unsubscribed this one. Undo it here rather than leaving the relay
-		// manager holding a subscription for a closed connection.
 		mc.mu.Unlock()
-		if unsubErr := rm.Unsubscribe(sub.Key()); unsubErr != nil {
-			return fmt.Errorf("connection closed while opening, and unsubscribing failed: %w", unsubErr)
-		}
-		return fmt.Errorf("connection closed while opening")
+		_ = rm.UnsubscribeHolder(sub.Key(), subID)
+		return fmt.Errorf("connection closed while moving")
 	}
 	mc.usingTunnel = true
 	mc.rm = rm
 	mc.sub = sub
+	mc.subID = subID
 	mc.mu.Unlock()
+	live.Store(true)
+	// Closing the socket releases the native join and wakes any reader parked on
+	// it; that reader sees usingTunnel and retries on the tunnel.
+	return native.Close()
+}
 
-	return nil
+// movedToTunnel reports whether the connection switched to the tunnel, which is
+// what a native read error means when it is true.
+func (mc *ManagedConn) movedToTunnel() bool {
+	mc.mu.RLock()
+	defer mc.mu.RUnlock()
+	return mc.usingTunnel
 }
 
 // IsUsingTunnel returns true if the connection is using AMT tunneling
@@ -403,10 +499,16 @@ func (mc *ManagedConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 
 	if !usingTunnel && nativeConn6 != nil {
 		n, _, src, err := nativeConn6.ReadFrom(p)
+		if err != nil && mc.movedToTunnel() {
+			return mc.ReadFrom(p)
+		}
 		return n, src, err
 	}
 	if !usingTunnel && nativeConn != nil {
 		n, _, src, err := nativeConn.ReadFrom(p)
+		if err != nil && mc.movedToTunnel() {
+			return mc.ReadFrom(p)
+		}
 		return n, src, err
 	}
 	if len(p) == 0 {
@@ -455,10 +557,17 @@ func (mc *ManagedConn) ReadFromWithControlMessage(buf []byte) (n int, cm *ipv4.C
 
 	if !usingTunnel && nativeConn6 != nil {
 		n, _, src, err = nativeConn6.ReadFrom(buf)
+		if err != nil && mc.movedToTunnel() {
+			return mc.ReadFromWithControlMessage(buf)
+		}
 		return n, nil, src, err
 	}
 	if !usingTunnel && nativeConn != nil {
-		return nativeConn.ReadFrom(buf)
+		n, cm, src, err = nativeConn.ReadFrom(buf)
+		if err != nil && mc.movedToTunnel() {
+			return mc.ReadFromWithControlMessage(buf)
+		}
+		return n, cm, src, err
 	}
 	if len(buf) == 0 {
 		return 0, nil, nil, nil
@@ -530,10 +639,18 @@ func (mc *ManagedConn) ReadBatch(ms []ipv4.Message, flags int) (int, error) {
 
 	if !usingTunnel && nativeConn6 != nil {
 		// ipv6.Message and ipv4.Message are both aliases for socket.Message.
-		return nativeConn6.ReadBatch(ms, flags)
+		n, err := nativeConn6.ReadBatch(ms, flags)
+		if err != nil && mc.movedToTunnel() {
+			return mc.ReadBatch(ms, flags)
+		}
+		return n, err
 	}
 	if !usingTunnel && nativeConn != nil {
-		return nativeConn.ReadBatch(ms, flags)
+		n, err := nativeConn.ReadBatch(ms, flags)
+		if err != nil && mc.movedToTunnel() {
+			return mc.ReadBatch(ms, flags)
+		}
+		return n, err
 	}
 
 	// Read from subscription channel.
@@ -570,6 +687,7 @@ func (mc *ManagedConn) ReadBatch(ms []ipv4.Message, flags int) (int, error) {
 			}
 			ms[i].N = copy(ms[i].Buffers[0], pkt.Data)
 			ms[i].Addr = pkt.Source
+			putPacketECN(&ms[i], pkt)
 			count++
 		default:
 			// No more packets available
@@ -586,6 +704,7 @@ func (mc *ManagedConn) ReadBatch(ms []ipv4.Message, flags int) (int, error) {
 				}
 				ms[i].N = copy(ms[i].Buffers[0], pkt.Data)
 				ms[i].Addr = pkt.Source
+				putPacketECN(&ms[i], pkt)
 				count++
 			}
 			return count, nil
@@ -671,6 +790,7 @@ func (mc *ManagedConn) Close() error {
 	native := mc.native()
 	rm := mc.rm
 	sub := mc.sub
+	subID := mc.subID
 	mc.mu.Unlock()
 
 	if native != nil {
@@ -679,7 +799,7 @@ func (mc *ManagedConn) Close() error {
 
 	// Unsubscribe from RelayManager
 	if rm != nil && sub != nil {
-		return rm.Unsubscribe(sub.Key())
+		return rm.UnsubscribeHolder(sub.Key(), subID)
 	}
 
 	return nil
