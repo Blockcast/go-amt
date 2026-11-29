@@ -121,7 +121,14 @@ type Subscription struct {
 	key       SubscriptionKey
 	state     atomic.Value // SubscriptionState
 	callbacks SubscriptionCallbacks
-	dataChan  chan *DataPacket
+	// holderMu guards callbacks and spare. holders counts Subscribe calls on
+	// this key not yet matched by an Unsubscribe (BLO-58854, E11): the first
+	// holder's callbacks are the one delivery target, later ones wait in spare
+	// and take over, in order, as holders close.
+	holderMu sync.Mutex
+	holders  int
+	spare    []SubscriptionCallbacks
+	dataChan chan *DataPacket
 	// dataMu orders sends on dataChan against its close. The read loop sends
 	// under the read lock and skips once dataClosed is set; Unsubscribe and
 	// Close close the channel once, under the write lock. Without it a teardown
@@ -138,6 +145,35 @@ type Subscription struct {
 	packetsReceived atomic.Uint64
 	bytesReceived   atomic.Uint64
 	lastPacketTime  atomic.Time
+}
+
+func (s *Subscription) cb() SubscriptionCallbacks {
+	s.holderMu.Lock()
+	defer s.holderMu.Unlock()
+	return s.callbacks
+}
+
+// addHolder registers another holder of the key and queues its callbacks.
+func (s *Subscription) addHolder(c SubscriptionCallbacks) {
+	s.holderMu.Lock()
+	s.holders++
+	s.spare = append(s.spare, c)
+	s.holderMu.Unlock()
+}
+
+// dropHolder reports whether holders remain. shortcut: Unsubscribe carries no
+// holder identity, so the next queued holder takes over on every close, even
+// when it was a queued one that closed; upgrade when callers get a handle.
+func (s *Subscription) dropHolder() bool {
+	s.holderMu.Lock()
+	defer s.holderMu.Unlock()
+	if s.holders <= 1 {
+		s.holders = 0
+		return false
+	}
+	s.holders--
+	s.callbacks, s.spare = s.spare[0], s.spare[1:]
+	return true
 }
 
 // Key returns the subscription key
@@ -201,8 +237,8 @@ func (s *Subscription) closeData() {
 func (s *Subscription) setState(state SubscriptionState) {
 	old := s.State()
 	s.state.Store(state)
-	if s.callbacks.OnStateChange != nil && old != state {
-		s.callbacks.OnStateChange(old, state)
+	if s.cb().OnStateChange != nil && old != state {
+		s.cb().OnStateChange(old, state)
 	}
 }
 
@@ -566,6 +602,11 @@ func (rm *RelayManager) Subscribe(key SubscriptionKey, callbacks SubscriptionCal
 
 	// Check if already subscribed
 	if existing, ok := rm.subscriptions.Load(key); ok {
+		existing.addHolder(callbacks)
+		return existing, nil
+	}
+	if existing, ok := rm.pendingJoins.Load(key); ok {
+		existing.addHolder(callbacks)
 		return existing, nil
 	}
 
@@ -577,6 +618,7 @@ func (rm *RelayManager) Subscribe(key SubscriptionKey, callbacks SubscriptionCal
 		ctx:       ctx,
 		cancel:    cancel,
 		manager:   rm,
+		holders:   1,
 	}
 	sub.state.Store(SubscriptionStateInitializing)
 
@@ -601,6 +643,16 @@ func (rm *RelayManager) Unsubscribe(key SubscriptionKey) error {
 	// Match the normalisation Subscribe applied, or a caller passing the
 	// v4-mapped form it subscribed with would miss the stored entry.
 	key = canonicalSubscriptionKey(key)
+
+	// Another holder of the key keeps reception alive: hand it the delivery
+	// target and send no leave until the last holder closes (BLO-58854, E11).
+	if cur, ok := rm.subscriptions.Load(key); ok && cur.dropHolder() {
+		return nil
+	} else if !ok {
+		if cur, ok := rm.pendingJoins.Load(key); ok && cur.dropHolder() {
+			return nil
+		}
+	}
 
 	sub, ok := rm.subscriptions.LoadAndDelete(key)
 	if !ok {
@@ -1179,14 +1231,14 @@ func (rm *RelayManager) routeDataToSubscription(data []byte) {
 	sub.lastPacketTime.Store(time.Now())
 
 	// Send to callback or channel
-	if sub.callbacks.OnPacket != nil {
+	if sub.cb().OnPacket != nil {
 		srcUDP := &net.UDPAddr{
 			IP:   srcIP,
 			Port: srcPort,
 		}
-		if err := sub.callbacks.OnPacket(payloadData, srcUDP); err != nil {
-			if sub.callbacks.OnError != nil {
-				sub.callbacks.OnError(err)
+		if err := sub.cb().OnPacket(payloadData, srcUDP); err != nil {
+			if sub.cb().OnError != nil {
+				sub.cb().OnError(err)
 			}
 		}
 	}
@@ -1295,8 +1347,8 @@ func (rm *RelayManager) reconnectWithBackoff() {
 		rm.state.Store(RelayStateError)
 		rm.subscriptions.Range(func(key SubscriptionKey, sub *Subscription) bool {
 			sub.setState(SubscriptionStateError)
-			if sub.callbacks.OnError != nil {
-				sub.callbacks.OnError(err)
+			if sub.cb().OnError != nil {
+				sub.cb().OnError(err)
 			}
 			return true
 		})
