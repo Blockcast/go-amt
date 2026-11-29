@@ -26,6 +26,8 @@ type UDPTransport struct {
 	// Close's while the read loop adopts.
 	relayAddr atomic.Pointer[net.UDPAddr]
 	cm        *ipv4.ControlMessage
+	raw       net.PacketConn
+	outer     outerECNState
 }
 
 // NewUDPTransport creates a new UDP transport
@@ -57,6 +59,7 @@ func (t *UDPTransport) Open(ctx context.Context) error {
 	// control message is ever sent or asked for, and plain reads and writes are
 	// family-blind.
 	t.conn = ipv4.NewPacketConn(conn)
+	t.raw = conn
 
 	// Set read deadline for context cancellation
 	if deadline, ok := ctx.Deadline(); ok {
@@ -104,9 +107,16 @@ func (t *UDPTransport) Receive(buf []byte) (n int, addr net.Addr, err error) {
 			Message: "transport not open",
 		}
 	}
+	if n, addr, ok, err := receiveWithECN(t.raw, buf, &t.outer); ok {
+		return n, addr, err
+	}
 	n, _, addr, err = t.conn.ReadFrom(buf)
 	return n, addr, err
 }
+
+// OuterECN is the outer-header ECN of the datagram Receive last returned;
+// ok is false when the platform or socket cannot report it.
+func (t *UDPTransport) OuterECN() (ECN, bool) { return t.outer.get() }
 
 func (t *UDPTransport) SetReadDeadline(deadline time.Time) error {
 	if t.conn == nil {

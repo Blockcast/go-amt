@@ -355,9 +355,13 @@ type RelayManagerStats struct {
 
 // RelayManager manages a shared AMT relay connection for multiple subscriptions
 type RelayManager struct {
-	config        RelayManagerConfig
-	state         atomic.Value // RelayState
-	transport     Transport
+	config    RelayManagerConfig
+	state     atomic.Value // RelayState
+	transport Transport
+	// outerECN is the outer-header ECN of the datagram the read loop is
+	// routing; only that loop writes it.
+	outerECN      ECN
+	outerECNOK    bool
 	protocol      AMTProtocol
 	subscriptions *xsync.MapOf[SubscriptionKey, *Subscription]
 	pendingJoins  *xsync.MapOf[SubscriptionKey, *Subscription]
@@ -1175,6 +1179,7 @@ func (rm *RelayManager) readLoop(ctx context.Context, generation uint64) {
 		}
 
 		rm.lastAnyMessage.Store(time.Now())
+		rm.outerECN, rm.outerECNOK = outerECNOf(rm.transport)
 
 		msgType := m.MessageType(buffer[0] & 0x0F)
 		switch msgType {
@@ -1227,6 +1232,14 @@ func (rm *RelayManager) routeDataToSubscription(data []byte) {
 		if !ok {
 			return
 		}
+	}
+
+	if rm.config.RequestECN && rm.outerECNOK {
+		out, drop := DecapECN(rm.outerECN, d.ecn)
+		if drop {
+			return
+		}
+		d.ecn = out
 	}
 
 	if sub.State() != SubscriptionStateActive {
@@ -1460,4 +1473,13 @@ func (rm *RelayManager) createRequest() ([]byte, error) {
 		req = requestECN(req)
 	}
 	return req, err
+}
+
+// outerECNOf returns the outer ECN of the transport's last datagram, when the
+// transport can report it.
+func outerECNOf(t Transport) (ECN, bool) {
+	if o, ok := t.(interface{ OuterECN() (ECN, bool) }); ok {
+		return o.OuterECN()
+	}
+	return 0, false
 }
