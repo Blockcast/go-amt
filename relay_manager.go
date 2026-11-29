@@ -126,16 +126,14 @@ type SubscriptionCallbacks struct {
 
 // Subscription represents a single (S,G) multicast subscription
 type Subscription struct {
-	key       SubscriptionKey
-	state     atomic.Value // SubscriptionState
-	callbacks SubscriptionCallbacks
-	// holderMu guards callbacks and spare. holders counts Subscribe calls on
-	// this key not yet matched by an Unsubscribe (BLO-58854, E11): the first
-	// holder's callbacks are the one delivery target, later ones wait in spare
-	// and take over, in order, as holders close.
+	key   SubscriptionKey
+	state atomic.Value // SubscriptionState
+	// holderMu guards holders: Subscribe calls on this key not yet matched by an
+	// Unsubscribe (BLO-58854, E11). The first holder's callbacks are the one
+	// delivery target; later ones wait behind it and take over, in order, as
+	// holders close.
 	holderMu sync.Mutex
-	holders  int
-	spare    []SubscriptionCallbacks
+	holders  []holder
 	dataChan chan *DataPacket
 	// dataMu orders sends on dataChan against its close. The read loop sends
 	// under the read lock and skips once dataClosed is set; Unsubscribe and
@@ -155,33 +153,43 @@ type Subscription struct {
 	lastPacketTime  atomic.Time
 }
 
+type holder struct {
+	id uint64
+	cb SubscriptionCallbacks
+}
+
+var holderSeq atomic.Uint64
+
 func (s *Subscription) cb() SubscriptionCallbacks {
 	s.holderMu.Lock()
 	defer s.holderMu.Unlock()
-	return s.callbacks
+	if len(s.holders) == 0 {
+		return SubscriptionCallbacks{}
+	}
+	return s.holders[0].cb
 }
 
-// addHolder registers another holder of the key and queues its callbacks.
-func (s *Subscription) addHolder(c SubscriptionCallbacks) {
+// addHolder registers another holder of the key and returns its id.
+func (s *Subscription) addHolder(c SubscriptionCallbacks) uint64 {
+	id := holderSeq.Add(1)
 	s.holderMu.Lock()
-	s.holders++
-	s.spare = append(s.spare, c)
+	s.holders = append(s.holders, holder{id, c})
 	s.holderMu.Unlock()
+	return id
 }
 
-// dropHolder reports whether holders remain. shortcut: Unsubscribe carries no
-// holder identity, so the next queued holder takes over on every close, even
-// when it was a queued one that closed; upgrade when callers get a handle.
-func (s *Subscription) dropHolder() bool {
+// dropHolder removes holder id (0 means the current delivery target) and
+// reports whether holders remain. An unknown id removes nothing.
+func (s *Subscription) dropHolder(id uint64) bool {
 	s.holderMu.Lock()
 	defer s.holderMu.Unlock()
-	if s.holders <= 1 {
-		s.holders = 0
-		return false
+	for i, h := range s.holders {
+		if id == 0 && i == 0 || h.id == id {
+			s.holders = append(s.holders[:i:i], s.holders[i+1:]...)
+			break
+		}
 	}
-	s.holders--
-	s.callbacks, s.spare = s.spare[0], s.spare[1:]
-	return true
+	return len(s.holders) > 0
 }
 
 // Key returns the subscription key
@@ -355,6 +363,7 @@ type RelayManagerStats struct {
 
 // RelayManager manages a shared AMT relay connection for multiple subscriptions
 type RelayManager struct {
+	subMu     sync.Mutex // orders holder add/drop against map delete
 	config    RelayManagerConfig
 	state     atomic.Value // RelayState
 	transport Transport
@@ -599,6 +608,13 @@ func canonicalSubscriptionKey(key SubscriptionKey) SubscriptionKey {
 }
 
 func (rm *RelayManager) Subscribe(key SubscriptionKey, callbacks SubscriptionCallbacks) (*Subscription, error) {
+	sub, _, err := rm.SubscribeHolder(key, callbacks)
+	return sub, err
+}
+
+// SubscribeHolder is Subscribe that also returns this holder's id for
+// UnsubscribeHolder, so closing one holder never drops another's callbacks.
+func (rm *RelayManager) SubscribeHolder(key SubscriptionKey, callbacks SubscriptionCallbacks) (*Subscription, uint64, error) {
 	// Reject an (S,G) no report can join, synchronously. An IPv4 pair is
 	// joined with IGMPv3 and an IPv6 one with MLDv2, from the batched
 	// membership time.AfterFunc goroutine where no caller sees the error and no
@@ -606,7 +622,7 @@ func (rm *RelayManager) Subscribe(key SubscriptionKey, callbacks SubscriptionCal
 	// that mixes the families is neither.
 	key = canonicalSubscriptionKey(key)
 	if !key.Source.IsValid() || !key.Group.IsValid() || key.Source.Is4() != key.Group.Is4() {
-		return nil, fmt.Errorf("subscription source and group must be addresses of one family: (%s,%s)", key.Source, key.Group)
+		return nil, 0, fmt.Errorf("subscription source and group must be addresses of one family: (%s,%s)", key.Source, key.Group)
 	}
 
 	rm.mu.RLock()
@@ -614,29 +630,30 @@ func (rm *RelayManager) Subscribe(key SubscriptionKey, callbacks SubscriptionCal
 	rm.mu.RUnlock()
 
 	if state == RelayStateClosed || state == RelayStateError {
-		return nil, fmt.Errorf("relay manager not active: %s", state)
+		return nil, 0, fmt.Errorf("relay manager not active: %s", state)
 	}
 
-	// Check if already subscribed
+	// subMu makes the holder decision and the map change one step against
+	// UnsubscribeHolder, so a join never lands on a subscription mid-teardown.
+	rm.subMu.Lock()
+	defer rm.subMu.Unlock()
 	if existing, ok := rm.subscriptions.Load(key); ok {
-		existing.addHolder(callbacks)
-		return existing, nil
+		return existing, existing.addHolder(callbacks), nil
 	}
 	if existing, ok := rm.pendingJoins.Load(key); ok {
-		existing.addHolder(callbacks)
-		return existing, nil
+		return existing, existing.addHolder(callbacks), nil
 	}
 
 	ctx, cancel := context.WithCancel(rm.ctx)
 	sub := &Subscription{
-		key:       key,
-		callbacks: callbacks,
-		dataChan:  make(chan *DataPacket, rm.config.DataChannelSize),
-		ctx:       ctx,
-		cancel:    cancel,
-		manager:   rm,
-		holders:   1,
+		key:      key,
+		dataChan: make(chan *DataPacket, rm.config.DataChannelSize),
+		ctx:      ctx,
+		cancel:   cancel,
+		manager:  rm,
 	}
+	id := holderSeq.Add(1)
+	sub.holders = []holder{{id, callbacks}}
 	sub.state.Store(SubscriptionStateInitializing)
 
 	// Add to pending joins
@@ -645,7 +662,7 @@ func (rm *RelayManager) Subscribe(key SubscriptionKey, callbacks SubscriptionCal
 	// Schedule batched join
 	rm.scheduleBatchedJoin()
 
-	return sub, nil
+	return sub, id, nil
 }
 
 // Unsubscribe removes a subscription.
@@ -657,27 +674,39 @@ func (rm *RelayManager) Subscribe(key SubscriptionKey, callbacks SubscriptionCal
 // gone. Callers should log the error (the relay will keep forwarding until its
 // membership times out) rather than loop on it.
 func (rm *RelayManager) Unsubscribe(key SubscriptionKey) error {
+	return rm.UnsubscribeHolder(key, 0)
+}
+
+// UnsubscribeHolder removes one holder (id from SubscribeHolder; 0 is the
+// current delivery target). The subscription is torn down and the leave sent
+// only when the last holder goes.
+func (rm *RelayManager) UnsubscribeHolder(key SubscriptionKey, id uint64) error {
 	// Match the normalisation Subscribe applied, or a caller passing the
 	// v4-mapped form it subscribed with would miss the stored entry.
 	key = canonicalSubscriptionKey(key)
 
 	// Another holder of the key keeps reception alive: hand it the delivery
 	// target and send no leave until the last holder closes (BLO-58854, E11).
-	if cur, ok := rm.subscriptions.Load(key); ok && cur.dropHolder() {
-		return nil
-	} else if !ok {
-		if cur, ok := rm.pendingJoins.Load(key); ok && cur.dropHolder() {
-			return nil
-		}
-	}
-
-	sub, ok := rm.subscriptions.LoadAndDelete(key)
+	rm.subMu.Lock()
+	cur, ok := rm.subscriptions.Load(key)
 	if !ok {
-		// Also check pending
-		sub, ok = rm.pendingJoins.LoadAndDelete(key)
-		if !ok {
-			return nil // Already unsubscribed
-		}
+		cur, ok = rm.pendingJoins.Load(key)
+	}
+	if !ok {
+		rm.subMu.Unlock()
+		return nil // Already unsubscribed
+	}
+	if cur.dropHolder(id) {
+		rm.subMu.Unlock()
+		return nil
+	}
+	sub, _ := rm.subscriptions.LoadAndDelete(key)
+	if sub == nil {
+		sub, _ = rm.pendingJoins.LoadAndDelete(key)
+	}
+	rm.subMu.Unlock()
+	if sub == nil {
+		return nil
 	}
 
 	sub.setState(SubscriptionStateClosed)
@@ -1234,6 +1263,9 @@ func (rm *RelayManager) routeDataToSubscription(data []byte) {
 		}
 	}
 
+	// With the outer ECN unknown the CE-on-Not-ECT check cannot run, so the
+	// inner mark is reported as unknown rather than trusted.
+	ecnOK := !rm.config.RequestECN || rm.outerECNOK
 	if rm.config.RequestECN && rm.outerECNOK {
 		out, drop := DecapECN(rm.outerECN, d.ecn)
 		if drop {
@@ -1265,7 +1297,7 @@ func (rm *RelayManager) routeDataToSubscription(data []byte) {
 		}
 		var err error
 		if cb.OnPacketECN != nil {
-			err = cb.OnPacketECN(payloadData, srcUDP, d.ecn, true)
+			err = cb.OnPacketECN(payloadData, srcUDP, d.ecn, ecnOK)
 		} else {
 			err = cb.OnPacket(payloadData, srcUDP)
 		}
@@ -1280,7 +1312,7 @@ func (rm *RelayManager) routeDataToSubscription(data []byte) {
 		Source:    &net.UDPAddr{IP: srcIP, Port: srcPort},
 		Timestamp: time.Now(),
 		ECN:       d.ecn,
-		ECNOK:     true,
+		ECNOK:     ecnOK,
 	})
 }
 

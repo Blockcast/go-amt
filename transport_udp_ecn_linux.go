@@ -22,7 +22,10 @@ func enableOuterECN(sock int, v6 bool) {
 
 // outerECNState holds the ECN of the datagram Receive last returned. 0 is
 // unavailable; otherwise 0x80|ECN.
-type outerECNState struct{ v atomic.Uint32 }
+type outerECNState struct {
+	v   atomic.Uint32
+	oob [128]byte // scratch for the single reader; avoids a per-datagram alloc
+}
 
 func (s *outerECNState) set(e ECN, ok bool) {
 	if ok {
@@ -43,7 +46,7 @@ func receiveWithECN(conn net.PacketConn, buf []byte, st *outerECNState) (int, ne
 	if !ok {
 		return 0, nil, false, nil
 	}
-	oob := make([]byte, 128)
+	oob := st.oob[:]
 	n, oobn, _, addr, err := uc.ReadMsgUDP(buf, oob)
 	if err != nil {
 		return n, nil, true, err

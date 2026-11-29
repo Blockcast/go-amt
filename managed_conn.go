@@ -62,6 +62,7 @@ type ManagedConn struct {
 	// Internal state
 	rm         *RelayManager
 	sub        *Subscription
+	subID      uint64 // this connection's holder id on sub
 	readBuffer chan *DataPacket
 	done       chan struct{}
 	mu         sync.RWMutex
@@ -229,7 +230,7 @@ func (mc *ManagedConn) Open() error {
 		return fmt.Errorf("connection closed while opening")
 	}
 
-	rm, sub, err := mc.subscribeRelay(done, readBuffer, relayHandshakeTimeout, useDRIAD, nil)
+	rm, sub, subID, err := mc.subscribeRelay(done, readBuffer, relayHandshakeTimeout, useDRIAD, nil)
 	if err != nil {
 		return err
 	}
@@ -240,7 +241,7 @@ func (mc *ManagedConn) Open() error {
 		// unsubscribed this one. Undo it here rather than leaving the relay
 		// manager holding a subscription for a closed connection.
 		mc.mu.Unlock()
-		if unsubErr := rm.Unsubscribe(sub.Key()); unsubErr != nil {
+		if unsubErr := rm.UnsubscribeHolder(sub.Key(), subID); unsubErr != nil {
 			return fmt.Errorf("connection closed while opening, and unsubscribing failed: %w", unsubErr)
 		}
 		return fmt.Errorf("connection closed while opening")
@@ -248,6 +249,7 @@ func (mc *ManagedConn) Open() error {
 	mc.usingTunnel = true
 	mc.rm = rm
 	mc.sub = sub
+	mc.subID = subID
 	mc.mu.Unlock()
 
 	return nil
@@ -259,7 +261,7 @@ func (mc *ManagedConn) Open() error {
 // MoveToTunnel uses it to keep a standby tunnel from queueing duplicates of what
 // the native socket is still delivering.
 func (mc *ManagedConn) subscribeRelay(done chan struct{}, readBuffer chan *DataPacket,
-	relayHandshakeTimeout time.Duration, useDRIAD bool, gate func() bool) (*RelayManager, *Subscription, error) {
+	relayHandshakeTimeout time.Duration, useDRIAD bool, gate func() bool) (*RelayManager, *Subscription, uint64, error) {
 	transportCfg := TransportConfig{
 		RelayAddr:       mc.RelayAddr,
 		Timeout:         gatewayOpenTimeout(relayHandshakeTimeout),
@@ -290,9 +292,9 @@ func (mc *ManagedConn) subscribeRelay(done chan struct{}, readBuffer chan *DataP
 
 	rm, err := GetOrCreateRelayManager(registryKey, &config)
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to get relay manager: %w", err)
+		return nil, nil, 0, fmt.Errorf("failed to get relay manager: %w", err)
 	}
-	sub, err := rm.Subscribe(SubscriptionKey{Source: mc.SrcAddr, Group: mc.GroupAddr, Port: mc.GroupPort}, SubscriptionCallbacks{
+	sub, id, err := rm.SubscribeHolder(SubscriptionKey{Source: mc.SrcAddr, Group: mc.GroupAddr, Port: mc.GroupPort}, SubscriptionCallbacks{
 		OnPacketECN: func(data []byte, src net.Addr, ecn ECN, ecnOK bool) error {
 			if gate != nil && !gate() {
 				return nil
@@ -316,9 +318,9 @@ func (mc *ManagedConn) subscribeRelay(done chan struct{}, readBuffer chan *DataP
 		OnError:       func(err error) {},
 	})
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to subscribe: %w", err)
+		return nil, nil, 0, fmt.Errorf("failed to subscribe: %w", err)
 	}
-	return rm, sub, nil
+	return rm, sub, id, nil
 }
 
 // MoveToTunnel moves an open native connection to an AMT tunnel without closing
@@ -366,7 +368,7 @@ func (mc *ManagedConn) MoveToTunnel(timeout time.Duration) error {
 		return isFirst || live.Load()
 	}
 	_, relayHandshakeTimeout := resolveTimeouts(mc.Timeout, mc.ProbeWindow, mc.RelayHandshakeTimeout)
-	rm, sub, err := mc.subscribeRelay(done, readBuffer, relayHandshakeTimeout, mc.EnableDRIAD && len(mc.RelayAddr.IP) == 0, gate)
+	rm, sub, subID, err := mc.subscribeRelay(done, readBuffer, relayHandshakeTimeout, mc.EnableDRIAD && len(mc.RelayAddr.IP) == 0, gate)
 	if err != nil {
 		return err
 	}
@@ -376,22 +378,23 @@ func (mc *ManagedConn) MoveToTunnel(timeout time.Duration) error {
 	select {
 	case <-first:
 	case <-done:
-		_ = rm.Unsubscribe(sub.Key())
+		_ = rm.UnsubscribeHolder(sub.Key(), subID)
 		return fmt.Errorf("connection closed while moving")
 	case <-timer.C:
-		_ = rm.Unsubscribe(sub.Key())
+		_ = rm.UnsubscribeHolder(sub.Key(), subID)
 		return fmt.Errorf("no AMT data within %s, staying on native", timeout)
 	}
 
 	mc.mu.Lock()
 	if mc.closed {
 		mc.mu.Unlock()
-		_ = rm.Unsubscribe(sub.Key())
+		_ = rm.UnsubscribeHolder(sub.Key(), subID)
 		return fmt.Errorf("connection closed while moving")
 	}
 	mc.usingTunnel = true
 	mc.rm = rm
 	mc.sub = sub
+	mc.subID = subID
 	mc.mu.Unlock()
 	live.Store(true)
 	// Closing the socket releases the native join and wakes any reader parked on
@@ -787,6 +790,7 @@ func (mc *ManagedConn) Close() error {
 	native := mc.native()
 	rm := mc.rm
 	sub := mc.sub
+	subID := mc.subID
 	mc.mu.Unlock()
 
 	if native != nil {
@@ -795,7 +799,7 @@ func (mc *ManagedConn) Close() error {
 
 	// Unsubscribe from RelayManager
 	if rm != nil && sub != nil {
-		return rm.Unsubscribe(sub.Key())
+		return rm.UnsubscribeHolder(sub.Key(), subID)
 	}
 
 	return nil

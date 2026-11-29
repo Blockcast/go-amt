@@ -39,3 +39,23 @@ func TestTwoHoldersSurviveOneClose(t *testing.T) {
 		t.Fatal("last close must tear the subscription down")
 	}
 }
+
+// A standby holder closing by id must not disturb the current delivery target.
+func TestUnsubscribeHolderByID(t *testing.T) {
+	rm := NewRelayManager(DefaultRelayManagerConfig(net.UDPAddr{}))
+	rm.ctx = context.Background()
+	key := SubscriptionKey{Source: netip.MustParseAddr("192.0.2.1"), Group: netip.MustParseAddr("239.0.0.1"), Port: 5000}
+	var got []string
+	cb := func(n string) SubscriptionCallbacks {
+		return SubscriptionCallbacks{OnPacket: func([]byte, net.Addr) error { got = append(got, n); return nil }}
+	}
+	s, _, _ := rm.SubscribeHolder(key, cb("a"))
+	_, idB, _ := rm.SubscribeHolder(key, cb("b"))
+	if err := rm.UnsubscribeHolder(key, idB); err != nil {
+		t.Fatal(err)
+	}
+	s.cb().OnPacket(nil, nil)
+	if len(got) != 1 || got[0] != "a" || s.State() == SubscriptionStateClosed {
+		t.Fatalf("standby close disturbed the target: got %v", got)
+	}
+}
