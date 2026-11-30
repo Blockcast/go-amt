@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -75,6 +77,45 @@ func checkIDs(t *testing.T, d *dedup) {
 	}
 	if d.ids != n {
 		t.Errorf("dedup_ids = %d, but the slots hold %d", d.ids, n)
+	}
+}
+
+// The vector file is shared with libmmt's shred_dedup tests. Merger versions
+// are 1-based because ver 0 is the v3 wildcard.
+func TestDedupSharedVectors(t *testing.T) {
+	// Byte-identical copy of libmmt/vectors/shred-dedup-00/first-arrival.txt; re-copy on change.
+	raw, err := os.ReadFile("testdata/libmmt-shred-dedup-first-arrival.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := newDedup(25 * time.Second)
+	for _, line := range strings.Split(string(raw), "\n") {
+		f := strings.Fields(line)
+		if len(f) == 0 || strings.HasPrefix(f[0], "#") {
+			continue
+		}
+		if len(f) != 4 {
+			t.Fatalf("malformed vector line %q: want 4 fields, got %d", line, len(f))
+		}
+		slot, err := strconv.ParseUint(f[0], 10, 64)
+		if err != nil {
+			t.Fatalf("vector line %q: slot: %v", line, err)
+		}
+		idx, err := strconv.ParseUint(f[1], 10, 32)
+		if err != nil {
+			t.Fatalf("vector line %q: index: %v", line, err)
+		}
+		ver, err := strconv.ParseUint(f[2], 10, 64)
+		if err != nil {
+			t.Fatalf("vector line %q: version: %v", line, err)
+		}
+		got := "duplicate"
+		if v := d.observe(t0, slot, 0, uint32(idx), ver); v == emit || v == emitOther {
+			got = "first"
+		}
+		if got != f[3] {
+			t.Errorf("%s: got %s", line, got)
+		}
 	}
 }
 
