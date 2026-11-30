@@ -4,14 +4,13 @@ package main
 
 import (
 	"bytes"
-	"fmt"
-	"os"
 	"encoding/binary"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -81,9 +80,6 @@ func checkIDs(t *testing.T, d *dedup) {
 	}
 }
 
-// A slot can come in two versions, as at the Alpenglow switch. Each version of
-// a shred is emitted once, so the union carries every shred of each version it
-// received, and a TVU fed from it is not left with a set mixing the two.
 // The vector file is shared with libmmt's shred_dedup tests. Merger versions
 // are 1-based because ver 0 is the v3 wildcard.
 func TestDedupSharedVectors(t *testing.T) {
@@ -98,19 +94,34 @@ func TestDedupSharedVectors(t *testing.T) {
 		if len(f) == 0 || strings.HasPrefix(f[0], "#") {
 			continue
 		}
-		slot, _ := strconv.ParseUint(f[0], 10, 64)
-		idx, _ := strconv.ParseUint(f[1], 10, 32)
-		ver, _ := strconv.ParseUint(f[2], 10, 64)
+		if len(f) != 4 {
+			t.Fatalf("malformed vector line %q: want 4 fields, got %d", line, len(f))
+		}
+		slot, err := strconv.ParseUint(f[0], 10, 64)
+		if err != nil {
+			t.Fatalf("vector line %q: slot: %v", line, err)
+		}
+		idx, err := strconv.ParseUint(f[1], 10, 32)
+		if err != nil {
+			t.Fatalf("vector line %q: index: %v", line, err)
+		}
+		ver, err := strconv.ParseUint(f[2], 10, 64)
+		if err != nil {
+			t.Fatalf("vector line %q: version: %v", line, err)
+		}
 		got := "duplicate"
 		if v := d.observe(t0, slot, 0, uint32(idx), ver); v == emit || v == emitOther {
 			got = "first"
 		}
 		if got != f[3] {
-			t.Errorf("%s: %s", line, fmt.Sprint("got ", got))
+			t.Errorf("%s: got %s", line, got)
 		}
 	}
 }
 
+// A slot can come in two versions, as at the Alpenglow switch. Each version of
+// a shred is emitted once, so the union carries every shred of each version it
+// received, and a TVU fed from it is not left with a set mixing the two.
 func TestDedupKeepsEachVersionOfAShred(t *testing.T) {
 	d := newDedup(25 * time.Second)
 	for _, step := range []struct {
