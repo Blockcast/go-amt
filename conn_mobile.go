@@ -76,7 +76,6 @@ func (mc *MulticastConn) newManagedConn() *ManagedConn {
 		SndBufBytes:           mc.SndBufBytes,
 		Mode:                  mc.Mode,
 		EnableDRIAD:           mc.EnableDRIAD,
-		DNSServers:            append([]string(nil), mc.DNSServers...),
 	}
 }
 

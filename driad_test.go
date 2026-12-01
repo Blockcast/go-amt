@@ -437,60 +437,6 @@ func TestDiscoverRelays_OrdersWireAnswerAndSendsEDNS0(t *testing.T) {
 	}
 }
 
-func TestResolveRelayAddrUsesConfiguredDNSServer(t *testing.T) {
-	const relayName = "relay.example.test."
-	want := net.ParseIP("192.0.2.226").To4()
-
-	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen resolver socket: %v", err)
-	}
-	var queried atomic.Bool
-	srv := &dns.Server{PacketConn: pc, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {
-		if len(req.Question) != 1 || req.Question[0].Name != relayName {
-			return
-		}
-		queried.Store(true)
-		resp := new(dns.Msg)
-		resp.SetReply(req)
-		if req.Question[0].Qtype == dns.TypeA {
-			resp.Answer = []dns.RR{&dns.A{
-				Hdr: dns.RR_Header{Name: relayName, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
-				A:   want,
-			}}
-		}
-		if err := w.WriteMsg(resp); err != nil {
-			t.Errorf("write DNS response: %v", err)
-		}
-	})}
-	go func() { _ = srv.ActivateAndServe() }()
-	t.Cleanup(func() { _ = srv.Shutdown() })
-
-	record := &AMTRelayRecord{RelayType: 3, RelayAddr: relayName}
-	got, err := resolveRelayAddr(context.Background(), record, DRIADConfig{
-		DNSServers: []string{pc.LocalAddr().String()},
-		Timeout:    time.Second,
-	})
-	if err != nil {
-		t.Fatalf("resolveRelayAddr: %v", err)
-	}
-	if got != netip.MustParseAddr("192.0.2.226") {
-		t.Fatalf("resolved relay = %s, want 192.0.2.226", got)
-	}
-	if !queried.Load() {
-		t.Fatal("configured DNS server did not receive the relay hostname lookup")
-	}
-}
-
-func TestGetDefaultDNSServerFormatsIPv6(t *testing.T) {
-	if got := getDefaultDNSServer([]string{"::1"}); got != "[::1]:53" {
-		t.Fatalf("getDefaultDNSServer(::1) = %q, want [::1]:53", got)
-	}
-	if got := getDefaultDNSServer([]string{"[::1]:5353"}); got != "[::1]:5353" {
-		t.Fatalf("getDefaultDNSServer([::1]:5353) = %q, want unchanged", got)
-	}
-}
-
 func TestSystemDNSServerReadsResolvConf(t *testing.T) {
 	// Hardcoding systemd-resolved's stub made DRIAD fail outright wherever that
 	// stub is not listening -- a container pointed at a cluster DNS service, a
