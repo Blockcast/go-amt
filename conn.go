@@ -57,6 +57,11 @@ type MulticastConn struct {
 	// by configuration clone from deciding the delivery path (BLO-28640).
 	Mode AMTMode
 
+	// EnableDRIAD enables RFC 8777 relay discovery when RelayAddr is empty.
+	EnableDRIAD bool
+	// DNSServers optionally selects the resolver used for DRIAD discovery.
+	DNSServers []string
+
 	// Filter, if non-empty, is attached to the native socket with
 	// SO_ATTACH_FILTER before the group join, so it governs every datagram the
 	// socket sees, including the one the native probe waits for. A filter that

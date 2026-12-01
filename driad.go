@@ -404,8 +404,12 @@ func resolveRelayAddr(ctx context.Context, record *AMTRelayRecord, config DRIADC
 		defer cancel()
 	}
 
-	// Use standard DNS resolution
-	ips, err := net.DefaultResolver.LookupIP(ctx, "ip", record.RelayAddr)
+	// Use the same resolver configuration for both halves of DRIAD: the
+	// AMTRELAY lookup above and a domain-valued relay target here. Using
+	// net.DefaultResolver for this second lookup made a configured resolver
+	// appear to work while the relay hostname was still resolved by the handset
+	// or host's unrelated default DNS service.
+	ips, err := lookupRelayIP(ctx, record.RelayAddr, config.DNSServers)
 	if err != nil {
 		return netip.Addr{}, err
 	}
@@ -431,14 +435,32 @@ func resolveRelayAddr(ctx context.Context, record *AMTRelayRecord, config DRIADC
 	return netip.Addr{}, fmt.Errorf("failed to parse resolved IP")
 }
 
+// lookupRelayIP resolves a domain-valued AMTRELAY target. When DRIAD was given
+// an explicit DNS server, use it for this lookup as well as for the AMTRELAY
+// query. With no explicit server, preserve the platform resolver behavior.
+func lookupRelayIP(ctx context.Context, host string, configured []string) ([]net.IP, error) {
+	if len(configured) == 0 {
+		return net.DefaultResolver.LookupIP(ctx, "ip", host)
+	}
+
+	dnsServer := getDefaultDNSServer(configured)
+	resolver := &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, _ string, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "udp", dnsServer)
+		},
+	}
+	return resolver.LookupIP(ctx, "ip", host)
+}
+
 // getDefaultDNSServer returns a DNS server to use
 func getDefaultDNSServer(configured []string) string {
 	if len(configured) > 0 {
-		server := configured[0]
-		if !strings.Contains(server, ":") {
-			server += ":53"
+		server := strings.TrimSpace(configured[0])
+		if _, _, err := net.SplitHostPort(server); err == nil {
+			return server
 		}
-		return server
+		return net.JoinHostPort(server, "53")
 	}
 
 	return systemDNSServer()
