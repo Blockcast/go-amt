@@ -103,6 +103,9 @@ func (mc *MulticastConn) activeConn() nativeConn {
 }
 
 func (mc *MulticastConn) Open() error {
+	if mc.EnableDRIAD && len(mc.RelayAddr.IP) == 0 {
+		return fmt.Errorf("EnableDRIAD is only supported by the managed mobile path")
+	}
 	prog := mc.Filter
 	addr := netip.AddrPortFrom(mc.GroupAddr, mc.GroupPort)
 	dstAddr := net.UDPAddrFromAddrPort(addr)

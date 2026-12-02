@@ -38,9 +38,6 @@ type MulticastConn struct {
 	Mode AMTMode
 	// EnableDRIAD enables RFC 8777 relay discovery when RelayAddr is empty.
 	EnableDRIAD bool
-	// DNSServers optionally selects the resolver used for DRIAD discovery.
-	// An empty slice uses the platform resolver configuration.
-	DNSServers []string
 	// Filter mirrors the cgo build's field. ManagedConn cannot apply it, so
 	// Open rejects a non-empty Filter rather than deliver the whole flow.
 	Filter []bpf.RawInstruction
