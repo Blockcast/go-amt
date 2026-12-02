@@ -57,7 +57,6 @@ type ManagedConn struct {
 	// DRIAD discovery configuration (RFC 8777)
 	// When EnableDRIAD is true and RelayAddr is empty, discovers relay via DNS
 	EnableDRIAD bool
-	DNSServers  []string // Optional, uses system default if empty
 
 	// Internal state
 	rm         *RelayManager
@@ -277,7 +276,6 @@ func (mc *ManagedConn) subscribeRelay(done chan struct{}, readBuffer chan *DataP
 	var config RelayManagerConfig
 	if useDRIAD {
 		config = DefaultRelayManagerConfigWithDRIAD(mc.SrcAddr)
-		config.DNSServers = mc.DNSServers
 	} else {
 		config = DefaultRelayManagerConfig(mc.RelayAddr)
 	}

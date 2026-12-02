@@ -57,6 +57,9 @@ type MulticastConn struct {
 	// by configuration clone from deciding the delivery path (BLO-28640).
 	Mode AMTMode
 
+	// EnableDRIAD enables RFC 8777 relay discovery when RelayAddr is empty.
+	EnableDRIAD bool
+
 	// Filter, if non-empty, is attached to the native socket with
 	// SO_ATTACH_FILTER before the group join, so it governs every datagram the
 	// socket sees, including the one the native probe waits for. A filter that
@@ -100,6 +103,9 @@ func (mc *MulticastConn) activeConn() nativeConn {
 }
 
 func (mc *MulticastConn) Open() error {
+	if mc.EnableDRIAD && len(mc.RelayAddr.IP) == 0 {
+		return fmt.Errorf("EnableDRIAD is only supported by the managed mobile path")
+	}
 	prog := mc.Filter
 	addr := netip.AddrPortFrom(mc.GroupAddr, mc.GroupPort)
 	dstAddr := net.UDPAddrFromAddrPort(addr)

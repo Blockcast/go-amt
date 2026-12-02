@@ -36,6 +36,8 @@ type MulticastConn struct {
 	// configuration without tag-specific code. It is forwarded to ManagedConn
 	// below, which is where this build makes the native-vs-tunnel decision.
 	Mode AMTMode
+	// EnableDRIAD enables RFC 8777 relay discovery when RelayAddr is empty.
+	EnableDRIAD bool
 	// Filter mirrors the cgo build's field. ManagedConn cannot apply it, so
 	// Open rejects a non-empty Filter rather than deliver the whole flow.
 	Filter []bpf.RawInstruction
@@ -47,7 +49,16 @@ func (mc *MulticastConn) Open() error {
 	if len(mc.Filter) > 0 {
 		return fmt.Errorf("Filter is not supported on android/ios: ManagedConn cannot apply it")
 	}
-	managed := &ManagedConn{
+	managed := mc.newManagedConn()
+	if err := managed.Open(); err != nil {
+		return err
+	}
+	mc.managed = managed
+	return nil
+}
+
+func (mc *MulticastConn) newManagedConn() *ManagedConn {
+	return &ManagedConn{
 		RelayAddr:             mc.RelayAddr,
 		SrcAddr:               mc.SrcAddr,
 		GroupAddr:             mc.GroupAddr,
@@ -61,12 +72,8 @@ func (mc *MulticastConn) Open() error {
 		RcvBufBytes:           mc.RcvBufBytes,
 		SndBufBytes:           mc.SndBufBytes,
 		Mode:                  mc.Mode,
+		EnableDRIAD:           mc.EnableDRIAD,
 	}
-	if err := managed.Open(); err != nil {
-		return err
-	}
-	mc.managed = managed
-	return nil
 }
 
 func (mc *MulticastConn) IsUsingTunnel() bool {
