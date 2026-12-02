@@ -1,0 +1,8 @@
+See README.md for what this module is and how to build it.
+
+## Before you open a PR
+
+1. Run the checks for what you touched (always `go vet ./...` and `go test ./...`; REVIEW.md lists the rest per area) and paste the commands and results into the PR's Testing section.
+2. Review your own diff in a fresh context before opening or updating the PR: run the code-review skill at medium effort on the diff (or have a fresh subagent review it) and fix what it marks Important. Run the security-review skill when the change touches auth, secrets, CI workflows, network-facing input or shell/SQL construction.
+3. Fill Risk and How to revert. Keep the PR small enough to review and revert as one unit.
+4. Read REVIEW.md; it says what reviewers check here.
