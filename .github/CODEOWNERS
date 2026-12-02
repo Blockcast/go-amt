@@ -1,0 +1,14 @@
+# Agent-policy files and shared actions (owner decision 2026-12-02). Org ruleset
+# "Human review: agent-policy files and shared actions" needs an approval from
+# @Blockcast/ci-policy-reviewers before a change to these paths merges; these
+# lines request that review. Keep them last: the last matching line wins.
+REVIEW.md @Blockcast/ci-policy-reviewers
+CLAUDE.md @Blockcast/ci-policy-reviewers
+CLAUDE.local.md @Blockcast/ci-policy-reviewers
+AGENTS.md @Blockcast/ci-policy-reviewers
+/.claude/ @Blockcast/ci-policy-reviewers
+/.mcp.json @Blockcast/ci-policy-reviewers
+/.github/actions/ @Blockcast/ci-policy-reviewers
+/CODEOWNERS @Blockcast/ci-policy-reviewers
+/.github/CODEOWNERS @Blockcast/ci-policy-reviewers
+/docs/CODEOWNERS @Blockcast/ci-policy-reviewers
