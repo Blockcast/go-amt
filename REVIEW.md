@@ -12,10 +12,12 @@ Edit it when Ally keeps flagging, or keeps missing, the same thing.
 
 ## Review deeply
 
-- `.github/workflows/**`, `REVIEW.md`: CI and review rules. The repo is public, so `pull_request` jobs run fork code.
+Full review plus security review; mark these "human review recommended".
+
+- `.github/workflows/**`, `REVIEW.md`: CI and review rules. The repo is public, so `pull_request` jobs can run fork code.
 - `.goreleaser.yaml`, `Dockerfile`, `packaging/**`: the published binary, image and systemd unit.
 - `broker/**`, `receiver/delivery/**`: mTLS identity, tickets, billing records.
-- `gateway.go`, `protocol_cgo.go`, `amt_protocol.h`, `amt-protocol`: the Rust FFI boundary and its submodule pin.
+- `gateway.go`, `protocol_cgo.go`, `amt_protocol.h`, `amt-protocol`, `.gitmodules`: the Rust FFI boundary and its submodule URL and pin.
 - `driad.go`, `protocol_pure.go`, `messages/**`: parse relay and DNS input from the network.
 - `iwa-amt-gateway/webpack.wbn.js`: reads the bundle signing key.
 
@@ -23,11 +25,11 @@ Edit it when Ally keeps flagging, or keeps missing, the same thing.
 
 - `go.sum`, `iwa-amt-gateway/package-lock.json`, `**/*.pb.go`: confirm only that the `go.mod`, `package.json` or `.proto` next to them changed too.
 - `txfeed/testdata/channel-vectors.json`: confirm only that it matches the output of `python3 txfeed/testdata/channel-vectors.py`.
-- `graphify-out/**`, `iwa-amt-gateway/wasm_exec.js`, `**/testdata/*.bin*`.
+- `graphify-out/**`, `iwa-amt-gateway/wasm_exec.js`, `**/testdata/*.bin*`: confirm only that they add nothing private; the repo is public.
 
 ## Do not flag
 
-- Style that CI does not gate. CI runs `go vet`, not gofmt or staticcheck: import order, error-string case, comment typos or placement, and test layout are not findings.
+- Style that CI does not gate. CI runs `go vet`, not gofmt or staticcheck: import order, error-string case, and comment typos or placement are not findings.
 - Comment wording, unless the comment claims a guarantee (a guard, a kernel version, an RFC section) the code no longer gives.
 - A Suggestion already raised on an earlier head of the same PR.
 
@@ -48,5 +50,5 @@ Edit it when Ally keeps flagging, or keeps missing, the same thing.
 - `conn.go`, `gateway.go`, `protocol_cgo.go`: only CI's `cgo-test` compiles them; it runs `make ffi` in `amt-protocol` first, which needs cargo.
 - `docs/operations/`, `docs/demo/`: `go test ./cmd/blockcast-shreds/`.
 - `packaging/`: `CGO_ENABLED=0 go build -o blockcast-shreds ./cmd/blockcast-shreds`, then `packaging/smoke-test.sh ./blockcast-shreds`.
-- `iwa-amt-gateway/`: `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm ci && npm run build && npm run test:unit`.
+- `iwa-amt-gateway/`: `cd iwa-amt-gateway && PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm ci && npm run build && npm run test:unit`.
 - The Testing section lists each command with its result. A new guard also shows it fails with the fix reverted.
