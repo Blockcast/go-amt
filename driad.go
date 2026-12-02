@@ -179,8 +179,12 @@ func BuildDRIADQuery(sourceAddr netip.Addr) (string, error) {
 
 // queryAMTRelayRecords queries DNS for AMTRELAY records
 func queryAMTRelayRecords(ctx context.Context, queryName string, config DRIADConfig) ([]AMTRelayRecord, error) {
+	queryTimeout := config.Timeout
+	if queryTimeout <= 0 {
+		queryTimeout = DefaultDNSDTimeout
+	}
 	c := new(dns.Client)
-	c.Timeout = config.Timeout
+	c.Timeout = queryTimeout
 
 	msg := new(dns.Msg)
 	msg.SetQuestion(queryName, DNSTypeAMTRELAY)
@@ -191,45 +195,67 @@ func queryAMTRelayRecords(ctx context.Context, queryName string, config DRIADCon
 	// that get dropped.
 	msg.SetEdns0(dns.DefaultMsgSize, false)
 
-	// Get DNS server to use
-	dnsServer := getDefaultDNSServer(config.DNSServers)
-
-	// Query with context
-	var resp *dns.Msg
-	var err error
-
-	done := make(chan struct{})
-	go func() {
-		resp, _, err = c.Exchange(msg, dnsServer)
-		close(done)
-	}()
-
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-done:
+	// A mobile process can inherit a stale or loopback resolver (for example
+	// 127.0.0.53) while the platform has usable DNS servers in its network
+	// properties. Try every discovered server so one dead candidate does not
+	// turn a valid AMTRELAY RRset into an HTTP-only playback session.
+	servers := dnsServers(config.DNSServers)
+	if len(servers) == 0 {
+		return nil, fmt.Errorf("no DNS nameservers available for DRIAD discovery")
+	}
+	// Keep the complete candidate loop bounded. RelayManager.Open calls
+	// discovery while holding its manager lock, so retrying each dead resolver
+	// for the full timeout would multiply startup stalls by the candidate count.
+	queryCtx, queryCancel := context.WithTimeout(ctx, queryTimeout)
+	defer queryCancel()
+	deadline, _ := queryCtx.Deadline()
+	var lastErr error
+	for i, dnsServer := range servers {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			break
+		}
+		attemptBudget := dnsAttemptBudget(remaining, len(servers)-i)
+		attemptCtx, attemptCancel := context.WithTimeout(queryCtx, attemptBudget)
+		resp, _, err := c.ExchangeContext(attemptCtx, msg, dnsServer)
+		attemptCancel()
 		if err != nil {
-			return nil, err
+			lastErr = fmt.Errorf("%s: %w", dnsServer, err)
+			continue
 		}
-	}
-
-	if resp == nil || resp.Rcode != dns.RcodeSuccess {
-		if resp != nil {
-			return nil, fmt.Errorf("DNS query failed with rcode: %s", dns.RcodeToString[resp.Rcode])
+		if resp == nil {
+			lastErr = fmt.Errorf("%s: DNS query returned nil response", dnsServer)
+			continue
 		}
-		return nil, fmt.Errorf("DNS query returned nil response")
-	}
-
-	// Parse AMTRELAY records from answer section
-	var records []AMTRelayRecord
-	for _, rr := range resp.Answer {
-		record, ok := parseAMTRelayRR(rr)
-		if ok {
-			records = append(records, record)
+		if resp.Rcode != dns.RcodeSuccess {
+			lastErr = fmt.Errorf("%s: DNS query failed with rcode: %s", dnsServer, dns.RcodeToString[resp.Rcode])
+			continue
 		}
-	}
 
-	return records, nil
+		// Parse AMTRELAY records from answer section.
+		var records []AMTRelayRecord
+		for _, rr := range resp.Answer {
+			record, ok := parseAMTRelayRR(rr)
+			if ok {
+				records = append(records, record)
+			}
+		}
+		return records, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("DNS query failed")
+	}
+	return nil, lastErr
+}
+
+func dnsAttemptBudget(remaining time.Duration, attempts int) time.Duration {
+	if attempts <= 1 {
+		return remaining
+	}
+	return remaining / time.Duration(attempts)
 }
 
 // parseAMTRelayRR parses an AMTRELAY resource record
@@ -433,37 +459,85 @@ func resolveRelayAddr(ctx context.Context, record *AMTRelayRecord, config DRIADC
 
 // getDefaultDNSServer returns a DNS server to use
 func getDefaultDNSServer(configured []string) string {
-	if len(configured) > 0 {
-		server := configured[0]
-		if !strings.Contains(server, ":") {
-			server += ":53"
-		}
-		return server
+	servers := dnsServers(configured)
+	if len(servers) > 0 {
+		return servers[0]
 	}
+	return ""
+}
 
-	return systemDNSServer()
+// dnsServers returns the configured DNS endpoints, or the platform's current
+// endpoints when configuration is omitted. A configured list is deliberately
+// not augmented: callers that provide DNS servers are requesting an explicit
+// override, while mobile callers normally leave it empty to use system DNS.
+func dnsServers(configured []string) []string {
+	if len(configured) > 0 {
+		if servers := normalizeDNSServers(configured); len(servers) > 0 {
+			return servers
+		}
+	}
+	return systemDNSServers()
+}
+
+func normalizeDNSServers(servers []string) []string {
+	result := make([]string, 0, len(servers))
+	seen := make(map[string]struct{}, len(servers))
+	for _, server := range servers {
+		server = strings.TrimSpace(server)
+		if server == "" {
+			continue
+		}
+		if host, port, err := net.SplitHostPort(server); err == nil && host != "" && port != "" {
+			server = net.JoinHostPort(host, port)
+		} else {
+			server = strings.TrimPrefix(strings.TrimSuffix(server, "]"), "[")
+			server = net.JoinHostPort(server, "53")
+		}
+		if _, ok := seen[server]; ok {
+			continue
+		}
+		seen[server] = struct{}{}
+		result = append(result, server)
+	}
+	return result
 }
 
 // resolvConfPath is a variable only so a test can point it at a fixture.
 var resolvConfPath = "/etc/resolv.conf"
 
-// systemDNSServer returns the first nameserver the system is configured to use.
-//
-// This used to hardcode 127.0.0.53, systemd-resolved's stub. Anywhere that stub
-// is not listening — a container whose /etc/resolv.conf points at the cluster
-// DNS service, a host running plain resolvconf, macOS — DRIAD discovery could
-// not resolve anything at all, so a correctly published AMTRELAY RRset looked
-// like a source with no relays. The stub stays as the fallback for the case
-// where /etc/resolv.conf is unreadable.
-func systemDNSServer() string {
-	if cfg, err := dns.ClientConfigFromFile(resolvConfPath); err == nil && len(cfg.Servers) > 0 {
-		port := cfg.Port
-		if port == "" {
-			port = "53"
-		}
-		return net.JoinHostPort(cfg.Servers[0], port)
+// systemDNSServers returns all nameservers currently exposed by the platform.
+// This deliberately has no guessed loopback fallback: a guessed 127.0.0.53
+// can be an unavailable systemd-resolved stub on containers and mobile
+// processes, and would hide the real resolver failure from candidate failover.
+func systemDNSServers() []string {
+	// Android's resolver is network-scoped and may not expose a useful
+	// resolv.conf to an application. platformDNSServers reads the same
+	// net.dns1..4 properties used by Android's resolver; on other platforms it
+	// returns nil.
+	platform := platformDNSServers()
+	var resolv []string
+	if cfg, err := dns.ClientConfigFromFile(resolvConfPath); err == nil {
+		resolv = cfg.Servers
 	}
-	return "127.0.0.53:53" // systemd-resolved default
+	return discoverDNSServers(platform, resolv)
+}
+
+// discoverDNSServers merges platform-provided and resolv.conf candidates,
+// preferring the platform list because it reflects the currently active
+// network on mobile. Duplicate endpoints are removed while preserving order.
+func discoverDNSServers(platform, resolv []string) []string {
+	servers := append(append([]string(nil), platform...), resolv...)
+	return normalizeDNSServers(servers)
+}
+
+// systemDNSServer is retained for source compatibility with callers that only
+// need one endpoint. New DRIAD queries use systemDNSServers and fail over.
+func systemDNSServer() string {
+	servers := systemDNSServers()
+	if len(servers) == 0 {
+		return ""
+	}
+	return servers[0]
 }
 
 // ParseAMTRelayRdata parses raw AMTRELAY RDATA bytes
