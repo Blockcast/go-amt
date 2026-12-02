@@ -443,7 +443,7 @@ func TestSystemDNSServerReadsResolvConf(t *testing.T) {
 	// host on plain resolvconf -- so a published AMTRELAY RRset looked like a
 	// source with no relays.
 	path := filepath.Join(t.TempDir(), "resolv.conf")
-	if err := os.WriteFile(path, []byte("nameserver 10.96.0.10\nsearch svc.cluster.local\n"), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte("nameserver 10.96.0.10\nnameserver 2001:db8::53\nsearch svc.cluster.local\n"), 0o600); err != nil {
 		t.Fatalf("write fixture: %v", err)
 	}
 	t.Cleanup(func(old string) func() { return func() { resolvConfPath = old } }(resolvConfPath))
@@ -452,10 +452,104 @@ func TestSystemDNSServerReadsResolvConf(t *testing.T) {
 	if got := systemDNSServer(); got != "10.96.0.10:53" {
 		t.Fatalf("systemDNSServer() = %q, want the resolv.conf nameserver 10.96.0.10:53", got)
 	}
+	if got, want := systemDNSServers(), []string{"10.96.0.10:53", "[2001:db8::53]:53"}; !slices.Equal(got, want) {
+		t.Fatalf("systemDNSServers() = %v, want %v", got, want)
+	}
 
-	// An unreadable resolv.conf still has to yield something dialable.
+	// An unreadable resolv.conf must not recreate the old hardcoded
+	// 127.0.0.53 dependency. On platforms without a discoverable resolver,
+	// DRIAD reports that no nameservers are available instead.
 	resolvConfPath = filepath.Join(t.TempDir(), "absent")
-	if _, _, err := net.SplitHostPort(systemDNSServer()); err != nil {
-		t.Fatalf("fallback %q is not host:port: %v", systemDNSServer(), err)
+	if got := systemDNSServer(); got != "" {
+		t.Fatalf("systemDNSServer() = %q, want no guessed resolver", got)
+	}
+}
+
+func TestParseAndroidDNSProperties(t *testing.T) {
+	got := parseAndroidDNSProperties(`
+[net.dns1]: [192.0.2.53]
+[net.dns2]: [2001:db8::53]
+[net.dns3]: []
+[net.dns4]: [192.0.2.54]
+[net.hostname]: [pixel]
+`)
+	want := []string{"192.0.2.53", "2001:db8::53", "192.0.2.54"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("parseAndroidDNSProperties() = %v, want %v", got, want)
+	}
+}
+
+func TestDiscoverDNSServersPrefersPlatformAndDeduplicates(t *testing.T) {
+	got := discoverDNSServers(
+		[]string{"192.0.2.53", "2001:db8::53"},
+		[]string{"10.96.0.10", "192.0.2.53"},
+	)
+	want := []string{"192.0.2.53:53", "[2001:db8::53]:53", "10.96.0.10:53"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("discoverDNSServers() = %v, want %v", got, want)
+	}
+}
+
+func TestNormalizeDNSServers(t *testing.T) {
+	got := normalizeDNSServers([]string{
+		" 192.0.2.53 ",
+		"[2001:db8::53]",
+		"2001:db8::54",
+		"192.0.2.53:5353",
+		"",
+	})
+	want := []string{"192.0.2.53:53", "[2001:db8::53]:53", "[2001:db8::54]:53", "192.0.2.53:5353"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("normalizeDNSServers() = %v, want %v", got, want)
+	}
+}
+
+func TestConfiguredDNSServersOverridePlatformDiscovery(t *testing.T) {
+	// dnsServers must not append system candidates to an explicit override:
+	// callers use this to isolate discovery to a network-scoped resolver.
+	got := dnsServers([]string{"192.0.2.53"})
+	want := []string{"192.0.2.53:53"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("dnsServers(configured) = %v, want %v", got, want)
+	}
+}
+
+func TestBlankConfiguredDNSServersUseSystemDiscovery(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "resolv.conf")
+	if err := os.WriteFile(path, []byte("nameserver 192.0.2.53\n"), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	t.Cleanup(func(old string) func() { return func() { resolvConfPath = old } }(resolvConfPath))
+	resolvConfPath = path
+	got := dnsServers([]string{"", "  "})
+	if want := []string{"192.0.2.53:53"}; !slices.Equal(got, want) {
+		t.Fatalf("dnsServers(blank override) = %v, want %v", got, want)
+	}
+}
+
+func TestQueryAMTRelayRecordsFailsOverDNSCandidates(t *testing.T) {
+	resolver, _ := startFakeDRIADResolver(t,
+		"1.95.25.69.in-addr.arpa. 300 IN AMTRELAY 10 0 1 192.0.2.10",
+	)
+	// Port 1 is intentionally not a resolver. The second candidate must still
+	// receive the query and produce the advertised record.
+	records, err := queryAMTRelayRecords(context.Background(), "1.95.25.69.in-addr.arpa.", DRIADConfig{
+		DNSServers: []string{"127.0.0.1:1", resolver},
+		Timeout:    time.Second,
+	})
+	if err != nil {
+		t.Fatalf("queryAMTRelayRecords() error = %v", err)
+	}
+	if len(records) != 1 || records[0].ResolvedAddr != netip.MustParseAddr("192.0.2.10") {
+		t.Fatalf("records = %+v, want one IPv4 AMTRELAY record", records)
+	}
+}
+
+func TestDNSAttemptBudgetSplitsOverallTimeout(t *testing.T) {
+	if got := dnsAttemptBudget(5*time.Second, 5); got != time.Second {
+		t.Fatalf("dnsAttemptBudget(5s, 5) = %s, want 1s", got)
+	}
+	if got := dnsAttemptBudget(5*time.Second, 1); got != 5*time.Second {
+		t.Fatalf("dnsAttemptBudget(5s, 1) = %s, want 5s", got)
 	}
 }
