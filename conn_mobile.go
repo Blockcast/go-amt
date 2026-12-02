@@ -38,6 +38,10 @@ type MulticastConn struct {
 	Mode AMTMode
 	// EnableDRIAD enables RFC 8777 relay discovery when RelayAddr is empty.
 	EnableDRIAD bool
+	// DNSServers are platform-selected DNS endpoints used by DRIAD discovery.
+	// The mobile wrapper delegates to ManagedConn; keep this field here so the
+	// platform's network DNS selection reaches the actual discovery socket.
+	DNSServers []string
 	// Filter mirrors the cgo build's field. ManagedConn cannot apply it, so
 	// Open rejects a non-empty Filter rather than deliver the whole flow.
 	Filter []bpf.RawInstruction
@@ -73,6 +77,7 @@ func (mc *MulticastConn) newManagedConn() *ManagedConn {
 		SndBufBytes:           mc.SndBufBytes,
 		Mode:                  mc.Mode,
 		EnableDRIAD:           mc.EnableDRIAD,
+		DNSServers:            append([]string(nil), mc.DNSServers...),
 	}
 }
 

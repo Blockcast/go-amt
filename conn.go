@@ -59,6 +59,9 @@ type MulticastConn struct {
 
 	// EnableDRIAD enables RFC 8777 relay discovery when RelayAddr is empty.
 	EnableDRIAD bool
+	// DNSServers are optional DNS endpoints used by DRIAD discovery on the
+	// managed/mobile path. They are accepted on all builds for config parity.
+	DNSServers []string
 
 	// Filter, if non-empty, is attached to the native socket with
 	// SO_ATTACH_FILTER before the group join, so it governs every datagram the
