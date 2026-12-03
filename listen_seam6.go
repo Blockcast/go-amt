@@ -12,9 +12,8 @@ package amt
 // written about — and v6 is the family with no headroom, so it is the one where
 // an unguarded flag change actually costs a receiver.
 //
-// Tagged narrower than the v4 seam because ListenMulticastUDP6 is declared
+// Tagged narrower than the v4 seam because the desktop listener files are
 // narrower: listen_multicast6_linux.go is `linux && !android` and
-// listen_multicast6_darwin.go is `darwin && !ios`, and there is no v6
-// counterpart to listen_multicast_mobile.go. That union is a superset of
-// conn.go's tag, and is managed_conn_native6.go's tag: those are the callers.
+// listen_multicast6_darwin.go is `darwin && !ios`. Mobile builds use the
+// separate listen_seam6_mobile.go, whose listener uses Go's portable UDP path.
 var listenMulticastUDP6 = ListenMulticastUDP6

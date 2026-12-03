@@ -76,10 +76,18 @@ type MulticastConn struct {
 	conn4 *ipv4.PacketConn
 	conn6 *ipv6.PacketConn
 	amtGw *Gateway
+	// managed is used only for the IPv6 AMT fallback. The cgo Gateway above is
+	// intentionally IPv4-only; ManagedConn already carries the dual-stack
+	// RelayManager path, including MLDv2 membership updates and IPv6 inner
+	// decapsulation. It is published under pathMu because openTunnel installs it
+	// after Open has returned.
+	managed *ManagedConn
 
 	pathMu         sync.RWMutex
 	activeTunnel   bool
 	wantTunnel     bool
+	tunnelErr      error
+	v6Fallback     bool
 	closed         bool
 	tunnelReady    chan struct{}
 	tunnelStart    chan struct{}
@@ -103,6 +111,26 @@ func (mc *MulticastConn) activeConn() nativeConn {
 		return mc.conn6
 	}
 	return nil
+}
+
+func (mc *MulticastConn) newManagedConn() *ManagedConn {
+	return &ManagedConn{
+		RelayAddr:             mc.RelayAddr,
+		SrcAddr:               mc.SrcAddr,
+		GroupAddr:             mc.GroupAddr,
+		GroupPort:             mc.GroupPort,
+		TTL:                   mc.TTL,
+		IFace:                 mc.IFace,
+		Timeout:               mc.Timeout,
+		ProbeWindow:           mc.ProbeWindow,
+		RelayHandshakeTimeout: mc.RelayHandshakeTimeout,
+		Timestamp:             mc.Timestamp,
+		RcvBufBytes:           mc.RcvBufBytes,
+		SndBufBytes:           mc.SndBufBytes,
+		Mode:                  mc.Mode,
+		EnableDRIAD:           mc.EnableDRIAD,
+		DNSServers:            append([]string(nil), mc.DNSServers...),
+	}
 }
 
 func (mc *MulticastConn) Open() error {
@@ -202,11 +230,10 @@ func (mc *MulticastConn) Open() error {
 			return nil
 		}
 
-		// Native v6 produced no traffic — or was never attempted, because the
-		// operator asked for the tunnel outright — and a tunnel was asked for,
-		// but the AMT tunnel data plane is v4-only. Surface a clear error rather
-		// than silently falling back to an unsupported path.
-		return fmt.Errorf("v6 AMT tunnel fallback not yet supported")
+		// Native v6 was deliberately skipped because the operator asked for the
+		// tunnel outright. The cgo Gateway is IPv4-only, so startTunnel selects
+		// the managed dual-stack path instead.
+		return mc.startTunnel()
 	}
 
 	// Same ordering as the v6 branch above: decide, then bind. An operator who
@@ -256,6 +283,8 @@ func (mc *MulticastConn) Open() error {
 func (mc *MulticastConn) prepareTunnel() {
 	mc.pathMu.Lock()
 	mc.wantTunnel = true
+	mc.tunnelErr = nil
+	mc.v6Fallback = false
 	// Native delivery remains the preferred path until the probe proves it
 	// silent. The AMT opener may run in parallel, but it is only active after
 	// arbitration selects it.
@@ -387,6 +416,43 @@ func (mc *MulticastConn) openTunnel() (err error) {
 		}
 		mc.pathMu.Unlock()
 	}()
+	if mc.GroupAddr.Is6() {
+		managed := mc.newManagedConn()
+		// This call is reached only after native arbitration has selected the
+		// relay, or when AMTModeTunnel skipped native entirely. Re-probing here
+		// would recreate the failed IPv6 join and could leave two subscriptions;
+		// select the managed relay path directly.
+		managed.Mode = AMTModeTunnel
+		mc.pathMu.RLock()
+		native := mc.conn6
+		mc.pathMu.RUnlock()
+		if native != nil {
+			// The native probe has already released the tunnel decision before
+			// this opener runs. Close that membership before sending the MLD
+			// update so a fallback never leaves both paths joined.
+			mc.pathMu.Lock()
+			mc.v6Fallback = true
+			mc.pathMu.Unlock()
+			_ = native.Close()
+		}
+		if err := managed.Open(); err != nil {
+			mc.pathMu.Lock()
+			mc.tunnelErr = err
+			mc.activeTunnel = false
+			mc.pathMu.Unlock()
+			return err
+		}
+		mc.pathMu.Lock()
+		if mc.closed {
+			mc.pathMu.Unlock()
+			_ = managed.Close()
+			return net.ErrClosed
+		}
+		mc.managed = managed
+		mc.activeTunnel = true
+		mc.pathMu.Unlock()
+		return nil
+	}
 	dstAddr := net.UDPAddrFromAddrPort(netip.AddrPortFrom(mc.GroupAddr, mc.GroupPort))
 
 	gw := &Gateway{
@@ -431,6 +497,30 @@ func (mc *MulticastConn) waitTunnel() *Gateway {
 	}
 }
 
+func (mc *MulticastConn) waitManaged() *ManagedConn {
+	for {
+		mc.pathMu.RLock()
+		managed, ready := mc.managed, mc.tunnelReady
+		mc.pathMu.RUnlock()
+		if managed != nil || ready == nil {
+			return managed
+		}
+		<-ready
+	}
+}
+
+func (mc *MulticastConn) tunnelError() error {
+	mc.pathMu.RLock()
+	defer mc.pathMu.RUnlock()
+	return mc.tunnelErr
+}
+
+func (mc *MulticastConn) v6FallbackActive() bool {
+	mc.pathMu.RLock()
+	defer mc.pathMu.RUnlock()
+	return mc.v6Fallback
+}
+
 func (mc *MulticastConn) isClosed() bool {
 	mc.pathMu.RLock()
 	defer mc.pathMu.RUnlock()
@@ -453,7 +543,8 @@ func (mc *MulticastConn) IsUsingTunnel() bool {
 	// A gateway-backed connection with no native socket is tunnel-active even
 	// when it was constructed by an older call site that did not set the path
 	// flag explicitly.
-	return mc.activeTunnel || (mc.amtGw != nil && mc.conn4 == nil && mc.conn6 == nil)
+	return mc.activeTunnel || (mc.managed != nil && mc.conn4 == nil && mc.conn6 == nil) ||
+		(mc.amtGw != nil && mc.conn4 == nil && mc.conn6 == nil)
 }
 func (mc *MulticastConn) ReadBatch(ms []ipv4.Message, flags int) (int, error) {
 	// A packet the probe consumed is owed to the caller before anything read
@@ -485,9 +576,31 @@ func (mc *MulticastConn) ReadBatch(ms []ipv4.Message, flags int) (int, error) {
 	if !mc.IsUsingTunnel() {
 		if mc.conn6 != nil {
 			// ipv6.Message and ipv4.Message are both aliases for socket.Message.
-			return mc.conn6.ReadBatch(ms, flags)
+			n, err := mc.conn6.ReadBatch(ms, flags)
+			if err == nil || mc.isClosed() {
+				return n, err
+			}
+			if ne, ok := err.(net.Error); ok && ne.Timeout() {
+				return n, err
+			}
+			if !mc.v6FallbackActive() {
+				return n, err
+			}
+			if managed := mc.waitManaged(); managed != nil {
+				return managed.ReadBatch(ms, flags)
+			}
+			if tunnelErr := mc.tunnelError(); tunnelErr != nil {
+				return 0, tunnelErr
+			}
+			return n, err
+		}
+		if tunnelErr := mc.tunnelError(); tunnelErr != nil {
+			return 0, tunnelErr
 		}
 		return mc.conn4.ReadBatch(ms, flags)
+	}
+	if managed := mc.waitManaged(); managed != nil {
+		return managed.ReadBatch(ms, flags)
 	}
 	gw := mc.waitTunnel()
 	if gw == nil {
@@ -634,9 +747,29 @@ func (mc *MulticastConn) ReadFromWithControlMessage(buf []byte) (n int, cm *ipv4
 			// Native v6 receive: the v6 control message has a different type, so
 			// it is dropped here. Callers only consume cm on the v4 path.
 			n, _, src, err = mc.conn6.ReadFrom(buf)
+			if err != nil && !mc.isClosed() {
+				if ne, ok := err.(net.Error); ok && ne.Timeout() {
+					return n, nil, src, err
+				}
+				if !mc.v6FallbackActive() {
+					return n, nil, src, err
+				}
+				if managed := mc.waitManaged(); managed != nil {
+					return managed.ReadFromWithControlMessage(buf)
+				}
+				if tunnelErr := mc.tunnelError(); tunnelErr != nil {
+					return 0, nil, nil, tunnelErr
+				}
+			}
 			return n, nil, src, err
 		}
+		if tunnelErr := mc.tunnelError(); tunnelErr != nil {
+			return 0, nil, nil, tunnelErr
+		}
 		return mc.conn4.ReadFrom(buf)
+	}
+	if managed := mc.waitManaged(); managed != nil {
+		return managed.ReadFromWithControlMessage(buf)
 	}
 	gw := mc.waitTunnel()
 	if gw == nil {
@@ -713,6 +846,9 @@ func (mc *MulticastConn) WriteToWithControlMessage(b []byte, cm *ipv4.ControlMes
 		}
 		return mc.conn4.WriteTo(b, cm, dst)
 	}
+	if mc.waitManaged() != nil {
+		return 0, fmt.Errorf("write not implemented for managed AMT tunnel")
+	}
 	return 0, fmt.Errorf("write not implemented for amt gatway")
 }
 
@@ -735,6 +871,7 @@ func (mc *MulticastConn) Close() error {
 		mc.tunnelReady = nil
 	}
 	conn4, conn6 := mc.conn4, mc.conn6
+	managed := mc.managed
 	mc.pathMu.Unlock()
 	var closeErr error
 	if conn4 != nil {
@@ -747,6 +884,11 @@ func (mc *MulticastConn) Close() error {
 	}
 	if gw != nil {
 		if err := gw.Close(); closeErr == nil {
+			closeErr = err
+		}
+	}
+	if managed != nil {
+		if err := managed.Close(); closeErr == nil {
 			closeErr = err
 		}
 	}
@@ -763,6 +905,9 @@ func (mc *MulticastConn) LocalAddr() net.Addr {
 	if gw := mc.waitTunnel(); gw != nil {
 		return gw.conn.LocalAddr()
 	}
+	if managed := mc.waitManaged(); managed != nil {
+		return managed.LocalAddr()
+	}
 	return nil
 }
 
@@ -775,6 +920,9 @@ func (mc *MulticastConn) SetDeadline(t time.Time) error {
 	}
 	if gw := mc.waitTunnel(); gw != nil {
 		return gw.conn.SetDeadline(t)
+	}
+	if managed := mc.waitManaged(); managed != nil {
+		return managed.SetDeadline(t)
 	}
 	return net.ErrClosed
 }
@@ -789,6 +937,9 @@ func (mc *MulticastConn) SetReadDeadline(t time.Time) error {
 	if gw := mc.waitTunnel(); gw != nil {
 		return gw.conn.SetReadDeadline(t)
 	}
+	if managed := mc.waitManaged(); managed != nil {
+		return managed.SetReadDeadline(t)
+	}
 	return net.ErrClosed
 }
 
@@ -801,6 +952,9 @@ func (mc *MulticastConn) SetWriteDeadline(t time.Time) error {
 	}
 	if gw := mc.waitTunnel(); gw != nil {
 		return gw.conn.SetWriteDeadline(t)
+	}
+	if managed := mc.waitManaged(); managed != nil {
+		return managed.SetWriteDeadline(t)
 	}
 	return net.ErrClosed
 }
@@ -884,6 +1038,9 @@ func (mc *MulticastConn) WriteBatch(msg []ipv4.Message, i int) (int, error) {
 			return mc.conn6.WriteBatch(msg, i)
 		}
 		return mc.conn4.WriteBatch(msg, i)
+	}
+	if mc.waitManaged() != nil {
+		return 0, fmt.Errorf("writebatch not implemented for managed AMT tunnel")
 	}
 	return 0, fmt.Errorf("writebatch not implemented for amt gatway")
 }
