@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"golang.org/x/net/ipv4"
+	"golang.org/x/net/ipv6"
 )
 
 func TestMulticastConnIPv6TunnelErrorReachesReaders(t *testing.T) {
@@ -21,6 +22,180 @@ func TestMulticastConnIPv6TunnelErrorReachesReaders(t *testing.T) {
 	}
 	if _, _, _, err := mc.ReadFromWithControlMessage(make([]byte, 64)); !errors.Is(err, want) {
 		t.Fatalf("ReadFromWithControlMessage error = %v, want %v", err, want)
+	}
+}
+
+func TestMulticastConnIPv6ManagedOpenFailureReachesReaders(t *testing.T) {
+	want := errors.New("ipv6 relay unavailable")
+	origOpen := openManagedConn
+	openManagedConn = func(*ManagedConn) error { return want }
+	t.Cleanup(func() { openManagedConn = origOpen })
+
+	udp, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6loopback})
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	native := ipv6.NewPacketConn(udp)
+	t.Cleanup(func() { _ = native.Close() })
+
+	mc := &MulticastConn{
+		SrcAddr:   v6Source,
+		GroupAddr: v6Groups[0],
+		GroupPort: v6Port,
+		conn6:     native,
+	}
+	mc.prepareTunnel()
+	mc.pathMu.Lock()
+	mc.activeTunnel = true
+	mc.pathMu.Unlock()
+	mc.releaseTunnelStart()
+	if err := mc.openTunnel(); !errors.Is(err, want) {
+		t.Fatalf("openTunnel error = %v, want %v", err, want)
+	}
+
+	if _, err := mc.ReadBatch([]ipv4.Message{{Buffers: [][]byte{make([]byte, 64)}}}, 0); !errors.Is(err, want) {
+		t.Fatalf("ReadBatch error = %v, want managed.Open error %v", err, want)
+	}
+	if _, _, _, err := mc.ReadFromWithControlMessage(make([]byte, 64)); !errors.Is(err, want) {
+		t.Fatalf("ReadFromWithControlMessage error = %v, want managed.Open error %v", err, want)
+	}
+}
+
+func TestMulticastConnIPv6BlockedNativeReaderFollowsFallbackError(t *testing.T) {
+	want := errors.New("ipv6 relay unavailable")
+	origOpen := openManagedConn
+	openStarted := make(chan struct{})
+	releaseOpen := make(chan struct{})
+	openManagedConn = func(*ManagedConn) error {
+		close(openStarted)
+		<-releaseOpen
+		return want
+	}
+	t.Cleanup(func() {
+		select {
+		case <-releaseOpen:
+		default:
+			close(releaseOpen)
+		}
+		openManagedConn = origOpen
+	})
+
+	udp, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6loopback})
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	native := ipv6.NewPacketConn(udp)
+	t.Cleanup(func() { _ = native.Close() })
+	mc := &MulticastConn{
+		SrcAddr:   v6Source,
+		GroupAddr: v6Groups[0],
+		GroupPort: v6Port,
+		conn6:     native,
+	}
+	mc.prepareTunnel()
+	mc.pathMu.Lock()
+	mc.activeTunnel = true
+	mc.pathMu.Unlock()
+	mc.releaseTunnelStart()
+
+	readResult := make(chan error, 1)
+	go func() {
+		_, _, _, err := mc.ReadFromWithControlMessage(make([]byte, 64))
+		readResult <- err
+	}()
+	select {
+	case err := <-readResult:
+		t.Fatalf("native reader returned before fallback close: %v", err)
+	case <-time.After(25 * time.Millisecond):
+	}
+
+	openDone := make(chan error, 1)
+	go func() { openDone <- mc.openTunnel() }()
+	select {
+	case <-openStarted:
+	case <-time.After(time.Second):
+		t.Fatal("fallback did not reach managed.Open seam")
+	}
+	select {
+	case err := <-readResult:
+		t.Fatalf("native reader returned before managed.Open completed: %v", err)
+	case <-time.After(25 * time.Millisecond):
+	}
+	close(releaseOpen)
+	if err := <-openDone; !errors.Is(err, want) {
+		t.Fatalf("openTunnel error = %v, want %v", err, want)
+	}
+	if err := <-readResult; !errors.Is(err, want) {
+		t.Fatalf("blocked native reader error = %v, want managed.Open error %v", err, want)
+	}
+}
+
+func TestMulticastConnIPv6NativeReadDeadlineDoesNotWaitForTunnel(t *testing.T) {
+	tests := []struct {
+		name string
+		read func(*MulticastConn) error
+	}{
+		{
+			name: "ReadFromWithControlMessage",
+			read: func(mc *MulticastConn) error {
+				_, _, _, err := mc.ReadFromWithControlMessage(make([]byte, 64))
+				return err
+			},
+		},
+		{
+			name: "ReadBatch",
+			read: func(mc *MulticastConn) error {
+				_, err := mc.ReadBatch([]ipv4.Message{{Buffers: [][]byte{make([]byte, 64)}}}, 0)
+				return err
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			udp, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6loopback})
+			if err != nil {
+				t.Skipf("IPv6 loopback unavailable: %v", err)
+			}
+			native := ipv6.NewPacketConn(udp)
+			t.Cleanup(func() { _ = native.Close() })
+			mc := &MulticastConn{conn6: native}
+			if err := native.SetReadDeadline(time.Now().Add(20 * time.Millisecond)); err != nil {
+				t.Fatal(err)
+			}
+
+			start := time.Now()
+			err = tt.read(mc)
+			elapsed := time.Since(start)
+			var netErr net.Error
+			if !errors.As(err, &netErr) || !netErr.Timeout() {
+				t.Fatalf("read error = %v, want a native timeout", err)
+			}
+			if elapsed > time.Second {
+				t.Fatalf("read took %s after the native deadline; it waited for an absent tunnel", elapsed)
+			}
+		})
+	}
+}
+
+func TestMulticastConnIPv6NativeTransientErrorDoesNotWaitForTunnel(t *testing.T) {
+	udp, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6loopback})
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	native := ipv6.NewPacketConn(udp)
+	if err := native.Close(); err != nil {
+		t.Fatal(err)
+	}
+	mc := &MulticastConn{conn6: native}
+
+	start := time.Now()
+	_, _, _, err = mc.ReadFromWithControlMessage(make([]byte, 64))
+	if err == nil {
+		t.Fatal("read after a native socket close returned nil")
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("read took %s after a transient native error; it waited for an absent tunnel", elapsed)
 	}
 }
 
