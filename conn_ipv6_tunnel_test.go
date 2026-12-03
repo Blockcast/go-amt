@@ -5,6 +5,7 @@ package amt
 import (
 	"errors"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -58,6 +59,58 @@ func TestMulticastConnIPv6ManagedOpenFailureReachesReaders(t *testing.T) {
 	}
 	if _, _, _, err := mc.ReadFromWithControlMessage(make([]byte, 64)); !errors.Is(err, want) {
 		t.Fatalf("ReadFromWithControlMessage error = %v, want managed.Open error %v", err, want)
+	}
+	if err := mc.Close(); err != nil {
+		t.Fatalf("Close after fallback open failure = %v, want nil", err)
+	}
+}
+
+func TestMulticastConnMismatchedRelayUsesNativeFamily(t *testing.T) {
+	tests := []struct {
+		name  string
+		v6    bool
+		relay net.IP
+	}{
+		{name: "ipv4 group with ipv6 relay", relay: net.ParseIP("2001:db8::1")},
+		{name: "ipv6 group with ipv4 relay", v6: true, relay: net.ParseIP("192.0.2.1")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var (
+				mc     *MulticastConn
+				handed *[]*net.UDPConn
+				mu     *sync.Mutex
+			)
+			if tt.v6 {
+				handed, mu = handOutLoopbackNativeConnsV6(t)
+				mc = newNativeOnlyConnV6()
+			} else {
+				handed, mu = handOutLoopbackNativeConns(t)
+				mc = newNativeOnlyConn()
+			}
+			mc.RelayAddr = net.UDPAddr{IP: tt.relay, Port: 2268}
+			mc.Mode = AMTModeTunnel
+			if err := mc.Open(); err != nil {
+				t.Fatalf("Open() = %v, want native fallback", err)
+			}
+			t.Cleanup(func() { _ = mc.Close() })
+			if mc.IsUsingTunnel() {
+				t.Fatal("mismatched relay selected an AMT tunnel")
+			}
+			mu.Lock()
+			n := len(*handed)
+			mu.Unlock()
+			if n != 1 {
+				t.Fatalf("native bind seam called %d times, want 1", n)
+			}
+			if tt.v6 {
+				if mc.conn6 == nil {
+					t.Fatal("native IPv6 socket was not published")
+				}
+			} else if mc.conn4 == nil {
+				t.Fatal("native IPv4 socket was not published")
+			}
+		})
 	}
 }
 

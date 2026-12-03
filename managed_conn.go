@@ -151,15 +151,11 @@ func (mc *ManagedConn) Open() error {
 	mc.mu.Unlock()
 	defer close(openDone)
 
-	// An IPv4 (S,G) joins with IGMPv3 and an IPv6 one with MLDv2. A pair that
-	// mixes the families is neither, and a v4-mapped address would take the
-	// IPv6 native join with an IPv4 group in it.
-	if !mc.SrcAddr.IsValid() || !mc.GroupAddr.IsValid() || mc.SrcAddr.Is4() != mc.GroupAddr.Is4() ||
-		mc.SrcAddr.Is4In6() || mc.GroupAddr.Is4In6() {
-		return fmt.Errorf("AMT source and group must be addresses of one family: (%s,%s)", mc.SrcAddr, mc.GroupAddr)
+	if err := validateAMTFamilies(mc.SrcAddr, mc.GroupAddr); err != nil {
+		return err
 	}
 
-	hasRelay := len(mc.RelayAddr.IP) > 0
+	hasRelay := relayMatchesGroup(mc.RelayAddr, mc.GroupAddr)
 	probeWindow, relayHandshakeTimeout := resolveTimeouts(mc.Timeout, mc.ProbeWindow, mc.RelayHandshakeTimeout)
 	plan := planManagedOpen(mc.Mode, hasRelay, mc.EnableDRIAD, probeWindow)
 	useDRIAD := plan.UseDRIAD
@@ -256,6 +252,21 @@ func (mc *ManagedConn) Open() error {
 	return nil
 }
 
+// validateAMTFamilies rejects combinations that cannot share one AMT data
+// plane. An IPv4 (S,G) joins with IGMPv3 and an IPv6 one with MLDv2; a mixed
+// pair is neither. Relay-family selection is handled by each transport path,
+// because a relay may be an outer endpoint of a different family.
+func validateAMTFamilies(source, group netip.Addr) error {
+	// An IPv4 (S,G) joins with IGMPv3 and an IPv6 one with MLDv2. A pair that
+	// mixes the families is neither, and a v4-mapped address is not a valid
+	// native join family of its own.
+	if !source.IsValid() || !group.IsValid() || source.Is4() != group.Is4() ||
+		source.Is4In6() || group.Is4In6() {
+		return fmt.Errorf("AMT source and group must be addresses of one family: (%s,%s)", source, group)
+	}
+	return nil
+}
+
 // subscribeRelay builds the relay manager config, gets the shared RelayManager
 // and subscribes this connection's (S,G,port) on it. Open and MoveToTunnel share
 // it. gate, when non-nil, is asked about every datagram and drops it on false;
@@ -277,6 +288,7 @@ func (mc *ManagedConn) subscribeRelay(done chan struct{}, readBuffer chan *DataP
 
 	var config RelayManagerConfig
 	if useDRIAD {
+		transportCfg.RelayAddr = net.UDPAddr{}
 		config = DefaultRelayManagerConfigWithDRIAD(mc.SrcAddr)
 		config.DNSServers = append([]string(nil), mc.DNSServers...)
 	} else {
@@ -356,7 +368,7 @@ func (mc *ManagedConn) MoveToTunnel(timeout time.Duration) error {
 		return nil
 	case native == nil:
 		return fmt.Errorf("connection is not open")
-	case len(mc.RelayAddr.IP) == 0 && !mc.EnableDRIAD:
+	case !relayMatchesGroup(mc.RelayAddr, mc.GroupAddr) && !(len(mc.RelayAddr.IP) == 0 && mc.EnableDRIAD):
 		return fmt.Errorf("no AMT relay configured to move to")
 	}
 

@@ -89,6 +89,7 @@ type MulticastConn struct {
 	managed *ManagedConn
 
 	pathMu         sync.RWMutex
+	conn6CloseOnce sync.Once
 	activeTunnel   bool
 	wantTunnel     bool
 	tunnelErr      error
@@ -146,7 +147,8 @@ func (mc *MulticastConn) Open() error {
 	addr := netip.AddrPortFrom(mc.GroupAddr, mc.GroupPort)
 	dstAddr := net.UDPAddrFromAddrPort(addr)
 	probeWindow, _ := resolveTimeouts(mc.Timeout, mc.ProbeWindow, mc.RelayHandshakeTimeout)
-	if len(prog) > 0 && planProbe(mc.Mode, len(mc.RelayAddr.IP) > 0, probeWindow).TunnelOnFailure {
+	relayConfigured := relayMatchesGroup(mc.RelayAddr, mc.GroupAddr)
+	if len(prog) > 0 && planProbe(mc.Mode, relayConfigured, probeWindow).TunnelOnFailure {
 		return errFilterNeedsNative
 	}
 
@@ -155,7 +157,7 @@ func (mc *MulticastConn) Open() error {
 		// AMTModeTunnel fail closed in its own use case: a bind error returned
 		// here, so mc.amtGw was never constructed on precisely the hosts where
 		// an operator selects the mode. See probePlan.attemptNative.
-		plan := planProbe(mc.Mode, len(mc.RelayAddr.IP) > 0, probeWindow)
+		plan := planProbe(mc.Mode, relayConfigured, probeWindow)
 
 		if plan.attemptNative() {
 			conn, err := listenMulticastUDP6("udp6", mc.IFace, mc.SrcAddr, dstAddr, prog, mc.Timestamp, mc.TTL, ControlFlags6, mc.RcvBufBytes, mc.SndBufBytes)
@@ -245,7 +247,7 @@ func (mc *MulticastConn) Open() error {
 	// selected AMTModeTunnel never pays for a socket on this path, so the bind
 	// can neither fail the tunnel out from under them nor emit an IGMP
 	// join/leave pair for a group nothing here will read.
-	plan := planProbe(mc.Mode, len(mc.RelayAddr.IP) > 0, probeWindow)
+	plan := planProbe(mc.Mode, relayConfigured, probeWindow)
 
 	if plan.attemptNative() {
 		conn, err := listenMulticastUDP4("udp4", mc.IFace, mc.SrcAddr, dstAddr, prog, mc.Timestamp, mc.TTL, ControlFlags4, mc.RcvBufBytes, mc.SndBufBytes)
@@ -438,7 +440,7 @@ func (mc *MulticastConn) openTunnel() (err error) {
 			mc.pathMu.Lock()
 			mc.v6Fallback = true
 			mc.pathMu.Unlock()
-			_ = native.Close()
+			_ = mc.closeNative6(native)
 		}
 		if err := openManagedConn(managed); err != nil {
 			mc.pathMu.Lock()
@@ -488,6 +490,16 @@ func (mc *MulticastConn) openTunnel() (err error) {
 	mc.activeTunnel = mc.activeTunnel || (mc.wantTunnel && mc.conn4 == nil && mc.conn6 == nil)
 	mc.pathMu.Unlock()
 	return nil
+}
+
+func (mc *MulticastConn) closeNative6(conn *ipv6.PacketConn) error {
+	var err error
+	mc.conn6CloseOnce.Do(func() {
+		if conn != nil {
+			err = conn.Close()
+		}
+	})
+	return err
 }
 
 func (mc *MulticastConn) waitTunnel() *Gateway {
@@ -889,7 +901,7 @@ func (mc *MulticastConn) Close() error {
 		closeErr = conn4.Close()
 	}
 	if conn6 != nil {
-		if err := conn6.Close(); closeErr == nil {
+		if err := mc.closeNative6(conn6); closeErr == nil {
 			closeErr = err
 		}
 	}
