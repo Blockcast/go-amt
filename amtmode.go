@@ -2,8 +2,22 @@ package amt
 
 import (
 	"errors"
+	"net"
+	"net/netip"
 	"time"
 )
+
+// relayMatchesGroup reports whether the configured relay can carry the inner
+// multicast family. The IPv4 cgo Gateway and the managed IPv6 path are
+// separate data planes; treating a relay of the other family as configured
+// selects a path that cannot deliver the group. Callers then plan as if no
+// relay were configured, preserving a native join where one is available.
+func relayMatchesGroup(relay net.UDPAddr, group netip.Addr) bool {
+	if len(relay.IP) == 0 || relay.IP.To16() == nil || !group.IsValid() || group.Is4In6() {
+		return false
+	}
+	return (relay.IP.To4() != nil) == group.Is4()
+}
 
 // errFilterNeedsNative is returned by Open when a MulticastConn.Filter is set
 // on a configuration that could deliver over the AMT tunnel, which cannot
