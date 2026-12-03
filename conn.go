@@ -19,6 +19,11 @@ import (
 
 var _ net.PacketConn = (*MulticastConn)(nil)
 
+// openManagedConn is a narrow seam for the IPv6 fallback opener. The real
+// implementation is the method call below; keeping the call replaceable lets
+// tests drive a relay-open failure without depending on DNS or a live relay.
+var openManagedConn = func(mc *ManagedConn) error { return mc.Open() }
+
 // nativeConn and probeNativeTraffic live in probe.go, which carries no build
 // tags so ManagedConn can share them; see the note there.
 
@@ -435,7 +440,7 @@ func (mc *MulticastConn) openTunnel() (err error) {
 			mc.pathMu.Unlock()
 			_ = native.Close()
 		}
-		if err := managed.Open(); err != nil {
+		if err := openManagedConn(managed); err != nil {
 			mc.pathMu.Lock()
 			mc.tunnelErr = err
 			mc.activeTunnel = false
@@ -601,6 +606,9 @@ func (mc *MulticastConn) ReadBatch(ms []ipv4.Message, flags int) (int, error) {
 	}
 	if managed := mc.waitManaged(); managed != nil {
 		return managed.ReadBatch(ms, flags)
+	}
+	if tunnelErr := mc.tunnelError(); tunnelErr != nil {
+		return 0, tunnelErr
 	}
 	gw := mc.waitTunnel()
 	if gw == nil {
@@ -770,6 +778,9 @@ func (mc *MulticastConn) ReadFromWithControlMessage(buf []byte) (n int, cm *ipv4
 	}
 	if managed := mc.waitManaged(); managed != nil {
 		return managed.ReadFromWithControlMessage(buf)
+	}
+	if tunnelErr := mc.tunnelError(); tunnelErr != nil {
+		return 0, nil, nil, tunnelErr
 	}
 	gw := mc.waitTunnel()
 	if gw == nil {
