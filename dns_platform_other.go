@@ -2,4 +2,6 @@
 
 package amt
 
-func platformDNSServers() []string { return nil }
+import "context"
+
+func platformDNSServers(context.Context) []string { return nil }
