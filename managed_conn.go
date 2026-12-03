@@ -55,7 +55,8 @@ type ManagedConn struct {
 	RequestECN bool
 
 	// DRIAD discovery configuration (RFC 8777)
-	// When EnableDRIAD is true and RelayAddr is empty, discovers relay via DNS
+	// When EnableDRIAD is true and no usable same-family RelayAddr is configured,
+	// discovers a relay via DNS.
 	EnableDRIAD bool
 	// DNSServers are optional DNS endpoints used by DRIAD discovery.
 	DNSServers []string
