@@ -430,9 +430,13 @@ func resolveRelayAddr(ctx context.Context, record *AMTRelayRecord, config DRIADC
 	// host-type relays behind a black-holing resolver multiplies one stall by
 	// the number of records. config.Timeout bounds the AMTRELAY query; this
 	// gives each name the same budget.
-	if config.Timeout > 0 {
+	lookupTimeout := config.Timeout
+	if lookupTimeout <= 0 {
+		lookupTimeout = DefaultDNSDTimeout
+	}
+	if lookupTimeout > 0 {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, config.Timeout)
+		ctx, cancel = context.WithTimeout(ctx, lookupTimeout)
 		defer cancel()
 	}
 

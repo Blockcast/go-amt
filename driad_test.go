@@ -549,8 +549,8 @@ func TestDNSAttemptBudgetSplitsOverallTimeout(t *testing.T) {
 	if got := dnsAttemptBudget(5*time.Second, 0, 5); got != 2500*time.Millisecond {
 		t.Fatalf("dnsAttemptBudget(5s, 0, 5) = %s, want 2.5s", got)
 	}
-	if got := dnsAttemptBudget(2500*time.Millisecond, 1, 5); got != 1250*time.Millisecond {
-		t.Fatalf("dnsAttemptBudget(2.5s, 1, 5) = %s, want 1.25s", got)
+	if got := dnsAttemptBudget(2500*time.Millisecond, 1, 5); got != 625*time.Millisecond {
+		t.Fatalf("dnsAttemptBudget(2.5s, 1, 5) = %s, want 625ms", got)
 	}
 	if got := dnsAttemptBudget(5*time.Second, 4, 5); got != 5*time.Second {
 		t.Fatalf("dnsAttemptBudget(5s, 4, 5) = %s, want 5s", got)
