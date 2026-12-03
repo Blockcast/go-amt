@@ -5,6 +5,7 @@ package amt
 import (
 	"net"
 	"net/netip"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -134,6 +135,55 @@ func TestMoveToTunnelSilentRelayStaysNative(t *testing.T) {
 	}
 }
 
+func TestMoveToTunnelRelayPlan(t *testing.T) {
+	group4 := netip.MustParseAddr("232.0.0.1")
+	group6 := netip.MustParseAddr("ff3e::1")
+	for _, tc := range []struct {
+		name      string
+		relay     net.UDPAddr
+		group     netip.Addr
+		driad     bool
+		wantDRIAD bool
+		wantError bool
+	}{
+		{
+			name:      "mismatched relay rejects without DRIAD",
+			relay:     net.UDPAddr{IP: net.ParseIP("2001:db8::1")},
+			group:     group4,
+			wantError: true,
+		},
+		{
+			name:      "mismatched relay uses DRIAD",
+			relay:     net.UDPAddr{IP: net.ParseIP("2001:db8::1")},
+			group:     group4,
+			driad:     true,
+			wantDRIAD: true,
+		},
+		{
+			name:  "matching relay wins over DRIAD",
+			relay: net.UDPAddr{IP: net.ParseIP("192.0.2.1")},
+			group: group4,
+			driad: true,
+		},
+		{
+			name:      "empty relay uses DRIAD",
+			group:     group6,
+			driad:     true,
+			wantDRIAD: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gotDRIAD, err := moveToTunnelRelayPlan(tc.relay, tc.group, tc.driad)
+			if (err != nil) != tc.wantError {
+				t.Fatalf("error = %v, want error = %v", err, tc.wantError)
+			}
+			if gotDRIAD != tc.wantDRIAD {
+				t.Fatalf("useDRIAD = %v, want %v", gotDRIAD, tc.wantDRIAD)
+			}
+		})
+	}
+}
+
 func TestMoveToTunnelRejectsMismatchedRelay(t *testing.T) {
 	tests := []struct {
 		name  string
@@ -159,26 +209,35 @@ func TestMoveToTunnelRejectsMismatchedRelay(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var mc ManagedConn
+			var nativeOpenCheck func() error
 			if tt.v6 {
 				udp, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6loopback})
 				if err != nil {
 					t.Skipf("IPv6 loopback unavailable: %v", err)
 				}
 				mc.nativeConn6 = ipv6.NewPacketConn(udp)
+				nativeOpenCheck = func() error { return udp.SetReadDeadline(time.Now()) }
 			} else {
 				udp, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 				if err != nil {
 					t.Fatal(err)
 				}
 				mc.nativeConn = ipv4.NewPacketConn(udp)
+				nativeOpenCheck = func() error { return udp.SetReadDeadline(time.Now()) }
 			}
 			t.Cleanup(func() { _ = mc.Close() })
 			mc.SrcAddr = tt.src
 			mc.GroupAddr = tt.group
 			mc.RelayAddr = net.UDPAddr{IP: tt.relay, Port: 2268}
 
-			if err := mc.MoveToTunnel(time.Second); err == nil {
-				t.Fatal("MoveToTunnel succeeded with a relay from the other address family")
+			if err := mc.MoveToTunnel(time.Second); err == nil || !strings.Contains(err.Error(), "no AMT relay configured") {
+				t.Fatalf("MoveToTunnel error = %v, want the mismatched-family relay guard", err)
+			}
+			if mc.IsUsingTunnel() {
+				t.Fatal("MoveToTunnel marked the connection as tunnelling after rejecting the relay")
+			}
+			if err := nativeOpenCheck(); err != nil {
+				t.Fatalf("native socket was closed after rejecting the relay: %v", err)
 			}
 		})
 	}

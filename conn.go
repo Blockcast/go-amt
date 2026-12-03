@@ -62,7 +62,8 @@ type MulticastConn struct {
 	// by configuration clone from deciding the delivery path (BLO-28640).
 	Mode AMTMode
 
-	// EnableDRIAD enables RFC 8777 relay discovery when RelayAddr is empty.
+	// EnableDRIAD enables RFC 8777 relay discovery on the managed/mobile path
+	// when no usable same-family RelayAddr is configured.
 	EnableDRIAD bool
 	// DNSServers are optional DNS endpoints used by DRIAD discovery on the
 	// managed/mobile path. They are accepted on all builds for config parity.

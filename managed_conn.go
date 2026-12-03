@@ -55,7 +55,8 @@ type ManagedConn struct {
 	RequestECN bool
 
 	// DRIAD discovery configuration (RFC 8777)
-	// When EnableDRIAD is true and RelayAddr is empty, discovers relay via DNS
+	// When EnableDRIAD is true and no usable same-family RelayAddr is configured,
+	// discovers a relay via DNS.
 	EnableDRIAD bool
 	// DNSServers are optional DNS endpoints used by DRIAD discovery.
 	DNSServers []string
@@ -368,8 +369,10 @@ func (mc *ManagedConn) MoveToTunnel(timeout time.Duration) error {
 		return nil
 	case native == nil:
 		return fmt.Errorf("connection is not open")
-	case !relayMatchesGroup(mc.RelayAddr, mc.GroupAddr) && !(len(mc.RelayAddr.IP) == 0 && mc.EnableDRIAD):
-		return fmt.Errorf("no AMT relay configured to move to")
+	}
+	useDRIAD, err := moveToTunnelRelayPlan(mc.RelayAddr, mc.GroupAddr, mc.EnableDRIAD)
+	if err != nil {
+		return err
 	}
 
 	first := make(chan struct{})
@@ -381,7 +384,7 @@ func (mc *ManagedConn) MoveToTunnel(timeout time.Duration) error {
 		return isFirst || live.Load()
 	}
 	_, relayHandshakeTimeout := resolveTimeouts(mc.Timeout, mc.ProbeWindow, mc.RelayHandshakeTimeout)
-	rm, sub, subID, err := mc.subscribeRelay(done, readBuffer, relayHandshakeTimeout, mc.EnableDRIAD && len(mc.RelayAddr.IP) == 0, gate)
+	rm, sub, subID, err := mc.subscribeRelay(done, readBuffer, relayHandshakeTimeout, useDRIAD, gate)
 	if err != nil {
 		return err
 	}
@@ -413,6 +416,16 @@ func (mc *ManagedConn) MoveToTunnel(timeout time.Duration) error {
 	// Closing the socket releases the native join and wakes any reader parked on
 	// it; that reader sees usingTunnel and retries on the tunnel.
 	return native.Close()
+}
+
+func moveToTunnelRelayPlan(relay net.UDPAddr, group netip.Addr, enableDRIAD bool) (bool, error) {
+	if relayMatchesGroup(relay, group) {
+		return false, nil
+	}
+	if enableDRIAD {
+		return true, nil
+	}
+	return false, fmt.Errorf("no AMT relay configured to move to")
 }
 
 // movedToTunnel reports whether the connection switched to the tunnel, which is

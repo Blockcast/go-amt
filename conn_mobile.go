@@ -36,7 +36,8 @@ type MulticastConn struct {
 	// configuration without tag-specific code. It is forwarded to ManagedConn
 	// below, which is where this build makes the native-vs-tunnel decision.
 	Mode AMTMode
-	// EnableDRIAD enables RFC 8777 relay discovery when RelayAddr is empty.
+	// EnableDRIAD enables RFC 8777 relay discovery when no usable same-family
+	// RelayAddr is configured.
 	EnableDRIAD bool
 	// DNSServers are platform-selected DNS endpoints used by DRIAD discovery.
 	// The mobile wrapper delegates to ManagedConn; keep this field here so the
