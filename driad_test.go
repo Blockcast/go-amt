@@ -452,7 +452,7 @@ func TestSystemDNSServerReadsResolvConf(t *testing.T) {
 	if got := systemDNSServer(); got != "10.96.0.10:53" {
 		t.Fatalf("systemDNSServer() = %q, want the resolv.conf nameserver 10.96.0.10:53", got)
 	}
-	if got, want := systemDNSServers(), []string{"10.96.0.10:53", "[2001:db8::53]:53"}; !slices.Equal(got, want) {
+	if got, want := systemDNSServers(context.Background()), []string{"10.96.0.10:53", "[2001:db8::53]:53"}; !slices.Equal(got, want) {
 		t.Fatalf("systemDNSServers() = %v, want %v", got, want)
 	}
 
@@ -507,7 +507,7 @@ func TestNormalizeDNSServers(t *testing.T) {
 func TestConfiguredDNSServersOverridePlatformDiscovery(t *testing.T) {
 	// dnsServers must not append system candidates to an explicit override:
 	// callers use this to isolate discovery to a network-scoped resolver.
-	got := dnsServers([]string{"192.0.2.53"})
+	got := dnsServers(context.Background(), []string{"192.0.2.53"})
 	want := []string{"192.0.2.53:53"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("dnsServers(configured) = %v, want %v", got, want)
@@ -521,7 +521,7 @@ func TestBlankConfiguredDNSServersUseSystemDiscovery(t *testing.T) {
 	}
 	t.Cleanup(func(old string) func() { return func() { resolvConfPath = old } }(resolvConfPath))
 	resolvConfPath = path
-	got := dnsServers([]string{"", "  "})
+	got := dnsServers(context.Background(), []string{"", "  "})
 	if want := []string{"192.0.2.53:53"}; !slices.Equal(got, want) {
 		t.Fatalf("dnsServers(blank override) = %v, want %v", got, want)
 	}
@@ -546,10 +546,13 @@ func TestQueryAMTRelayRecordsFailsOverDNSCandidates(t *testing.T) {
 }
 
 func TestDNSAttemptBudgetSplitsOverallTimeout(t *testing.T) {
-	if got := dnsAttemptBudget(5*time.Second, 5); got != time.Second {
-		t.Fatalf("dnsAttemptBudget(5s, 5) = %s, want 1s", got)
+	if got := dnsAttemptBudget(5*time.Second, 0, 5); got != 2500*time.Millisecond {
+		t.Fatalf("dnsAttemptBudget(5s, 0, 5) = %s, want 2.5s", got)
 	}
-	if got := dnsAttemptBudget(5*time.Second, 1); got != 5*time.Second {
-		t.Fatalf("dnsAttemptBudget(5s, 1) = %s, want 5s", got)
+	if got := dnsAttemptBudget(2500*time.Millisecond, 1, 5); got != 1250*time.Millisecond {
+		t.Fatalf("dnsAttemptBudget(2.5s, 1, 5) = %s, want 1.25s", got)
+	}
+	if got := dnsAttemptBudget(5*time.Second, 4, 5); got != 5*time.Second {
+		t.Fatalf("dnsAttemptBudget(5s, 4, 5) = %s, want 5s", got)
 	}
 }

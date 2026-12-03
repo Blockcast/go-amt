@@ -199,7 +199,7 @@ func queryAMTRelayRecords(ctx context.Context, queryName string, config DRIADCon
 	// 127.0.0.53) while the platform has usable DNS servers in its network
 	// properties. Try every discovered server so one dead candidate does not
 	// turn a valid AMTRELAY RRset into an HTTP-only playback session.
-	servers := dnsServers(config.DNSServers)
+	servers := dnsServers(ctx, config.DNSServers)
 	if len(servers) == 0 {
 		return nil, fmt.Errorf("no DNS nameservers available for DRIAD discovery")
 	}
@@ -215,7 +215,7 @@ func queryAMTRelayRecords(ctx context.Context, queryName string, config DRIADCon
 		if remaining <= 0 {
 			break
 		}
-		attemptBudget := dnsAttemptBudget(remaining, len(servers)-i)
+		attemptBudget := dnsAttemptBudget(remaining, i, len(servers))
 		attemptCtx, attemptCancel := context.WithTimeout(queryCtx, attemptBudget)
 		resp, _, err := c.ExchangeContext(attemptCtx, msg, dnsServer)
 		attemptCancel()
@@ -251,11 +251,17 @@ func queryAMTRelayRecords(ctx context.Context, queryName string, config DRIADCon
 	return nil, lastErr
 }
 
-func dnsAttemptBudget(remaining time.Duration, attempts int) time.Duration {
-	if attempts <= 1 {
+func dnsAttemptBudget(remaining time.Duration, index, total int) time.Duration {
+	if total <= 1 || index >= total-1 {
 		return remaining
 	}
-	return remaining / time.Duration(attempts)
+	if index == 0 {
+		// Give the preferred candidate half of the remaining deadline. This
+		// avoids abandoning a valid but slow cellular resolver while retaining
+		// bounded failover for the candidates behind it.
+		return remaining / 2
+	}
+	return remaining / time.Duration(total-index)
 }
 
 // parseAMTRelayRR parses an AMTRELAY resource record
@@ -430,8 +436,10 @@ func resolveRelayAddr(ctx context.Context, record *AMTRelayRecord, config DRIADC
 		defer cancel()
 	}
 
-	// Use standard DNS resolution
-	ips, err := net.DefaultResolver.LookupIP(ctx, "ip", record.RelayAddr)
+	// Use the same resolver candidates for both halves of DRIAD. A configured
+	// or platform resolver must not be bypassed by the hostname-valued relay
+	// lookup.
+	ips, err := lookupRelayIP(ctx, record.RelayAddr, config.DNSServers)
 	if err != nil {
 		return netip.Addr{}, err
 	}
@@ -459,24 +467,75 @@ func resolveRelayAddr(ctx context.Context, record *AMTRelayRecord, config DRIADC
 
 // getDefaultDNSServer returns a DNS server to use
 func getDefaultDNSServer(configured []string) string {
-	servers := dnsServers(configured)
+	servers := dnsServers(context.Background(), configured)
 	if len(servers) > 0 {
 		return servers[0]
 	}
 	return ""
 }
 
+// lookupRelayIP resolves a domain-valued AMTRELAY target through the same
+// configured/platform DNS candidates used for the AMTRELAY query. Each
+// candidate gets a share of the caller's remaining deadline so one dead
+// resolver cannot consume the whole discovery budget.
+func lookupRelayIP(ctx context.Context, host string, configured []string) ([]net.IP, error) {
+	servers := dnsServers(ctx, configured)
+	if len(servers) == 0 {
+		return net.DefaultResolver.LookupIP(ctx, "ip", host)
+	}
+
+	deadline, hasDeadline := ctx.Deadline()
+	var lastErr error
+	for i, server := range servers {
+		dnsServer := server
+		attemptCtx := ctx
+		var cancel context.CancelFunc
+		if hasDeadline {
+			remaining := time.Until(deadline)
+			if remaining <= 0 {
+				break
+			}
+			attemptCtx, cancel = context.WithTimeout(ctx, dnsAttemptBudget(remaining, i, len(servers)))
+		}
+		resolver := &net.Resolver{
+			PreferGo: true,
+			Dial: func(dialCtx context.Context, network, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(dialCtx, network, dnsServer)
+			},
+		}
+		ips, err := resolver.LookupIP(attemptCtx, "ip", host)
+		if cancel != nil {
+			cancel()
+		}
+		if err == nil && len(ips) > 0 {
+			return ips, nil
+		}
+		if err != nil {
+			lastErr = fmt.Errorf("%s: %w", dnsServer, err)
+		} else {
+			lastErr = fmt.Errorf("%s: no IP addresses found for %s", dnsServer, host)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("no DNS nameservers available")
+	}
+	return nil, lastErr
+}
+
 // dnsServers returns the configured DNS endpoints, or the platform's current
 // endpoints when configuration is omitted. A configured list is deliberately
 // not augmented: callers that provide DNS servers are requesting an explicit
 // override, while mobile callers normally leave it empty to use system DNS.
-func dnsServers(configured []string) []string {
+func dnsServers(ctx context.Context, configured []string) []string {
 	if len(configured) > 0 {
 		if servers := normalizeDNSServers(configured); len(servers) > 0 {
 			return servers
 		}
 	}
-	return systemDNSServers()
+	return systemDNSServers(ctx)
 }
 
 func normalizeDNSServers(servers []string) []string {
@@ -509,12 +568,12 @@ var resolvConfPath = "/etc/resolv.conf"
 // This deliberately has no guessed loopback fallback: a guessed 127.0.0.53
 // can be an unavailable systemd-resolved stub on containers and mobile
 // processes, and would hide the real resolver failure from candidate failover.
-func systemDNSServers() []string {
+func systemDNSServers(ctx context.Context) []string {
 	// Android's resolver is network-scoped and may not expose a useful
 	// resolv.conf to an application. platformDNSServers reads the same
 	// net.dns1..4 properties used by Android's resolver; on other platforms it
 	// returns nil.
-	platform := platformDNSServers()
+	platform := platformDNSServers(ctx)
 	var resolv []string
 	if cfg, err := dns.ClientConfigFromFile(resolvConfPath); err == nil {
 		resolv = cfg.Servers
@@ -533,7 +592,7 @@ func discoverDNSServers(platform, resolv []string) []string {
 // systemDNSServer is retained for source compatibility with callers that only
 // need one endpoint. New DRIAD queries use systemDNSServers and fail over.
 func systemDNSServer() string {
-	servers := systemDNSServers()
+	servers := systemDNSServers(context.Background())
 	if len(servers) == 0 {
 		return ""
 	}
