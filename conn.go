@@ -86,6 +86,7 @@ type MulticastConn struct {
 	pathMu         sync.RWMutex
 	activeTunnel   bool
 	wantTunnel     bool
+	tunnelErr      error
 	closed         bool
 	tunnelReady    chan struct{}
 	tunnelStart    chan struct{}
@@ -281,6 +282,7 @@ func (mc *MulticastConn) Open() error {
 func (mc *MulticastConn) prepareTunnel() {
 	mc.pathMu.Lock()
 	mc.wantTunnel = true
+	mc.tunnelErr = nil
 	// Native delivery remains the preferred path until the probe proves it
 	// silent. The AMT opener may run in parallel, but it is only active after
 	// arbitration selects it.
@@ -429,6 +431,10 @@ func (mc *MulticastConn) openTunnel() (err error) {
 			_ = native.Close()
 		}
 		if err := managed.Open(); err != nil {
+			mc.pathMu.Lock()
+			mc.tunnelErr = err
+			mc.activeTunnel = false
+			mc.pathMu.Unlock()
 			return err
 		}
 		mc.pathMu.Lock()
@@ -498,6 +504,12 @@ func (mc *MulticastConn) waitManaged() *ManagedConn {
 	}
 }
 
+func (mc *MulticastConn) tunnelError() error {
+	mc.pathMu.RLock()
+	defer mc.pathMu.RUnlock()
+	return mc.tunnelErr
+}
+
 func (mc *MulticastConn) isClosed() bool {
 	mc.pathMu.RLock()
 	defer mc.pathMu.RUnlock()
@@ -553,7 +565,20 @@ func (mc *MulticastConn) ReadBatch(ms []ipv4.Message, flags int) (int, error) {
 	if !mc.IsUsingTunnel() {
 		if mc.conn6 != nil {
 			// ipv6.Message and ipv4.Message are both aliases for socket.Message.
-			return mc.conn6.ReadBatch(ms, flags)
+			n, err := mc.conn6.ReadBatch(ms, flags)
+			if err == nil || mc.isClosed() {
+				return n, err
+			}
+			if managed := mc.waitManaged(); managed != nil {
+				return managed.ReadBatch(ms, flags)
+			}
+			if tunnelErr := mc.tunnelError(); tunnelErr != nil {
+				return 0, tunnelErr
+			}
+			return n, err
+		}
+		if tunnelErr := mc.tunnelError(); tunnelErr != nil {
+			return 0, tunnelErr
 		}
 		return mc.conn4.ReadBatch(ms, flags)
 	}
@@ -705,7 +730,18 @@ func (mc *MulticastConn) ReadFromWithControlMessage(buf []byte) (n int, cm *ipv4
 			// Native v6 receive: the v6 control message has a different type, so
 			// it is dropped here. Callers only consume cm on the v4 path.
 			n, _, src, err = mc.conn6.ReadFrom(buf)
+			if err != nil && !mc.isClosed() {
+				if managed := mc.waitManaged(); managed != nil {
+					return managed.ReadFromWithControlMessage(buf)
+				}
+				if tunnelErr := mc.tunnelError(); tunnelErr != nil {
+					return 0, nil, nil, tunnelErr
+				}
+			}
 			return n, nil, src, err
+		}
+		if tunnelErr := mc.tunnelError(); tunnelErr != nil {
+			return 0, nil, nil, tunnelErr
 		}
 		return mc.conn4.ReadFrom(buf)
 	}
