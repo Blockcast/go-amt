@@ -3,10 +3,15 @@
 package amt
 
 import (
+	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"golang.org/x/net/ipv4"
+	"golang.org/x/net/ipv6"
 )
 
 // newNativeModeConn opens a native-mode ManagedConn that still carries a relay
@@ -126,5 +131,55 @@ func TestMoveToTunnelSilentRelayStaysNative(t *testing.T) {
 	}
 	if err := mc.MoveToTunnel(0); err == nil {
 		t.Fatal("a zero first-data timeout must be rejected: go-amt keeps no default")
+	}
+}
+
+func TestMoveToTunnelRejectsMismatchedRelay(t *testing.T) {
+	tests := []struct {
+		name  string
+		v6    bool
+		src   netip.Addr
+		group netip.Addr
+		relay net.IP
+	}{
+		{
+			name:  "ipv4 group with ipv6 relay",
+			src:   netip.MustParseAddr("192.0.2.1"),
+			group: netip.MustParseAddr("232.0.0.1"),
+			relay: net.ParseIP("2001:db8::1"),
+		},
+		{
+			name:  "ipv6 group with ipv4 relay",
+			v6:    true,
+			src:   netip.MustParseAddr("2001:db8::1"),
+			group: netip.MustParseAddr("ff3e::1"),
+			relay: net.ParseIP("192.0.2.1"),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var mc ManagedConn
+			if tt.v6 {
+				udp, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6loopback})
+				if err != nil {
+					t.Skipf("IPv6 loopback unavailable: %v", err)
+				}
+				mc.nativeConn6 = ipv6.NewPacketConn(udp)
+			} else {
+				udp, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				mc.nativeConn = ipv4.NewPacketConn(udp)
+			}
+			t.Cleanup(func() { _ = mc.Close() })
+			mc.SrcAddr = tt.src
+			mc.GroupAddr = tt.group
+			mc.RelayAddr = net.UDPAddr{IP: tt.relay, Port: 2268}
+
+			if err := mc.MoveToTunnel(time.Second); err == nil {
+				t.Fatal("MoveToTunnel succeeded with a relay from the other address family")
+			}
+		})
 	}
 }
