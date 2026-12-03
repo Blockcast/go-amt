@@ -87,6 +87,7 @@ type MulticastConn struct {
 	activeTunnel   bool
 	wantTunnel     bool
 	tunnelErr      error
+	v6Fallback     bool
 	closed         bool
 	tunnelReady    chan struct{}
 	tunnelStart    chan struct{}
@@ -283,6 +284,7 @@ func (mc *MulticastConn) prepareTunnel() {
 	mc.pathMu.Lock()
 	mc.wantTunnel = true
 	mc.tunnelErr = nil
+	mc.v6Fallback = false
 	// Native delivery remains the preferred path until the probe proves it
 	// silent. The AMT opener may run in parallel, but it is only active after
 	// arbitration selects it.
@@ -428,6 +430,9 @@ func (mc *MulticastConn) openTunnel() (err error) {
 			// The native probe has already released the tunnel decision before
 			// this opener runs. Close that membership before sending the MLD
 			// update so a fallback never leaves both paths joined.
+			mc.pathMu.Lock()
+			mc.v6Fallback = true
+			mc.pathMu.Unlock()
 			_ = native.Close()
 		}
 		if err := managed.Open(); err != nil {
@@ -510,6 +515,12 @@ func (mc *MulticastConn) tunnelError() error {
 	return mc.tunnelErr
 }
 
+func (mc *MulticastConn) v6FallbackActive() bool {
+	mc.pathMu.RLock()
+	defer mc.pathMu.RUnlock()
+	return mc.v6Fallback
+}
+
 func (mc *MulticastConn) isClosed() bool {
 	mc.pathMu.RLock()
 	defer mc.pathMu.RUnlock()
@@ -567,6 +578,12 @@ func (mc *MulticastConn) ReadBatch(ms []ipv4.Message, flags int) (int, error) {
 			// ipv6.Message and ipv4.Message are both aliases for socket.Message.
 			n, err := mc.conn6.ReadBatch(ms, flags)
 			if err == nil || mc.isClosed() {
+				return n, err
+			}
+			if ne, ok := err.(net.Error); ok && ne.Timeout() {
+				return n, err
+			}
+			if !mc.v6FallbackActive() {
 				return n, err
 			}
 			if managed := mc.waitManaged(); managed != nil {
@@ -731,6 +748,12 @@ func (mc *MulticastConn) ReadFromWithControlMessage(buf []byte) (n int, cm *ipv4
 			// it is dropped here. Callers only consume cm on the v4 path.
 			n, _, src, err = mc.conn6.ReadFrom(buf)
 			if err != nil && !mc.isClosed() {
+				if ne, ok := err.(net.Error); ok && ne.Timeout() {
+					return n, nil, src, err
+				}
+				if !mc.v6FallbackActive() {
+					return n, nil, src, err
+				}
 				if managed := mc.waitManaged(); managed != nil {
 					return managed.ReadFromWithControlMessage(buf)
 				}

@@ -3,10 +3,26 @@
 package amt
 
 import (
+	"errors"
 	"net"
 	"testing"
 	"time"
+
+	"golang.org/x/net/ipv4"
 )
+
+func TestMulticastConnIPv6TunnelErrorReachesReaders(t *testing.T) {
+	want := errors.New("ipv6 relay unavailable")
+	mc := &MulticastConn{tunnelErr: want}
+
+	ms := []ipv4.Message{{Buffers: [][]byte{make([]byte, 64)}}}
+	if _, err := mc.ReadBatch(ms, 0); !errors.Is(err, want) {
+		t.Fatalf("ReadBatch error = %v, want %v", err, want)
+	}
+	if _, _, _, err := mc.ReadFromWithControlMessage(make([]byte, 64)); !errors.Is(err, want) {
+		t.Fatalf("ReadFromWithControlMessage error = %v, want %v", err, want)
+	}
+}
 
 // TestMulticastConnIPv6Tunnel uses the public MulticastConn surface that the
 // cgo receiver uses. IPv4 keeps its Gateway path; an IPv6 tunnel must use the
