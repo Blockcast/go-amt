@@ -14,8 +14,8 @@ import (
 // way. It has dialNativeMulticast's contract, and the pending packet it returns
 // carries no control message, an ipv6.ControlMessage being of another type.
 //
-// Tagged as the seam is: ListenMulticastUDP6 has no mobile implementation, so
-// android and ios take managed_conn_non_native6.go.
+// Mobile builds use managed_conn_native6_mobile.go; both implementations share
+// this seam and the probe/pending-packet contract.
 func (mc *ManagedConn) dialNativeMulticast6(plan probePlan) (*ipv6.PacketConn, *pendingPacket, error) {
 	dstAddr := net.UDPAddrFromAddrPort(netip.AddrPortFrom(mc.GroupAddr, mc.GroupPort))
 	conn, err := listenMulticastUDP6("udp6", mc.IFace, mc.SrcAddr, dstAddr, nil, mc.Timestamp, mc.TTL, ControlFlags6, mc.RcvBufBytes, mc.SndBufBytes)
