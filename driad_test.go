@@ -360,6 +360,41 @@ func startFakeDRIADResolver(t *testing.T, rrs ...string) (addr string, sawEDNS0 
 	return pc.LocalAddr().String(), sawEDNS0
 }
 
+func TestResolveRelayAddrUsesConfiguredDNSForHostname(t *testing.T) {
+	answer, err := dns.NewRR("relay.example. 60 IN A 192.0.2.44")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &dns.Server{PacketConn: pc, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {
+		resp := new(dns.Msg)
+		resp.SetReply(req)
+		resp.Answer = []dns.RR{answer}
+		if err := w.WriteMsg(resp); err != nil {
+			t.Errorf("WriteMsg: %v", err)
+		}
+	})}
+	go func() { _ = srv.ActivateAndServe() }()
+	t.Cleanup(func() { _ = srv.Shutdown() })
+
+	got, err := resolveRelayAddr(context.Background(), &AMTRelayRecord{
+		RelayType: 3,
+		RelayAddr: "relay.example.",
+	}, DRIADConfig{
+		DNSServers: []string{pc.LocalAddr().String()},
+		Timeout:    time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := netip.MustParseAddr("192.0.2.44"); got != want {
+		t.Fatalf("resolveRelayAddr = %s, want %s", got, want)
+	}
+}
+
 func TestParseAMTRelayRR_PackedWireAnswer(t *testing.T) {
 	// The acceptance case: an AMTRELAY RR that has been through dns.Msg.Pack
 	// and back, which is what every real answer is. Before parseAMTRelayRR
