@@ -173,3 +173,13 @@ func TestManagedTunnelHandshakeBoundIsFiltered(t *testing.T) {
 		t.Errorf("gatewayOpenTimeout(30s) = %v, want it honoured", got)
 	}
 }
+
+// BLO-61108: Auto + DRIAD with no pinned relay should still try native SSM
+// before discovering a relay (C1 §2, SSM-first). Fails today by design; the
+// post-12-11 fix flips it. Skipped-by-flag is avoided on purpose so CI shows red.
+func TestPlanManagedOpenAutoDRIADAttemptsNative(t *testing.T) {
+	p := planManagedOpen(AMTModeAuto, false, true, time.Second)
+	if !p.AttemptNative {
+		t.Fatalf("Auto+DRIAD+no relay must attempt native first, got %+v", p)
+	}
+}
