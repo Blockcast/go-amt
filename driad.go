@@ -209,7 +209,7 @@ func queryAMTRelayRecords(ctx context.Context, queryName string, config DRIADCon
 	queryCtx, queryCancel := context.WithTimeout(ctx, queryTimeout)
 	defer queryCancel()
 	deadline, _ := queryCtx.Deadline()
-	var lastErr error
+	var lastErr, rcodeErr error
 	for i, dnsServer := range servers {
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
@@ -217,7 +217,7 @@ func queryAMTRelayRecords(ctx context.Context, queryName string, config DRIADCon
 		}
 		attemptBudget := dnsAttemptBudget(remaining, i, len(servers))
 		attemptCtx, attemptCancel := context.WithTimeout(queryCtx, attemptBudget)
-		resp, _, err := c.ExchangeContext(attemptCtx, msg, dnsServer)
+		resp, err := exchangeAbortable(attemptCtx, c, msg, dnsServer)
 		attemptCancel()
 		if err != nil {
 			lastErr = fmt.Errorf("%s: %w", dnsServer, err)
@@ -228,7 +228,12 @@ func queryAMTRelayRecords(ctx context.Context, queryName string, config DRIADCon
 			continue
 		}
 		if resp.Rcode != dns.RcodeSuccess {
-			lastErr = fmt.Errorf("%s: DNS query failed with rcode: %s", dnsServer, dns.RcodeToString[resp.Rcode])
+			rcodeErr = fmt.Errorf("%s: DNS query failed with rcode: %s", dnsServer, dns.RcodeToString[resp.Rcode])
+			if resp.Rcode == dns.RcodeNameError {
+				// NXDOMAIN is the same answer from every resolver; trying
+				// more candidates can only replace it with a timeout.
+				return nil, rcodeErr
+			}
 			continue
 		}
 
@@ -245,10 +250,35 @@ func queryAMTRelayRecords(ctx context.Context, queryName string, config DRIADCon
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	// A resolver's definite answer (SERVFAIL, REFUSED) beats a later timeout.
+	if rcodeErr != nil {
+		return nil, rcodeErr
+	}
 	if lastErr == nil {
 		lastErr = fmt.Errorf("DNS query failed")
 	}
 	return nil, lastErr
+}
+
+// exchangeAbortable returns as soon as ctx is done. ExchangeContext only
+// applies the context deadline, so a cancelled parent would otherwise wait out
+// the read timeout while RelayManager.Open holds its lock.
+func exchangeAbortable(ctx context.Context, c *dns.Client, msg *dns.Msg, server string) (*dns.Msg, error) {
+	type result struct {
+		resp *dns.Msg
+		err  error
+	}
+	ch := make(chan result, 1) // buffered: the abandoned goroutine must not leak on send
+	go func() {
+		resp, _, err := c.ExchangeContext(ctx, msg.Copy(), server)
+		ch <- result{resp, err}
+	}()
+	select {
+	case r := <-ch:
+		return r.resp, r.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 func dnsAttemptBudget(remaining time.Duration, index, total int) time.Duration {
@@ -485,7 +515,7 @@ func getDefaultDNSServer(configured []string) string {
 func lookupRelayIP(ctx context.Context, host string, configured []string) ([]net.IP, error) {
 	servers := dnsServers(ctx, configured)
 	if len(servers) == 0 {
-		return net.DefaultResolver.LookupIP(ctx, "ip", host)
+		return nil, fmt.Errorf("no DNS nameservers available for DRIAD discovery")
 	}
 
 	deadline, hasDeadline := ctx.Deadline()
