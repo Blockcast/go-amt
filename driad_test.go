@@ -2,12 +2,14 @@ package amt
 
 import (
 	"context"
+	"errors"
 	"math/rand/v2"
 	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -589,5 +591,77 @@ func TestDNSAttemptBudgetSplitsOverallTimeout(t *testing.T) {
 	}
 	if got := dnsAttemptBudget(5*time.Second, 4, 5); got != 5*time.Second {
 		t.Fatalf("dnsAttemptBudget(5s, 4, 5) = %s, want 5s", got)
+	}
+}
+
+func startRcodeResolver(t *testing.T, rcode int) string {
+	t.Helper()
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &dns.Server{PacketConn: pc, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {
+		resp := new(dns.Msg)
+		resp.SetRcode(req, rcode)
+		_ = w.WriteMsg(resp)
+	})}
+	go func() { _ = srv.ActivateAndServe() }()
+	t.Cleanup(func() { _ = srv.Shutdown() })
+	return pc.LocalAddr().String()
+}
+
+func TestQueryAMTRelayRecordsNXDOMAINNotMaskedByTimeout(t *testing.T) {
+	nx := startRcodeResolver(t, dns.RcodeNameError)
+	_, err := queryAMTRelayRecords(context.Background(), "1.95.25.69.in-addr.arpa.", DRIADConfig{
+		DNSServers: []string{nx, "127.0.0.1:1"},
+		Timeout:    time.Second,
+	})
+	if err == nil || !strings.Contains(err.Error(), "NXDOMAIN") {
+		t.Fatalf("err = %v, want NXDOMAIN", err)
+	}
+}
+
+func TestQueryAMTRelayRecordsServfailBeatsLaterTimeout(t *testing.T) {
+	sf := startRcodeResolver(t, dns.RcodeServerFailure)
+	// A silent UDP socket makes the second candidate time out.
+	silent, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = silent.Close() })
+	_, err = queryAMTRelayRecords(context.Background(), "1.95.25.69.in-addr.arpa.", DRIADConfig{
+		DNSServers: []string{sf, silent.LocalAddr().String()},
+		Timeout:    500 * time.Millisecond,
+	})
+	if err == nil || !strings.Contains(err.Error(), "SERVFAIL") {
+		t.Fatalf("err = %v, want SERVFAIL", err)
+	}
+}
+
+func TestQueryAMTRelayRecordsHonoursParentCancel(t *testing.T) {
+	silent, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = silent.Close() })
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(100*time.Millisecond, cancel)
+	start := time.Now()
+	_, err = queryAMTRelayRecords(ctx, "1.95.25.69.in-addr.arpa.", DRIADConfig{
+		DNSServers: []string{silent.LocalAddr().String()},
+		Timeout:    5 * time.Second,
+	})
+	if !errors.Is(err, context.Canceled) || time.Since(start) > time.Second {
+		t.Fatalf("err = %v after %s, want context.Canceled promptly", err, time.Since(start))
+	}
+}
+
+func TestLookupRelayIPNoResolverMatchesQuery(t *testing.T) {
+	old := resolvConfPath
+	resolvConfPath = filepath.Join(t.TempDir(), "absent")
+	t.Cleanup(func() { resolvConfPath = old })
+	_, err := lookupRelayIP(context.Background(), "relay.example.", nil)
+	if err == nil || !strings.Contains(err.Error(), "no DNS nameservers available for DRIAD discovery") {
+		t.Fatalf("err = %v", err)
 	}
 }
