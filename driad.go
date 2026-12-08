@@ -245,7 +245,7 @@ func queryAMTRelayRecords(ctx context.Context, queryName string, config DRIADCon
 		}
 
 		if !config.AllowUnauthenticated && !resp.AuthenticatedData {
-			rcodeErr = fmt.Errorf("%s: AMTRELAY answer is not DNSSEC-authenticated (AD bit clear)", dnsServer)
+			rcodeErr = fmt.Errorf("%s: AMTRELAY answer is not DNSSEC-authenticated (AD bit clear; set DRIADConfig.AllowUnauthenticated / RelayManagerConfig.DRIADAllowUnauthenticated to accept unsigned zones)", dnsServer)
 			continue
 		}
 
@@ -283,6 +283,12 @@ func exchangeAbortable(ctx context.Context, c *dns.Client, msg *dns.Msg, server 
 	ch := make(chan result, 1) // buffered: the abandoned goroutine must not leak on send
 	go func() {
 		resp, _, err := c.ExchangeContext(ctx, msg.Copy(), server)
+		if err == nil && resp != nil && resp.Truncated {
+			// DO makes answers larger; retry over TCP like net.Resolver does.
+			tc := *c
+			tc.Net = "tcp"
+			resp, _, err = tc.ExchangeContext(ctx, msg.Copy(), server)
+		}
 		ch <- result{resp, err}
 	}()
 	select {
@@ -584,7 +590,7 @@ func lookupAddrsAD(ctx context.Context, server, host string, requireAD bool) ([]
 			err = fmt.Errorf("DNS query failed with rcode: %s", dns.RcodeToString[resp.Rcode])
 		}
 		if err == nil && requireAD && !resp.AuthenticatedData {
-			err = fmt.Errorf("%s answer for %s is not DNSSEC-authenticated (AD bit clear)", dns.TypeToString[qt], host)
+			err = fmt.Errorf("%s answer for %s is not DNSSEC-authenticated (AD bit clear; see AllowUnauthenticated)", dns.TypeToString[qt], host)
 		}
 		if err != nil {
 			// Any failed family poisons the lookup: a stripped AAAA must not

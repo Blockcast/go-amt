@@ -699,3 +699,29 @@ func TestResolveRelayAddrRejectsUnauthenticatedHostname(t *testing.T) {
 		t.Fatalf("unsigned address accepted: %s", got)
 	}
 }
+
+func TestLookupAddrsADUnauthenticatedAAAA(t *testing.T) {
+	a, _ := dns.NewRR("relay.example. 60 IN A 192.0.2.44")
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &dns.Server{PacketConn: pc, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {
+		resp := new(dns.Msg)
+		resp.SetReply(req)
+		resp.AuthenticatedData = req.Question[0].Qtype == dns.TypeA // AAAA unsigned
+		if req.Question[0].Qtype == dns.TypeA {
+			resp.Answer = []dns.RR{a}
+		}
+		_ = w.WriteMsg(resp)
+	})}
+	go func() { _ = srv.ActivateAndServe() }()
+	t.Cleanup(func() { _ = srv.Shutdown() })
+	addr := pc.LocalAddr().String()
+	if ips, err := lookupAddrsAD(context.Background(), addr, "relay.example.", true); err == nil {
+		t.Fatalf("unauthenticated AAAA accepted: %v", ips)
+	}
+	if ips, err := lookupAddrsAD(context.Background(), addr, "relay.example.", false); err != nil || len(ips) != 1 {
+		t.Fatalf("opt-in: ips=%v err=%v", ips, err)
+	}
+}
