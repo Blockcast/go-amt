@@ -38,6 +38,13 @@ type DRIADConfig struct {
 
 	// Timeout for DNS queries
 	Timeout time.Duration
+
+	// AllowUnauthenticated accepts AMTRELAY and relay-address answers that the
+	// resolver did not DNSSEC-validate (AD bit clear). The zero value fails
+	// closed: only answers with AD set are used, so DNSServers must name a
+	// trusted validating resolver (ideally over a protected channel).
+	// shortcut: no local RRSIG validation; add one if non-validating resolvers must be supported.
+	AllowUnauthenticated bool
 }
 
 // DefaultDRIADConfig returns a config with sensible defaults
@@ -193,7 +200,7 @@ func queryAMTRelayRecords(ctx context.Context, queryName string, config DRIADCon
 	// the 512-byte DNS floor quickly. Without EDNS0 the answer comes back
 	// truncated and the records we would have load balanced across are the ones
 	// that get dropped.
-	msg.SetEdns0(dns.DefaultMsgSize, false)
+	msg.SetEdns0(dns.DefaultMsgSize, true) // DO: ask the resolver to validate
 
 	// A mobile process can inherit a stale or loopback resolver (for example
 	// 127.0.0.53) while the platform has usable DNS servers in its network
@@ -237,6 +244,11 @@ func queryAMTRelayRecords(ctx context.Context, queryName string, config DRIADCon
 			continue
 		}
 
+		if !config.AllowUnauthenticated && !resp.AuthenticatedData {
+			rcodeErr = fmt.Errorf("%s: AMTRELAY answer is not DNSSEC-authenticated (AD bit clear; set DRIADConfig.AllowUnauthenticated / RelayManagerConfig.DRIADAllowUnauthenticated to accept unsigned zones)", dnsServer)
+			continue
+		}
+
 		// Parse AMTRELAY records from answer section.
 		var records []AMTRelayRecord
 		for _, rr := range resp.Answer {
@@ -271,6 +283,12 @@ func exchangeAbortable(ctx context.Context, c *dns.Client, msg *dns.Msg, server 
 	ch := make(chan result, 1) // buffered: the abandoned goroutine must not leak on send
 	go func() {
 		resp, _, err := c.ExchangeContext(ctx, msg.Copy(), server)
+		if err == nil && resp != nil && resp.Truncated {
+			// DO makes answers larger; retry over TCP like net.Resolver does.
+			tc := *c
+			tc.Net = "tcp"
+			resp, _, err = tc.ExchangeContext(ctx, msg.Copy(), server)
+		}
 		ch <- result{resp, err}
 	}()
 	select {
@@ -473,7 +491,7 @@ func resolveRelayAddr(ctx context.Context, record *AMTRelayRecord, config DRIADC
 	// Use the same resolver candidates for both halves of DRIAD. A configured
 	// or platform resolver must not be bypassed by the hostname-valued relay
 	// lookup.
-	ips, err := lookupRelayIP(ctx, record.RelayAddr, config.DNSServers)
+	ips, err := lookupRelayIP(ctx, record.RelayAddr, config.DNSServers, !config.AllowUnauthenticated)
 	if err != nil {
 		return netip.Addr{}, err
 	}
@@ -512,7 +530,7 @@ func getDefaultDNSServer(configured []string) string {
 // configured/platform DNS candidates used for the AMTRELAY query. Each
 // candidate gets a share of the caller's remaining deadline so one dead
 // resolver cannot consume the whole discovery budget.
-func lookupRelayIP(ctx context.Context, host string, configured []string) ([]net.IP, error) {
+func lookupRelayIP(ctx context.Context, host string, configured []string, requireAD bool) ([]net.IP, error) {
 	servers := dnsServers(ctx, configured)
 	if len(servers) == 0 {
 		return nil, fmt.Errorf("no DNS nameservers available for DRIAD discovery")
@@ -531,13 +549,7 @@ func lookupRelayIP(ctx context.Context, host string, configured []string) ([]net
 			}
 			attemptCtx, cancel = context.WithTimeout(ctx, dnsAttemptBudget(remaining, i, len(servers)))
 		}
-		resolver := &net.Resolver{
-			PreferGo: true,
-			Dial: func(dialCtx context.Context, network, _ string) (net.Conn, error) {
-				return (&net.Dialer{}).DialContext(dialCtx, network, dnsServer)
-			},
-		}
-		ips, err := resolver.LookupIP(attemptCtx, "ip", host)
+		ips, err := lookupAddrsAD(attemptCtx, dnsServer, host, requireAD)
 		if cancel != nil {
 			cancel()
 		}
@@ -557,6 +569,53 @@ func lookupRelayIP(ctx context.Context, host string, configured []string) ([]net
 		lastErr = fmt.Errorf("no DNS nameservers available")
 	}
 	return nil, lastErr
+}
+
+// lookupAddrsAD asks one resolver for A and AAAA with DO set. With requireAD
+// an answer whose AD bit is clear is an error, never a partial result.
+func lookupAddrsAD(ctx context.Context, server, host string, requireAD bool) ([]net.IP, error) {
+	c := new(dns.Client)
+	var ips []net.IP
+	var firstErr error
+	for _, qt := range []uint16{dns.TypeA, dns.TypeAAAA} {
+		msg := new(dns.Msg)
+		msg.SetQuestion(dns.Fqdn(host), qt)
+		msg.RecursionDesired = true
+		msg.SetEdns0(dns.DefaultMsgSize, true)
+		resp, err := exchangeAbortable(ctx, c, msg, server)
+		if err == nil && resp == nil {
+			err = fmt.Errorf("nil DNS response")
+		}
+		if err == nil && resp.Rcode != dns.RcodeSuccess && resp.Rcode != dns.RcodeNameError {
+			err = fmt.Errorf("DNS query failed with rcode: %s", dns.RcodeToString[resp.Rcode])
+		}
+		if err == nil && requireAD && !resp.AuthenticatedData {
+			err = fmt.Errorf("%s answer for %s is not DNSSEC-authenticated (AD bit clear; see AllowUnauthenticated)", dns.TypeToString[qt], host)
+		}
+		if err != nil {
+			// Any failed family poisons the lookup: a stripped AAAA must not
+			// silently steer us to an attacker-chosen A.
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		for _, rr := range resp.Answer {
+			switch r := rr.(type) {
+			case *dns.A:
+				ips = append(ips, r.A)
+			case *dns.AAAA:
+				ips = append(ips, r.AAAA)
+			}
+		}
+	}
+	if firstErr != nil && requireAD {
+		return nil, firstErr
+	}
+	if len(ips) == 0 && firstErr != nil {
+		return nil, firstErr
+	}
+	return ips, nil
 }
 
 // dnsServers returns the configured DNS endpoints, or the platform's current
