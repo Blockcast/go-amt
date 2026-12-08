@@ -275,6 +275,10 @@ type RelayManagerConfig struct {
 	// DNSTimeout is the timeout for DRIAD DNS queries
 	DNSTimeout time.Duration
 
+	// DRIADAllowUnauthenticated accepts DRIAD answers without DNSSEC
+	// validation (AD bit). Default false: fail closed, caller falls back.
+	DRIADAllowUnauthenticated bool
+
 	// MTU is the maximum transmission unit. It sizes the handshake's read
 	// buffer; the data read loop uses tunnelReadBuffer, since the relay's
 	// fragmented data messages reach it reassembled past any MTU.
@@ -447,6 +451,8 @@ func (rm *RelayManager) Open(ctx context.Context) error {
 			SourceAddr: rm.config.SourceAddr,
 			DNSServers: rm.config.DNSServers,
 			Timeout:    rm.config.DNSTimeout,
+
+			AllowUnauthenticated: rm.config.DRIADAllowUnauthenticated,
 		})
 		if err != nil {
 			return fmt.Errorf("DRIAD discovery failed: %w", err)

@@ -331,6 +331,13 @@ var driadTestSource = netip.MustParseAddr("69.25.95.1")
 // gives it rather than a hand-built RR.
 func startFakeDRIADResolver(t *testing.T, rrs ...string) (addr string, sawEDNS0 *atomic.Bool) {
 	t.Helper()
+	return startFakeDRIADResolverAD(t, true, rrs...)
+}
+
+// startFakeDRIADResolverAD answers with the AD bit set to ad. sawEDNS0 is
+// only set when the query carried EDNS0 with the DO bit.
+func startFakeDRIADResolverAD(t *testing.T, ad bool, rrs ...string) (addr string, sawEDNS0 *atomic.Bool) {
+	t.Helper()
 
 	answer := make([]dns.RR, 0, len(rrs))
 	for _, text := range rrs {
@@ -348,11 +355,12 @@ func startFakeDRIADResolver(t *testing.T, rrs ...string) (addr string, sawEDNS0 
 
 	sawEDNS0 = atomic.NewBool(false)
 	srv := &dns.Server{PacketConn: pc, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {
-		if req.IsEdns0() != nil {
+		if o := req.IsEdns0(); o != nil && o.Do() {
 			sawEDNS0.Store(true)
 		}
 		resp := new(dns.Msg)
 		resp.SetReply(req)
+		resp.AuthenticatedData = ad
 		resp.Answer = answer
 		_ = w.WriteMsg(resp)
 	})}
@@ -374,6 +382,7 @@ func TestResolveRelayAddrUsesConfiguredDNSForHostname(t *testing.T) {
 	srv := &dns.Server{PacketConn: pc, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {
 		resp := new(dns.Msg)
 		resp.SetReply(req)
+		resp.AuthenticatedData = true
 		resp.Answer = []dns.RR{answer}
 		if err := w.WriteMsg(resp); err != nil {
 			t.Errorf("WriteMsg: %v", err)
@@ -660,8 +669,33 @@ func TestLookupRelayIPNoResolverMatchesQuery(t *testing.T) {
 	old := resolvConfPath
 	resolvConfPath = filepath.Join(t.TempDir(), "absent")
 	t.Cleanup(func() { resolvConfPath = old })
-	_, err := lookupRelayIP(context.Background(), "relay.example.", nil)
+	_, err := lookupRelayIP(context.Background(), "relay.example.", nil, true)
 	if err == nil || !strings.Contains(err.Error(), "no DNS nameservers available for DRIAD discovery") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestQueryAMTRelayRecordsRejectsUnauthenticated(t *testing.T) {
+	const rr = "1.95.25.69.in-addr.arpa. 300 IN AMTRELAY 10 0 1 192.0.2.10"
+	resolver, sawDO := startFakeDRIADResolverAD(t, false, rr)
+	cfg := DRIADConfig{DNSServers: []string{resolver}, Timeout: time.Second}
+	if recs, err := queryAMTRelayRecords(context.Background(), "1.95.25.69.in-addr.arpa.", cfg); err == nil || !strings.Contains(err.Error(), "DNSSEC") {
+		t.Fatalf("unsigned answer accepted: recs=%v err=%v", recs, err)
+	}
+	if !sawDO.Load() {
+		t.Fatal("query did not set the DO bit")
+	}
+	cfg.AllowUnauthenticated = true
+	if recs, err := queryAMTRelayRecords(context.Background(), "1.95.25.69.in-addr.arpa.", cfg); err != nil || len(recs) != 1 {
+		t.Fatalf("opt-in unsigned: recs=%v err=%v", recs, err)
+	}
+}
+
+func TestResolveRelayAddrRejectsUnauthenticatedHostname(t *testing.T) {
+	resolver, _ := startFakeDRIADResolverAD(t, false, "relay.example. 60 IN A 192.0.2.44")
+	rec := &AMTRelayRecord{RelayType: 3, RelayAddr: "relay.example."}
+	cfg := DRIADConfig{DNSServers: []string{resolver}, Timeout: time.Second}
+	if got, err := resolveRelayAddr(context.Background(), rec, cfg); err == nil {
+		t.Fatalf("unsigned address accepted: %s", got)
 	}
 }
