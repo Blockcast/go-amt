@@ -725,3 +725,52 @@ func TestLookupAddrsADUnauthenticatedAAAA(t *testing.T) {
 		t.Fatalf("opt-in: ips=%v err=%v", ips, err)
 	}
 }
+
+// A truncated UDP answer (DO makes them larger) must be retried over TCP on the
+// same server, and the AD bit read from the TCP response.
+func TestQueryAMTRelayRecordsRetriesTruncatedOverTCP(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pc, err := net.ListenPacket("udp", ln.Addr().String())
+	if err != nil {
+		ln.Close()
+		t.Skipf("same-port UDP unavailable: %v", err)
+	}
+	rr, err := dns.NewRR("1.95.25.69.in-addr.arpa. 300 IN AMTRELAY 10 0 1 192.0.2.10")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tcpHits atomic.Int32
+	handler := func(truncate bool) dns.Handler {
+		return dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {
+			resp := new(dns.Msg)
+			resp.SetReply(req)
+			if truncate {
+				resp.Truncated = true
+			} else {
+				tcpHits.Inc()
+				resp.AuthenticatedData = true
+				resp.Answer = []dns.RR{rr}
+			}
+			_ = w.WriteMsg(resp)
+		})
+	}
+	udp := &dns.Server{PacketConn: pc, Handler: handler(true)}
+	tcp := &dns.Server{Listener: ln, Handler: handler(false)}
+	go func() { _ = udp.ActivateAndServe() }()
+	go func() { _ = tcp.ActivateAndServe() }()
+	t.Cleanup(func() { _ = udp.Shutdown(); _ = tcp.Shutdown() })
+
+	records, err := queryAMTRelayRecords(context.Background(), "1.95.25.69.in-addr.arpa.", DRIADConfig{
+		DNSServers: []string{ln.Addr().String()},
+		Timeout:    2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("queryAMTRelayRecords() error = %v", err)
+	}
+	if len(records) != 1 || tcpHits.Load() != 1 {
+		t.Fatalf("records=%+v tcpHits=%d, want one record via one TCP query", records, tcpHits.Load())
+	}
+}
