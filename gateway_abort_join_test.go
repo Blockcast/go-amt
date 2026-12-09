@@ -90,6 +90,10 @@ func TestCloseSucceedsWhenRelayQueryLacksGatewayFlag(t *testing.T) {
 	if err := gw.Open(); err != nil {
 		t.Fatalf("Open: %v", err)
 	}
+	// Open's join Update may still be in flight; wait for it so it isn't mistaken for one sent by Close.
+	if _, err := fr.WaitForUpdate(2 * time.Second); err != nil {
+		t.Fatalf("Open's join Update never reached the relay: %v", err)
+	}
 	fr.DrainUpdates()
 	if err := gw.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
