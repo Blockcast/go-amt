@@ -182,7 +182,7 @@ func (g *Gateway) createRustGateway() error {
 	defer C.free(unsafe.Pointer(cAddr))
 
 	var handle C.amt_gateway_handle_t
-	result := C.amt_gateway_new(cAddr, C.uint16_t(relayUDP.Port), false, &handle)
+	result := C.amt_gateway_new(cAddr, C.uint16_t(relayUDP.Port), &handle)
 	if result != C.AMT_RESULT_OK {
 		return fmt.Errorf("failed to create AMT gateway: %d", result)
 	}

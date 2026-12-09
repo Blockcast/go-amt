@@ -56,7 +56,7 @@ func (p *CGOProtocol) Initialize(relayAddr string, relayPort uint16) error {
 	defer C.free(unsafe.Pointer(cAddr))
 
 	var handle C.amt_gateway_handle_t
-	result := C.amt_gateway_new(cAddr, C.uint16_t(relayPort), false, &handle)
+	result := C.amt_gateway_new(cAddr, C.uint16_t(relayPort), &handle)
 	if result != C.AMT_RESULT_OK {
 		return &ProtocolError{
 			State:   AMTStateIdle,
