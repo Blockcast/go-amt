@@ -90,7 +90,12 @@ func TestCloseSucceedsWhenRelayQueryLacksGatewayFlag(t *testing.T) {
 	if err := gw.Open(); err != nil {
 		t.Fatalf("Open: %v", err)
 	}
+	fr.DrainUpdates()
 	if err := gw.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
+	}
+	// Nothing to tear down, so Close must not refresh the relay's membership timer with a join Update.
+	if _, err := fr.WaitForUpdate(500 * time.Millisecond); err == nil {
+		t.Error("Close sent a Membership Update to a relay without Teardown support")
 	}
 }

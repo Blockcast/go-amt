@@ -708,6 +708,10 @@ func (g *Gateway) handleMembershipQuery(data []byte) error {
 	}
 
 	if g.leave.Load() {
+		// No G flag: the relay does not support Teardown, so neither it nor the Update that precedes it is useful.
+		if !membershipQuery.HasGatewayAddress {
+			return g.conn.Close()
+		}
 		// The crate only builds a Teardown from Active, which takes a send_update after this Query.
 		if err = g.sendMembershipUpdate(*membershipQuery); err != nil {
 			return fmt.Errorf("error in sendMembershipUpdate: %w", err)
