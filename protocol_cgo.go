@@ -56,7 +56,7 @@ func (p *CGOProtocol) Initialize(relayAddr string, relayPort uint16) error {
 	defer C.free(unsafe.Pointer(cAddr))
 
 	var handle C.amt_gateway_handle_t
-	result := C.amt_gateway_new(cAddr, C.uint16_t(relayPort), false, &handle)
+	result := C.amt_gateway_new(cAddr, C.uint16_t(relayPort), &handle)
 	if result != C.AMT_RESULT_OK {
 		return &ProtocolError{
 			State:   AMTStateIdle,
@@ -318,6 +318,10 @@ func (p *CGOProtocol) CreateTeardownMessage() ([]byte, error) {
 
 	var outMsg C.amt_buffer_t
 	result := C.amt_gateway_send_teardown(p.handle, &outMsg)
+	// shortcut: relay without the G flag gets no Teardown; the caller skips sending on any error.
+	if result == C.AMT_RESULT_NO_GATEWAY_ADDRESS {
+		return nil, ErrTeardownUnsupported
+	}
 	if result != C.AMT_RESULT_OK {
 		return nil, &ProtocolError{
 			State:   p.state,

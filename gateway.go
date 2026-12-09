@@ -182,7 +182,7 @@ func (g *Gateway) createRustGateway() error {
 	defer C.free(unsafe.Pointer(cAddr))
 
 	var handle C.amt_gateway_handle_t
-	result := C.amt_gateway_new(cAddr, C.uint16_t(relayUDP.Port), false, &handle)
+	result := C.amt_gateway_new(cAddr, C.uint16_t(relayUDP.Port), &handle)
 	if result != C.AMT_RESULT_OK {
 		return fmt.Errorf("failed to create AMT gateway: %d", result)
 	}
@@ -284,6 +284,10 @@ func (g *Gateway) sendMembershipLeave(membershipQuery m.MembershipQueryMessage) 
 func (g *Gateway) sendTeardown(membershipQuery m.MembershipQueryMessage) error {
 	var outMsg C.amt_buffer_t
 	result := C.amt_gateway_send_teardown(g.handle, &outMsg)
+	// The relay's Query lacked the G flag: it does not support Teardown, so there is nothing to send.
+	if result == C.AMT_RESULT_NO_GATEWAY_ADDRESS {
+		return nil
+	}
 	if result != C.AMT_RESULT_OK {
 		return fmt.Errorf("failed to send teardown: %d", result)
 	}
@@ -704,6 +708,14 @@ func (g *Gateway) handleMembershipQuery(data []byte) error {
 	}
 
 	if g.leave.Load() {
+		// No G flag: the relay does not support Teardown, so neither it nor the Update that precedes it is useful.
+		if !membershipQuery.HasGatewayAddress {
+			return g.conn.Close()
+		}
+		// The crate only builds a Teardown from Active, which takes a send_update after this Query.
+		if err = g.sendMembershipUpdate(*membershipQuery); err != nil {
+			return fmt.Errorf("error in sendMembershipUpdate: %w", err)
+		}
 		if err = g.sendTeardown(*membershipQuery); err != nil {
 			return fmt.Errorf("error in sendTeardown: %w", err)
 		}
@@ -767,7 +779,11 @@ func (g *Gateway) Close() error {
 
 	g.freeHandle()
 
+	// handleMembershipQuery already closed the conn on the leave path.
 	errClose := g.conn.Close()
+	if errors.Is(errClose, net.ErrClosed) {
+		errClose = nil
+	}
 	if err == nil {
 		err = errClose
 	}
