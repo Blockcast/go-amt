@@ -1,6 +1,7 @@
 package amt
 
 import (
+	"errors"
 	"net/netip"
 	"time"
 )
@@ -195,3 +196,6 @@ func IsCGOAvailable() bool {
 	_, ok := protocolRegistry[ProtocolTypeCGO]
 	return ok
 }
+
+// ErrTeardownUnsupported means the relay does not support Teardown (no G flag in its Query).
+var ErrTeardownUnsupported = errors.New("relay does not support teardown")

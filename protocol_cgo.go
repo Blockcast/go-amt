@@ -318,6 +318,10 @@ func (p *CGOProtocol) CreateTeardownMessage() ([]byte, error) {
 
 	var outMsg C.amt_buffer_t
 	result := C.amt_gateway_send_teardown(p.handle, &outMsg)
+	// shortcut: relay without the G flag gets no Teardown; the caller skips sending on any error.
+	if result == C.AMT_RESULT_NO_GATEWAY_ADDRESS {
+		return nil, ErrTeardownUnsupported
+	}
 	if result != C.AMT_RESULT_OK {
 		return nil, &ProtocolError{
 			State:   p.state,

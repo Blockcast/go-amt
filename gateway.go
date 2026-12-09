@@ -284,6 +284,10 @@ func (g *Gateway) sendMembershipLeave(membershipQuery m.MembershipQueryMessage) 
 func (g *Gateway) sendTeardown(membershipQuery m.MembershipQueryMessage) error {
 	var outMsg C.amt_buffer_t
 	result := C.amt_gateway_send_teardown(g.handle, &outMsg)
+	// The relay's Query lacked the G flag: it does not support Teardown, so there is nothing to send.
+	if result == C.AMT_RESULT_NO_GATEWAY_ADDRESS {
+		return nil
+	}
 	if result != C.AMT_RESULT_OK {
 		return fmt.Errorf("failed to send teardown: %d", result)
 	}
@@ -704,6 +708,10 @@ func (g *Gateway) handleMembershipQuery(data []byte) error {
 	}
 
 	if g.leave.Load() {
+		// The crate only builds a Teardown from Active, which takes a send_update after this Query.
+		if err = g.sendMembershipUpdate(*membershipQuery); err != nil {
+			return fmt.Errorf("error in sendMembershipUpdate: %w", err)
+		}
 		if err = g.sendTeardown(*membershipQuery); err != nil {
 			return fmt.Errorf("error in sendTeardown: %w", err)
 		}
@@ -767,7 +775,11 @@ func (g *Gateway) Close() error {
 
 	g.freeHandle()
 
+	// handleMembershipQuery already closed the conn on the leave path.
 	errClose := g.conn.Close()
+	if errors.Is(errClose, net.ErrClosed) {
+		errClose = nil
+	}
 	if err == nil {
 		err = errClose
 	}

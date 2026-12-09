@@ -74,3 +74,23 @@ func TestTeardownJoinsTheKeepaliveBeforeFreeingTheHandle(t *testing.T) {
 		})
 	}
 }
+
+// The fake relay's Query has no G flag, so the crate answers Teardown with
+// AMT_RESULT_NO_GATEWAY_ADDRESS; a graceful Close must not report that as failure.
+func TestCloseSucceedsWhenRelayQueryLacksGatewayFlag(t *testing.T) {
+	fr := newFakeRelay(t)
+	addr := fr.Addr()
+	gw := &Gateway{
+		RelayAddr:  &addr,
+		GroupAddr:  net.ParseIP("232.0.0.1"),
+		SourceAddr: net.ParseIP("192.0.2.1"),
+		MTU:        1500,
+		Timeout:    5 * time.Second,
+	}
+	if err := gw.Open(); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}
