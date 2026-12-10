@@ -269,7 +269,12 @@ type RelayManagerConfig struct {
 	// SourceAddr is the multicast source address (required for DRIAD discovery)
 	SourceAddr netip.Addr
 
-	// DNSServers is a list of DNS servers for DRIAD discovery (optional)
+	// DoHServers overrides the DNS-over-HTTPS resolvers DRIAD queries; empty
+	// means the built-in validating list (see DRIADConfig.DoHServers).
+	DoHServers []string
+
+	// DNSServers replaces DoH with plain DNS to these servers for DRIAD
+	// discovery, for labs and tests (see DRIADConfig.DNSServers).
 	DNSServers []string
 
 	// DNSTimeout is the timeout for DRIAD DNS queries
@@ -449,6 +454,7 @@ func (rm *RelayManager) Open(ctx context.Context) error {
 
 		discovered, err := DiscoverRelays(ctx, DRIADConfig{
 			SourceAddr: rm.config.SourceAddr,
+			DoHServers: rm.config.DoHServers,
 			DNSServers: rm.config.DNSServers,
 			Timeout:    rm.config.DNSTimeout,
 

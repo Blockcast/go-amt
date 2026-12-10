@@ -6,8 +6,6 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/netip"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -483,59 +481,6 @@ func TestDiscoverRelays_OrdersWireAnswerAndSendsEDNS0(t *testing.T) {
 	}
 }
 
-func TestSystemDNSServerReadsResolvConf(t *testing.T) {
-	// Hardcoding systemd-resolved's stub made DRIAD fail outright wherever that
-	// stub is not listening -- a container pointed at a cluster DNS service, a
-	// host on plain resolvconf -- so a published AMTRELAY RRset looked like a
-	// source with no relays.
-	path := filepath.Join(t.TempDir(), "resolv.conf")
-	if err := os.WriteFile(path, []byte("nameserver 10.96.0.10\nnameserver 2001:db8::53\nsearch svc.cluster.local\n"), 0o600); err != nil {
-		t.Fatalf("write fixture: %v", err)
-	}
-	t.Cleanup(func(old string) func() { return func() { resolvConfPath = old } }(resolvConfPath))
-	resolvConfPath = path
-
-	if got := systemDNSServer(); got != "10.96.0.10:53" {
-		t.Fatalf("systemDNSServer() = %q, want the resolv.conf nameserver 10.96.0.10:53", got)
-	}
-	if got, want := systemDNSServers(context.Background()), []string{"10.96.0.10:53", "[2001:db8::53]:53"}; !slices.Equal(got, want) {
-		t.Fatalf("systemDNSServers() = %v, want %v", got, want)
-	}
-
-	// An unreadable resolv.conf must not recreate the old hardcoded
-	// 127.0.0.53 dependency. On platforms without a discoverable resolver,
-	// DRIAD reports that no nameservers are available instead.
-	resolvConfPath = filepath.Join(t.TempDir(), "absent")
-	if got := systemDNSServer(); got != "" {
-		t.Fatalf("systemDNSServer() = %q, want no guessed resolver", got)
-	}
-}
-
-func TestParseAndroidDNSProperties(t *testing.T) {
-	got := parseAndroidDNSProperties(`
-[net.dns1]: [192.0.2.53]
-[net.dns2]: [2001:db8::53]
-[net.dns3]: []
-[net.dns4]: [192.0.2.54]
-[net.hostname]: [pixel]
-`)
-	want := []string{"192.0.2.53", "2001:db8::53", "192.0.2.54"}
-	if !slices.Equal(got, want) {
-		t.Fatalf("parseAndroidDNSProperties() = %v, want %v", got, want)
-	}
-}
-
-func TestDiscoverDNSServersPrefersPlatformAndDeduplicates(t *testing.T) {
-	got := discoverDNSServers(
-		[]string{"192.0.2.53", "2001:db8::53"},
-		[]string{"10.96.0.10", "192.0.2.53"},
-	)
-	want := []string{"192.0.2.53:53", "[2001:db8::53]:53", "10.96.0.10:53"}
-	if !slices.Equal(got, want) {
-		t.Fatalf("discoverDNSServers() = %v, want %v", got, want)
-	}
-}
-
 func TestNormalizeDNSServers(t *testing.T) {
 	got := normalizeDNSServers([]string{
 		" 192.0.2.53 ",
@@ -550,26 +495,41 @@ func TestNormalizeDNSServers(t *testing.T) {
 	}
 }
 
-func TestConfiguredDNSServersOverridePlatformDiscovery(t *testing.T) {
-	// dnsServers must not append system candidates to an explicit override:
-	// callers use this to isolate discovery to a network-scoped resolver.
-	got := dnsServers(context.Background(), []string{"192.0.2.53"})
-	want := []string{"192.0.2.53:53"}
-	if !slices.Equal(got, want) {
-		t.Fatalf("dnsServers(configured) = %v, want %v", got, want)
+// With nothing configured DRIAD must use validating DoH, never the platform
+// resolver; DNSServers is an explicit plain-DNS override and is not augmented.
+func TestNewDRIADResolverChoosesTransport(t *testing.T) {
+	cases := []struct {
+		name    string
+		cfg     DRIADConfig
+		want    driadResolver
+		wantErr string
+	}{
+		{name: "default", want: driadResolver{doh: true, servers: []string{
+			"https://cloudflare-dns.com/dns-query", "https://dns.google/dns-query", "https://dns.quad9.net/dns-query"}}},
+		{name: "blank DNSServers is not an override", cfg: DRIADConfig{DNSServers: []string{"", "  "}},
+			want: driadResolver{doh: true, servers: defaultDoHServers}},
+		{name: "plain override", cfg: DRIADConfig{DNSServers: []string{"192.0.2.53"}},
+			want: driadResolver{servers: []string{"192.0.2.53:53"}}},
+		{name: "DoH override", cfg: DRIADConfig{DoHServers: []string{" https://doh.example/dns-query ", ""}},
+			want: driadResolver{doh: true, servers: []string{"https://doh.example/dns-query"}}},
+		{name: "both", cfg: DRIADConfig{DNSServers: []string{"192.0.2.53"}, DoHServers: []string{"https://doh.example/dns-query"}},
+			wantErr: "not both"},
+		{name: "cleartext DoH", cfg: DRIADConfig{DoHServers: []string{"http://doh.example/dns-query"}}, wantErr: "not an https URL"},
+		{name: "no host", cfg: DRIADConfig{DoHServers: []string{"https:///dns-query"}}, wantErr: "not an https URL"},
 	}
-}
-
-func TestBlankConfiguredDNSServersUseSystemDiscovery(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "resolv.conf")
-	if err := os.WriteFile(path, []byte("nameserver 192.0.2.53\n"), 0o600); err != nil {
-		t.Fatalf("write fixture: %v", err)
-	}
-	t.Cleanup(func(old string) func() { return func() { resolvConfPath = old } }(resolvConfPath))
-	resolvConfPath = path
-	got := dnsServers(context.Background(), []string{"", "  "})
-	if want := []string{"192.0.2.53:53"}; !slices.Equal(got, want) {
-		t.Fatalf("dnsServers(blank override) = %v, want %v", got, want)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := newDRIADResolver(tc.cfg)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("err = %v, want %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil || got.doh != tc.want.doh || !slices.Equal(got.servers, tc.want.servers) {
+				t.Fatalf("newDRIADResolver = %+v, %v; want %+v", got, err, tc.want)
+			}
+		})
 	}
 }
 
@@ -665,16 +625,6 @@ func TestQueryAMTRelayRecordsHonoursParentCancel(t *testing.T) {
 	}
 }
 
-func TestLookupRelayIPNoResolverMatchesQuery(t *testing.T) {
-	old := resolvConfPath
-	resolvConfPath = filepath.Join(t.TempDir(), "absent")
-	t.Cleanup(func() { resolvConfPath = old })
-	_, err := lookupRelayIP(context.Background(), "relay.example.", nil, true)
-	if err == nil || !strings.Contains(err.Error(), "no DNS nameservers available for DRIAD discovery") {
-		t.Fatalf("err = %v", err)
-	}
-}
-
 func TestQueryAMTRelayRecordsRejectsUnauthenticated(t *testing.T) {
 	const rr = "1.95.25.69.in-addr.arpa. 300 IN AMTRELAY 10 0 1 192.0.2.10"
 	resolver, sawDO := startFakeDRIADResolverAD(t, false, rr)
@@ -718,10 +668,10 @@ func TestLookupAddrsADUnauthenticatedAAAA(t *testing.T) {
 	go func() { _ = srv.ActivateAndServe() }()
 	t.Cleanup(func() { _ = srv.Shutdown() })
 	addr := pc.LocalAddr().String()
-	if ips, err := lookupAddrsAD(context.Background(), addr, "relay.example.", true); err == nil {
+	if ips, err := lookupAddrsAD(context.Background(), driadResolver{}, addr, "relay.example.", true); err == nil {
 		t.Fatalf("unauthenticated AAAA accepted: %v", ips)
 	}
-	if ips, err := lookupAddrsAD(context.Background(), addr, "relay.example.", false); err != nil || len(ips) != 1 {
+	if ips, err := lookupAddrsAD(context.Background(), driadResolver{}, addr, "relay.example.", false); err != nil || len(ips) != 1 {
 		t.Fatalf("opt-in: ips=%v err=%v", ips, err)
 	}
 }

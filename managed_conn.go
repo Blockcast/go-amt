@@ -58,7 +58,8 @@ type ManagedConn struct {
 	// When EnableDRIAD is true and no usable same-family RelayAddr is configured,
 	// discovers a relay via DNS.
 	EnableDRIAD bool
-	// DNSServers are optional DNS endpoints used by DRIAD discovery.
+	// DNSServers, when set, sends DRIAD over plain DNS to these servers instead
+	// of the default validating DoH resolvers (see DRIADConfig.DNSServers).
 	DNSServers []string
 
 	// Internal state

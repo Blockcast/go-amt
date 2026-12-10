@@ -39,9 +39,10 @@ type MulticastConn struct {
 	// EnableDRIAD enables RFC 8777 relay discovery when no usable same-family
 	// RelayAddr is configured.
 	EnableDRIAD bool
-	// DNSServers are platform-selected DNS endpoints used by DRIAD discovery.
-	// The mobile wrapper delegates to ManagedConn; keep this field here so the
-	// platform's network DNS selection reaches the actual discovery socket.
+	// DNSServers, when set, sends DRIAD over plain DNS to these servers instead
+	// of the default validating DoH resolvers (see DRIADConfig.DNSServers).
+	// Leave it empty on devices: the platform resolver often does not
+	// validate DNSSEC, so DRIAD would fail closed. Forwarded to ManagedConn.
 	DNSServers []string
 	// Filter mirrors the cgo build's field. ManagedConn cannot apply it, so
 	// Open rejects a non-empty Filter rather than deliver the whole flow.

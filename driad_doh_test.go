@@ -1,0 +1,335 @@
+package amt
+
+import (
+	"context"
+	"crypto/x509"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/miekg/dns"
+)
+
+const dohTestQuery = "1.95.25.69.in-addr.arpa." // BuildDRIADQuery(driadTestSource)
+
+type dohRequest struct {
+	protoMajor  int
+	method      string
+	contentType string
+	accept      string
+	query       *dns.Msg
+}
+
+// fakeDoH is an RFC 8484 resolver on an httptest TLS server that offers HTTP/2.
+type fakeDoH struct {
+	url  string
+	mu   sync.Mutex
+	reqs []dohRequest
+}
+
+func (f *fakeDoH) requests() []dohRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.reqs)
+}
+
+// startFakeDoH records each query and hands it to respond. It also makes the
+// production DoH transport trust the server for the rest of the test: only the
+// root pool is swapped, so redirects, HTTP/2 and verification stay production's.
+func startFakeDoH(t *testing.T, respond func(http.ResponseWriter, *dns.Msg)) *fakeDoH {
+	t.Helper()
+	f := &fakeDoH{}
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		query := new(dns.Msg)
+		if query.Unpack(body) != nil || len(query.Question) != 1 {
+			query = nil
+		}
+		f.mu.Lock()
+		f.reqs = append(f.reqs, dohRequest{r.ProtoMajor, r.Method, r.Header.Get("Content-Type"), r.Header.Get("Accept"), query})
+		f.mu.Unlock()
+		if query == nil {
+			http.Error(w, "not a DNS query", http.StatusBadRequest)
+			return
+		}
+		respond(w, query)
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+
+	pool := x509.NewCertPool()
+	pool.AddCert(srv.Certificate())
+	old := dohTransport
+	dohTransport = newDoHTransport(pool)
+	t.Cleanup(func() { dohTransport.CloseIdleConnections(); dohTransport = old })
+
+	f.url = srv.URL + "/dns-query"
+	return f
+}
+
+// dohAnswer answers with the rrs whose type was asked for, AD set, after edit.
+func dohAnswer(t *testing.T, edit func(*dns.Msg), rrs ...string) func(http.ResponseWriter, *dns.Msg) {
+	t.Helper()
+	var records []dns.RR
+	for _, text := range rrs {
+		rr, err := dns.NewRR(text)
+		if err != nil {
+			t.Fatalf("NewRR(%q): %v", text, err)
+		}
+		records = append(records, rr)
+	}
+	return func(w http.ResponseWriter, query *dns.Msg) {
+		resp := new(dns.Msg)
+		resp.SetReply(query)
+		resp.AuthenticatedData = true
+		for _, rr := range records {
+			if rr.Header().Rrtype == query.Question[0].Qtype {
+				resp.Answer = append(resp.Answer, rr)
+			}
+		}
+		if edit != nil {
+			edit(resp)
+		}
+		wire, err := resp.Pack()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", dohMediaType)
+		_, _ = w.Write(wire)
+	}
+}
+
+func dohBody(contentType string, body []byte) func(http.ResponseWriter, *dns.Msg) {
+	return func(w http.ResponseWriter, _ *dns.Msg) {
+		w.Header().Set("Content-Type", contentType)
+		_, _ = w.Write(body)
+	}
+}
+
+func dohStatus(code int) func(http.ResponseWriter, *dns.Msg) {
+	return func(w http.ResponseWriter, _ *dns.Msg) { http.Error(w, "unavailable", code) }
+}
+
+func TestDiscoverRelaysOverDoH(t *testing.T) {
+	doh := startFakeDoH(t, dohAnswer(t, nil, dohTestQuery+" 300 IN AMTRELAY 10 0 1 192.0.2.10"))
+
+	relays, err := DiscoverRelays(context.Background(), DRIADConfig{
+		SourceAddr: driadTestSource,
+		DoHServers: []string{doh.url},
+		Timeout:    2 * time.Second,
+	})
+	if err != nil || len(relays) != 1 || relays[0].IP.String() != "192.0.2.10" {
+		t.Fatalf("DiscoverRelays = %v, %v; want [192.0.2.10]", relays, err)
+	}
+
+	reqs := doh.requests()
+	if len(reqs) != 1 {
+		t.Fatalf("resolver saw %d requests, want 1", len(reqs))
+	}
+	r := reqs[0]
+	if r.method != http.MethodPost || r.contentType != dohMediaType || r.accept != dohMediaType {
+		t.Fatalf("request %s Content-Type=%q Accept=%q, want RFC 8484 POST of %s", r.method, r.contentType, r.accept, dohMediaType)
+	}
+	if r.protoMajor != 2 {
+		t.Fatalf("request used HTTP/%d although the server offers HTTP/2", r.protoMajor)
+	}
+	q := r.query
+	if q.Id != 0 || !q.RecursionDesired || q.Question[0].Qtype != DNSTypeAMTRELAY || q.Question[0].Name != dohTestQuery {
+		t.Fatalf("query id=%d rd=%v question=%v, want id 0, RD, AMTRELAY %s", q.Id, q.RecursionDesired, q.Question[0], dohTestQuery)
+	}
+	if opt := q.IsEdns0(); opt == nil || !opt.Do() {
+		t.Fatal("query did not carry EDNS0 with the DO bit")
+	}
+}
+
+// Each answer DRIAD cannot vouch for is rejected on its own, and when it comes
+// first the next resolver in the list still answers.
+func TestDoHRejectsUntrustedAnswersAndFailsOver(t *testing.T) {
+	const rr = dohTestQuery + " 300 IN AMTRELAY 10 0 1 192.0.2.10"
+	cases := []struct {
+		name    string
+		respond func(http.ResponseWriter, *dns.Msg)
+		reason  string
+	}{
+		{"AD clear", dohAnswer(t, func(m *dns.Msg) { m.AuthenticatedData = false }, rr), "DNSSEC"},
+		{"HTTP error", dohStatus(http.StatusServiceUnavailable), "503"},
+		{"wrong content type", dohBody("application/dns-json", []byte(`{"Status":0}`)), "content type"},
+		{"malformed body", dohBody(dohMediaType, []byte{0xde, 0xad}), "malformed"},
+		{"oversized body", dohBody(dohMediaType, make([]byte, dns.MaxMsgSize+1)), "larger than a DNS message"},
+		{"ID mismatch", dohAnswer(t, func(m *dns.Msg) { m.Id = 4242 }, rr), "does not match"},
+		{"question mismatch", dohAnswer(t, func(m *dns.Msg) { m.Question[0].Name = "2.95.25.69.in-addr.arpa." }, rr), "does not match"},
+		{"truncated", dohAnswer(t, func(m *dns.Msg) { m.Truncated = true }, rr), "truncated"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			bad := startFakeDoH(t, tc.respond)
+			good := startFakeDoH(t, dohAnswer(t, nil, dohTestQuery+" 300 IN AMTRELAY 10 0 1 192.0.2.20"))
+
+			_, err := queryAMTRelayRecords(context.Background(), dohTestQuery, DRIADConfig{DoHServers: []string{bad.url}, Timeout: 2 * time.Second})
+			if err == nil || !strings.Contains(err.Error(), tc.reason) {
+				t.Fatalf("err = %v, want rejection naming %q", err, tc.reason)
+			}
+
+			recs, err := queryAMTRelayRecords(context.Background(), dohTestQuery, DRIADConfig{DoHServers: []string{bad.url, good.url}, Timeout: 2 * time.Second})
+			if err != nil || len(recs) != 1 || recs[0].ResolvedAddr != netip.MustParseAddr("192.0.2.20") {
+				t.Fatalf("records = %+v, %v; want the next resolver's 192.0.2.20", recs, err)
+			}
+			if n := len(bad.requests()); n != 2 {
+				t.Fatalf("rejected resolver asked %d times, want once per lookup", n)
+			}
+		})
+	}
+}
+
+func TestDoHAllResolversFailingNamesEach(t *testing.T) {
+	unsigned := startFakeDoH(t, dohAnswer(t, func(m *dns.Msg) { m.AuthenticatedData = false }, dohTestQuery+" 300 IN AMTRELAY 10 0 1 192.0.2.10"))
+	busy := startFakeDoH(t, dohStatus(http.StatusServiceUnavailable))
+	json := startFakeDoH(t, dohBody("application/dns-json", []byte(`{"Status":0}`)))
+
+	_, err := DiscoverRelays(context.Background(), DRIADConfig{
+		SourceAddr: driadTestSource,
+		DoHServers: []string{unsigned.url, busy.url, json.url},
+		Timeout:    2 * time.Second,
+	})
+	if err == nil {
+		t.Fatal("DiscoverRelays succeeded with every resolver failing")
+	}
+	for _, want := range []string{unsigned.url, "DNSSEC", busy.url, "503", json.url, "content type"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error %q does not name %q", err, want)
+		}
+	}
+}
+
+func TestDoHDoesNotFollowRedirects(t *testing.T) {
+	target := startFakeDoH(t, dohAnswer(t, nil, dohTestQuery+" 300 IN AMTRELAY 10 0 1 192.0.2.10"))
+	redirector := startFakeDoH(t, func(w http.ResponseWriter, _ *dns.Msg) {
+		w.Header().Set("Location", target.url)
+		w.WriteHeader(http.StatusTemporaryRedirect) // 307 would replay the POST
+	})
+
+	_, err := queryAMTRelayRecords(context.Background(), dohTestQuery, DRIADConfig{DoHServers: []string{redirector.url}, Timeout: 2 * time.Second})
+	if err == nil || !strings.Contains(err.Error(), "307") {
+		t.Fatalf("err = %v, want the redirect reported as a failure", err)
+	}
+	if n := len(target.requests()); n != 0 {
+		t.Fatalf("redirect target asked %d times, want 0", n)
+	}
+}
+
+func TestDiscoverRelaysResolvesRelayNameOverDoH(t *testing.T) {
+	doh := startFakeDoH(t, dohAnswer(t, nil,
+		dohTestQuery+" 300 IN AMTRELAY 10 0 3 relay.example.",
+		"relay.example. 60 IN A 192.0.2.44",
+		"relay.example. 60 IN AAAA 2001:db8::44",
+	))
+
+	relays, err := DiscoverRelays(context.Background(), DRIADConfig{
+		SourceAddr: driadTestSource,
+		DoHServers: []string{doh.url},
+		Timeout:    2 * time.Second,
+	})
+	if err != nil || len(relays) != 1 || relays[0].IP.String() != "192.0.2.44" {
+		t.Fatalf("DiscoverRelays = %v, %v; want [192.0.2.44]", relays, err)
+	}
+	var asked []uint16
+	for _, r := range doh.requests() {
+		asked = append(asked, r.query.Question[0].Qtype)
+	}
+	if want := []uint16{DNSTypeAMTRELAY, dns.TypeA, dns.TypeAAAA}; !slices.Equal(asked, want) {
+		t.Fatalf("DoH resolver asked %v, want %v: the relay name must resolve over DoH too", asked, want)
+	}
+}
+
+func TestDiscoverRelaysResolvesIPv6OnlyRelayNameOverDoH(t *testing.T) {
+	doh := startFakeDoH(t, dohAnswer(t, nil,
+		dohTestQuery+" 300 IN AMTRELAY 10 0 3 relay6.example.",
+		"relay6.example. 60 IN AAAA 2001:db8::46",
+	))
+
+	relays, err := DiscoverRelays(context.Background(), DRIADConfig{
+		SourceAddr: driadTestSource,
+		DoHServers: []string{doh.url},
+		Timeout:    2 * time.Second,
+	})
+	if err != nil || len(relays) != 1 || relays[0].IP.String() != "2001:db8::46" {
+		t.Fatalf("DiscoverRelays = %v, %v; want [2001:db8::46]", relays, err)
+	}
+}
+
+func TestDoHFailoverStaysInsideTimeout(t *testing.T) {
+	release := make(chan struct{})
+	hang := func(http.ResponseWriter, *dns.Msg) { <-release }
+	var servers []*fakeDoH
+	var urls []string
+	for range 3 {
+		s := startFakeDoH(t, hang)
+		servers = append(servers, s)
+		urls = append(urls, s.url)
+	}
+	t.Cleanup(func() { close(release) }) // runs before the servers' Close
+
+	const timeout = 1500 * time.Millisecond
+	start := time.Now()
+	_, err := queryAMTRelayRecords(context.Background(), dohTestQuery, DRIADConfig{DoHServers: urls, Timeout: timeout})
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("query succeeded against resolvers that never answer")
+	}
+	if elapsed > timeout+500*time.Millisecond {
+		t.Fatalf("query took %s, want about its %s budget", elapsed, timeout)
+	}
+	for i, s := range servers {
+		if n := len(s.requests()); n != 1 {
+			t.Fatalf("resolver %d asked %d times, want 1: every resolver gets a turn inside the budget", i, n)
+		}
+	}
+}
+
+func TestDoHVerifiesCertificates(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("request reached a server whose certificate is not trusted")
+	}))
+	t.Cleanup(srv.Close)
+
+	// dohTransport is production's here: the system roots do not include httptest's.
+	_, err := queryAMTRelayRecords(context.Background(), dohTestQuery, DRIADConfig{DoHServers: []string{srv.URL + "/dns-query"}, Timeout: 2 * time.Second})
+	if err == nil || !strings.Contains(err.Error(), "certificate") {
+		t.Fatalf("err = %v, want a certificate verification failure", err)
+	}
+}
+
+// A RelayManagerConfig field that does not reach DiscoverRelays is accepted
+// and ignored; this fails if DoHServers is not forwarded.
+func TestRelayManagerOpenDiscoversOverDoH(t *testing.T) {
+	doh := startFakeDoH(t, dohAnswer(t, nil, dohTestQuery+" 300 IN AMTRELAY 10 0 1 192.0.2.10"))
+	// Were the field dropped, discovery would fall back to the built-in list;
+	// keep that failure local instead of querying the public resolvers.
+	oldDefaults := defaultDoHServers
+	defaultDoHServers = []string{"https://127.0.0.1:1/dns-query"}
+	t.Cleanup(func() { defaultDoHServers = oldDefaults })
+
+	cfg := DefaultRelayManagerConfigWithDRIAD(driadTestSource)
+	cfg.DoHServers = []string{doh.url}
+	var tried []string
+	cfg.TransportFactory = func(tc TransportConfig) (Transport, error) {
+		tried = append(tried, tc.RelayAddr.IP.String())
+		return nil, fmt.Errorf("simulated unreachable relay %s", tc.RelayAddr.IP)
+	}
+	rm := NewRelayManager(cfg)
+	t.Cleanup(func() { _ = rm.Close() })
+
+	_ = rm.Open(context.Background()) // the relay is unreachable; where it came from is the point
+	if want := []string{"192.0.2.10"}; !slices.Equal(tried, want) {
+		t.Fatalf("relays tried = %v, want %v from the DoH answer", tried, want)
+	}
+}
