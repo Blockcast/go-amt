@@ -464,13 +464,16 @@ func TestWriteSegmentsRejectsNonIPv4Destination(t *testing.T) {
 // declines before touching a socket. Each must wrap ErrSegmentsUnsupported so
 // the caller falls back rather than failing the send.
 //
-// Every fixture sets conn4, including the tunnel and v6 cases. That is
-// deliberate: with conn4 nil the "not open" check refuses first and masks the
-// guard under test, so deleting the tunnel or v6 branch entirely left this test
-// green. Each case must be refused by its own branch.
+// Every fixture sets a socket, including the tunnel case. That is deliberate:
+// with no socket the "not open" check refuses first and masks the guard under
+// test, so deleting the tunnel branch entirely left this test green. Each case
+// must be refused by its own branch.
 func TestMulticastConnWriteSegmentsRefusals(t *testing.T) {
 	_, pc, dst := loopbackPair(t)
+	_, pc6, dst6 := loopbackPair6(t)
 	payload := make([]byte, 400)
+	zoned := *dst6
+	zoned.Zone = "lo"
 
 	for _, tc := range []struct {
 		name string
@@ -478,10 +481,14 @@ func TestMulticastConnWriteSegmentsRefusals(t *testing.T) {
 		dst  net.Addr
 	}{
 		{"amt tunnel", &MulticastConn{conn4: pc, activeTunnel: true}, dst},
-		{"native v6", &MulticastConn{conn4: pc, conn6: &ipv6.PacketConn{}}, dst},
+		{"amt tunnel over v6", &MulticastConn{conn6: pc6, activeTunnel: true}, dst6},
 		{"not open", &MulticastConn{}, dst},
 		{"destination is not a udp addr", &MulticastConn{conn4: pc},
 			&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9}},
+		{"v4 destination on the v6 socket", &MulticastConn{conn6: pc6}, dst},
+		{"v6 destination on the v4 socket", &MulticastConn{conn4: pc}, dst6},
+		// The per-datagram path resolves a zone; the segmented one declines.
+		{"zoned v6 destination", &MulticastConn{conn6: pc6}, &zoned},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n, err := tc.conn.WriteSegments(payload, 200, nil, tc.dst)
@@ -607,6 +614,181 @@ func TestMulticastConnWriteSegmentsEndToEnd(t *testing.T) {
 			t.Fatalf("datagram %d differs from its slice of the payload", i)
 		}
 	}
+}
+
+// loopbackPair6 is loopbackPair over ::1. It skips only when the host has no
+// IPv6 loopback at all.
+func loopbackPair6(t *testing.T) (net.PacketConn, *ipv6.PacketConn, *net.UDPAddr) {
+	t.Helper()
+	rx, err := net.ListenPacket("udp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("no IPv6 loopback on this host: %v", err)
+	}
+	t.Cleanup(func() { rx.Close() })
+	tx, err := net.ListenPacket("udp6", "[::]:0")
+	if err != nil {
+		t.Fatalf("listen tx: %v", err)
+	}
+	t.Cleanup(func() { tx.Close() })
+	return rx, ipv6.NewPacketConn(tx), rx.LocalAddr().(*net.UDPAddr)
+}
+
+// TestMulticastConnWriteSegmentsIPv6Multicast is the v6 twin-flow shape: a
+// native v6 MulticastConn sends one block in ONE WriteSegments call to an
+// interface-local group, and a receiver joined to that group must see N
+// separate datagrams of the right sizes and bytes. Before the v6 branch this
+// call was refused with ErrSegmentsUnsupported and every v6 datagram cost its
+// own send.
+//
+// lo carries no IFF_MULTICAST on stock Linux, so a v6 group send there fails
+// with ENETUNREACH; the test uses lo when it can and otherwise the first up,
+// multicast-capable interface. The group is ff01:: (interface-local): the
+// kernel loops it back to this host and never puts it on the wire.
+func TestMulticastConnWriteSegmentsIPv6Multicast(t *testing.T) {
+	ifi := multicastInterface6(t)
+	group := net.ParseIP("ff01::114")
+	rx, err := net.ListenMulticastUDP("udp6", ifi, &net.UDPAddr{IP: group})
+	if err != nil {
+		t.Skipf("host cannot join an IPv6 group on %s: %v", ifi.Name, err)
+	}
+	t.Cleanup(func() { rx.Close() })
+	tx, err := net.ListenPacket("udp6", "[::]:0")
+	if err != nil {
+		t.Fatalf("listen tx: %v", err)
+	}
+	t.Cleanup(func() { tx.Close() })
+	pc6 := ipv6.NewPacketConn(tx)
+	if err := pc6.SetMulticastInterface(ifi); err != nil {
+		t.Fatalf("set multicast interface: %v", err)
+	}
+	if err := pc6.SetMulticastLoopback(true); err != nil {
+		t.Fatalf("set multicast loopback: %v", err)
+	}
+	dst := &net.UDPAddr{IP: group, Port: rx.LocalAddr().(*net.UDPAddr).Port}
+
+	// One plain send first, so a skip means the host lacks v6 multicast
+	// loopback, never that the segmented send failed.
+	if _, err := pc6.WriteTo([]byte("probe"), nil, dst); err != nil {
+		t.Skipf("host cannot send IPv6 multicast on %s: %v", ifi.Name, err)
+	}
+	_ = rx.SetReadDeadline(time.Now().Add(time.Second))
+	if _, _, err := rx.ReadFrom(make([]byte, 64)); err != nil {
+		t.Skipf("host does not loop IPv6 multicast back on %s: %v", ifi.Name, err)
+	}
+
+	mc := &MulticastConn{conn6: pc6, IFace: ifi}
+	// The shipping 1366-byte symbol, shrunk only if the picked interface's MTU
+	// cannot carry it with v6 headers (a 1280-byte tunnel, say).
+	seg := min(1366, ifi.MTU-udpIPv6HeaderOverhead)
+	wantSizes := append(repeat(seg, 11), 700)
+	payload := make([]byte, 11*seg+700)
+	for i := range payload {
+		payload[i] = byte(i % 251)
+	}
+	// The v4 control message is ignored on the v6 socket, as in WriteTo.
+	n, err := mc.WriteSegments(payload, seg, &ipv4.ControlMessage{Src: net.IPv4(127, 0, 0, 1)}, dst)
+	if err != nil {
+		t.Fatalf("WriteSegments on a native v6 group: %v", err)
+	}
+	if n != len(payload) {
+		t.Fatalf("wrote %d bytes, want %d", n, len(payload))
+	}
+	got := readDatagrams(t, rx, len(wantSizes))
+	off := 0
+	for i, want := range wantSizes {
+		if len(got[i]) != want {
+			t.Fatalf("datagram %d is %d bytes, want %d", i, len(got[i]), want)
+		}
+		if !bytes.Equal(got[i], payload[off:off+want]) {
+			t.Fatalf("datagram %d differs from payload[%d:%d]", i, off, off+want)
+		}
+		off += want
+	}
+}
+
+// multicastInterface6 picks lo when it is multicast-capable, else the first up,
+// multicast-capable interface, and skips when the host has none.
+func multicastInterface6(t *testing.T) *net.Interface {
+	t.Helper()
+	ifs, err := net.Interfaces()
+	if err != nil {
+		t.Skipf("list interfaces: %v", err)
+	}
+	var pick *net.Interface
+	for i := range ifs {
+		f := ifs[i].Flags
+		if f&net.FlagUp == 0 || f&net.FlagMulticast == 0 {
+			continue
+		}
+		if f&net.FlagLoopback != 0 {
+			return &ifs[i]
+		}
+		if pick == nil {
+			pick = &ifs[i]
+		}
+	}
+	if pick == nil {
+		t.Skip("no up, multicast-capable interface on this host")
+	}
+	return pick
+}
+
+// TestWriteSegments6EmitsSeparateDatagrams is TestWriteSegmentsEmitsSeparate-
+// DatagramsInOrder over v6 unicast loopback, which needs no group support.
+func TestWriteSegments6EmitsSeparateDatagrams(t *testing.T) {
+	rx, pc6, dst := loopbackPair6(t)
+	payload := make([]byte, 5*400+137)
+	for i := range payload {
+		payload[i] = byte(i % 251)
+	}
+	if n, err := writeSegments6(pc6, payload, 400, dst); err != nil || n != len(payload) {
+		t.Fatalf("writeSegments6 = %d, %v; want %d, nil", n, err, len(payload))
+	}
+	got := readDatagrams(t, rx, 6)
+	for i, d := range got {
+		want := payload[i*400 : min((i+1)*400, len(payload))]
+		if !bytes.Equal(d, want) {
+			t.Fatalf("datagram %d is %d bytes, want %d bytes of payload", i, len(d), len(want))
+		}
+	}
+}
+
+// TestMaxSegmentedPayloadBytes6MatchesKernel bisects the v6 aggregate cap
+// against the running kernel in both directions, for the reason
+// TestMaxSegmentedPayloadBytesMatchesKernel does for v4: a table test moves
+// with the constant and cannot see it drift from the kernel.
+func TestMaxSegmentedPayloadBytes6MatchesKernel(t *testing.T) {
+	const segment = 1366 // 65527 and 65528 are both 48 segments, under the cap
+	for _, total := range []int{maxSegmentedPayloadBytes6, maxSegmentedPayloadBytes6 + 1} {
+		if got := segmentCount(total, segment); got > UDPMaxSegments {
+			t.Fatalf("segment=%d puts %d bytes at %d segments, over the %d cap",
+				segment, total, got, UDPMaxSegments)
+		}
+	}
+	t.Run("cap is accepted", func(t *testing.T) {
+		rx, pc6, dst := loopbackPair6(t)
+		n, err := writeSegments6(pc6, make([]byte, maxSegmentedPayloadBytes6), segment, dst)
+		if err != nil {
+			t.Fatalf("kernel refused %d bytes, which maxSegmentedPayloadBytes6 claims is allowed: %v",
+				maxSegmentedPayloadBytes6, err)
+		}
+		if n != maxSegmentedPayloadBytes6 {
+			t.Fatalf("wrote %d bytes, want %d", n, maxSegmentedPayloadBytes6)
+		}
+		readDatagrams(t, rx, segmentCount(maxSegmentedPayloadBytes6, segment))
+	})
+	t.Run("one over the cap is refused", func(t *testing.T) {
+		rx, pc6, dst := loopbackPair6(t)
+		_, err := writeSegments6(pc6, make([]byte, maxSegmentedPayloadBytes6+1), segment, dst)
+		if err == nil {
+			t.Fatalf("kernel accepted %d bytes, so maxSegmentedPayloadBytes6 (%d) understates its real cap",
+				maxSegmentedPayloadBytes6+1, maxSegmentedPayloadBytes6)
+		}
+		if !errors.Is(err, ErrSegmentsUnsupported) {
+			t.Fatalf("refusal %v does not wrap ErrSegmentsUnsupported", err)
+		}
+		assertNoMoreDatagrams(t, rx)
+	})
 }
 
 func repeat(v, n int) []int {

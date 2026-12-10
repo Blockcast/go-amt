@@ -1015,9 +1015,8 @@ func (mc *MulticastConn) EnableGRO() error {
 		// set the option on.
 		return fmt.Errorf("%w: amt tunnel has no native receive socket", ErrGROUnsupported)
 	}
-	// Unlike WriteSegments there is no v6 carve-out: UDP_GRO is an IPPROTO_UDP
-	// option with no address-family component, and what excludes v6 there is
-	// the v4 control message, which this path does not use.
+	// UDP_GRO is an IPPROTO_UDP option with no address-family component, so
+	// the v6 socket takes it exactly as the v4 one does.
 	if mc.conn6 != nil {
 		return enableGRO(mc.conn6.PacketConn)
 	}
@@ -1079,6 +1078,8 @@ func (mc *MulticastConn) WriteBatch(msg []ipv4.Message, i int) (int, error) {
 // x/net's ipv4.ControlMessage marshals IP-level options only, so the option
 // cannot be expressed through WriteTo or WriteBatch. cm still supplies the
 // IP-level half (source address and egress interface) and is marshalled here.
+// On a native v6 socket cm is ignored, as WriteToWithControlMessage ignores it:
+// the interface, hop limit and loopback there are the socket options Open set.
 //
 // An error wrapping ErrSegmentsUnsupported means nothing was written and the
 // caller should fall back to WriteBatch or per-datagram WriteTo -- a refused
@@ -1090,12 +1091,7 @@ func (mc *MulticastConn) WriteSegments(b []byte, segmentSize int, cm *ipv4.Contr
 		// write, so a sender only ever writes natively.
 		return 0, fmt.Errorf("%w: amt tunnel has no write path", ErrSegmentsUnsupported)
 	}
-	if mc.conn6 != nil {
-		// The v4 control message does not apply to the v6 socket, matching the
-		// carve-out in WriteToWithControlMessage.
-		return 0, fmt.Errorf("%w: native v6 send", ErrSegmentsUnsupported)
-	}
-	if mc.conn4 == nil {
+	if mc.conn4 == nil && mc.conn6 == nil {
 		return 0, fmt.Errorf("%w: connection is not open", ErrSegmentsUnsupported)
 	}
 	udpDst, ok := dst.(*net.UDPAddr)
@@ -1106,8 +1102,14 @@ func (mc *MulticastConn) WriteSegments(b []byte, segmentSize int, cm *ipv4.Contr
 	if mc.IFace != nil {
 		mtu = mc.IFace.MTU
 	}
-	if err := checkSegmentBatch(len(b), segmentSize, mtu); err != nil {
+	v6 := mc.conn6 != nil
+	if err := checkSegmentBatch(len(b), segmentSize, mtu, v6); err != nil {
 		return 0, err
+	}
+	if v6 {
+		// The v4 control message does not apply to the v6 socket, matching the
+		// carve-out in WriteToWithControlMessage.
+		return writeSegments6(mc.conn6, b, segmentSize, udpDst)
 	}
 	// cm is marshalled through writeSegmentsCM's cache rather than here: a
 	// fresh Marshal per call was an allocation per send (BLO-47267). The UDP

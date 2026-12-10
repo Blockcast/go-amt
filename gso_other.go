@@ -8,6 +8,7 @@ import (
 	"runtime"
 
 	"golang.org/x/net/ipv4"
+	"golang.org/x/net/ipv6"
 )
 
 // writeSegments is unavailable off Linux: UDP_SEGMENT is a Linux socket option
@@ -20,4 +21,8 @@ func writeSegments(pc *ipv4.PacketConn, b []byte, segmentSize int, oob []byte, d
 
 func writeSegmentsCM(pc *ipv4.PacketConn, b []byte, segmentSize int, cm *ipv4.ControlMessage, dst *net.UDPAddr) (int, error) {
 	return writeSegments(pc, b, segmentSize, nil, dst)
+}
+
+func writeSegments6(pc *ipv6.PacketConn, b []byte, segmentSize int, dst *net.UDPAddr) (int, error) {
+	return writeSegments(nil, b, segmentSize, nil, dst)
 }
