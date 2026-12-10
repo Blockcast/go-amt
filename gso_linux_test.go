@@ -523,6 +523,7 @@ func TestClassifySendResult(t *testing.T) {
 		// of the batch was already on the wire and skip it.
 		{name: "emsgsize is retryable", n: 999, total: 1200, opErr: unix.EMSGSIZE, wantUnsupported: true},
 		{name: "einval is retryable", n: 999, total: 1200, opErr: unix.EINVAL, wantUnsupported: true},
+		{name: "eio is retryable", n: 999, total: 1200, opErr: unix.EIO, wantUnsupported: true},
 		{
 			name: "short accept is partial, not success",
 			n:    800, total: 1200, wantN: 800, wantPartial: true,

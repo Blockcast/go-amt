@@ -227,7 +227,10 @@ func classifySendResult(n, total int, opErr error) (int, error) {
 		// each boundary on the staging sender, and re-asserted against the
 		// running kernel by TestWriteSegmentsRejectionEmitsNothing. Marking
 		// them retryable is what makes the fallback duplicate-free.
-		if errors.Is(opErr, unix.EMSGSIZE) || errors.Is(opErr, unix.EINVAL) {
+		// EIO is the pre-6.11 udp_send_skb answer to GSO on a device without
+		// checksum offload (or with xfrm in the path); the skb is freed before
+		// transmit, so it is a zero-frame refusal too.
+		if errors.Is(opErr, unix.EMSGSIZE) || errors.Is(opErr, unix.EINVAL) || errors.Is(opErr, unix.EIO) {
 			return 0, fmt.Errorf("%w: %v", ErrSegmentsUnsupported, opErr)
 		}
 		return 0, opErr
