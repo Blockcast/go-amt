@@ -1,6 +1,7 @@
 package amt
 
 import (
+	"bufio"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -13,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync"
@@ -49,10 +51,9 @@ func TestDoHAbandonedProxyDialIsReleased(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			oldProxy, oldTransport := dohProxy, dohTransport
+			oldProxy := dohProxy
 			dohProxy = http.ProxyURL(proxyURL)
-			dohTransport = newDoHTransport(nil)
-			t.Cleanup(func() { dohProxy, dohTransport = oldProxy, oldTransport })
+			t.Cleanup(func() { dohProxy = oldProxy })
 
 			_, err = DiscoverRelays(context.Background(), DRIADConfig{
 				SourceAddr: driadTestSource,
@@ -71,9 +72,9 @@ func TestDoHAbandonedProxyDialIsReleased(t *testing.T) {
 	}
 }
 
-// Text the far end chose, such as a certificate's names, is quoted, so a
-// control byte in it never reaches a log raw.
-func TestDoHTransportErrorsAreQuoted(t *testing.T) {
+// A certificate's names never reach an error: the far end chose them, and a
+// certificate can hold thousands (CVE-2025-61729 made printing them quadratic).
+func TestDoHCertificateNamesNeverReachTheError(t *testing.T) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -99,9 +100,7 @@ func TestDoHTransportErrorsAreQuoted(t *testing.T) {
 	defer srv.Close()
 	roots := x509.NewCertPool()
 	roots.AddCert(cert)
-	oldTransport := dohTransport
-	dohTransport = newDoHTransport(roots) // the chain is trusted; only the name is wrong
-	t.Cleanup(func() { dohTransport = oldTransport })
+	transport := newDoHTransport(roots) // the chain is trusted; only the name is wrong
 
 	_, port, err := net.SplitHostPort(srv.Listener.Addr().String())
 	if err != nil {
@@ -109,12 +108,82 @@ func TestDoHTransportErrorsAreQuoted(t *testing.T) {
 	}
 	msg := new(dns.Msg)
 	msg.SetQuestion(dohTestQuery, DNSTypeAMTRELAY)
-	_, err = exchangeDoH(context.Background(), msg, "https://localhost:"+port+"/dns-query")
-	if err == nil || !strings.Contains(err.Error(), "certificate") {
+	_, err = exchangeDoH(context.Background(), transport, msg, "https://localhost:"+port+"/dns-query")
+	if err == nil || !strings.Contains(err.Error(), "certificate is not valid for localhost") {
 		t.Fatalf("err = %v; want a certificate name error", err)
 	}
+	if strings.Contains(err.Error(), "OWNED") || strings.ContainsAny(err.Error(), "\x1b\a") {
+		t.Fatalf("err = %q carries the certificate's own names", err)
+	}
+}
+
+// A proxy's reason phrase is the far end's text and can run to 64 KiB: it is
+// quoted, so no control byte reaches a log raw, and cut to maxErrorText.
+func TestDoHProxyReasonPhraseIsQuotedAndCut(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		_, _ = http.ReadRequest(bufio.NewReader(c)) // the CONNECT
+		_, _ = io.WriteString(c, "HTTP/1.1 403 \x1b]0;OWNED\a"+strings.Repeat("A", 20000)+"\r\n\r\n")
+	}()
+	proxyURL, err := url.Parse("http://" + ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldProxy := dohProxy
+	dohProxy = http.ProxyURL(proxyURL)
+	t.Cleanup(func() { dohProxy = oldProxy })
+
+	msg := new(dns.Msg)
+	msg.SetQuestion(dohTestQuery, DNSTypeAMTRELAY)
+	_, err = exchangeDoH(context.Background(), newDoHTransport(nil), msg, "https://doh.invalid/dns-query")
+	if err == nil || !strings.Contains(err.Error(), "OWNED") {
+		t.Fatalf("err = %v; want the proxy's reason phrase", err)
+	}
 	if strings.ContainsAny(err.Error(), "\x1b\a") {
-		t.Fatalf("err = %q carries raw control bytes from the certificate", err)
+		t.Fatalf("err = %q carries raw control bytes from the proxy", err)
+	}
+	if n := len(err.Error()); n > 2*maxErrorText {
+		t.Fatalf("err is %d bytes; want the proxy's text cut to about %d", n, maxErrorText)
+	}
+}
+
+// Concurrent discoveries share no DoH connection: one that gives up, and
+// closes its connection, cannot kill another's request to the same resolver.
+func TestDoHGiveUpDoesNotKillAnotherDiscovery(t *testing.T) {
+	release := make(chan struct{})
+	answer := dohAnswer(t, nil, "2.95.25.69.in-addr.arpa. 300 IN AMTRELAY 10 0 1 192.0.2.20")
+	doh := startFakeDoH(t, func(w http.ResponseWriter, q *dns.Msg) {
+		if q.Question[0].Name == dohTestQuery {
+			<-release // never answered: that discovery gives up
+			return
+		}
+		time.Sleep(400 * time.Millisecond) // still in flight when the other gives up
+		answer(w, q)
+	})
+	t.Cleanup(func() { close(release) }) // runs before the server's Close
+
+	stalled := make(chan error, 1)
+	go func() {
+		_, err := DiscoverRelays(context.Background(), DRIADConfig{SourceAddr: driadTestSource,
+			DoHServers: []string{doh.url}, Timeout: 150 * time.Millisecond})
+		stalled <- err
+	}()
+	relays, err := DiscoverRelays(context.Background(), DRIADConfig{SourceAddr: netip.MustParseAddr("69.25.95.2"),
+		DoHServers: []string{doh.url}, Timeout: 3 * time.Second})
+	if err != nil || len(relays) != 1 || relays[0].IP.String() != "192.0.2.20" {
+		t.Fatalf("DiscoverRelays = %v, %v; want 192.0.2.20 although the other discovery gave up", relays, err)
+	}
+	if err := <-stalled; err == nil {
+		t.Fatal("the stalled discovery succeeded")
 	}
 }
 
@@ -151,18 +220,20 @@ func TestDoHCancelledRequestClosesItsConnection(t *testing.T) {
 	defer srv.Close()
 	roots := x509.NewCertPool()
 	roots.AddCert(srv.Certificate())
-	oldTransport := dohTransport
-	dohTransport = newDoHTransport(roots)
-	t.Cleanup(func() { dohTransport.CloseIdleConnections(); dohTransport = oldTransport })
+	transport := newDoHTransport(roots)
+	t.Cleanup(transport.CloseIdleConnections)
 
 	msg := new(dns.Msg)
 	msg.SetQuestion(dohTestQuery, DNSTypeAMTRELAY)
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
-	if _, err := exchangeDoH(ctx, msg, srv.URL+"/dns-query"); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := exchangeDoH(ctx, transport, msg, srv.URL+"/dns-query"); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("stalled request: err = %v, want a deadline", err)
 	}
-	if _, err := exchangeDoH(context.Background(), msg, srv.URL+"/dns-query"); err == nil || !strings.Contains(err.Error(), "503") {
+	// Bounded, so a slow runner that stalls this request instead fails rather than hangs.
+	next, cancelNext := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelNext()
+	if _, err := exchangeDoH(next, transport, msg, srv.URL+"/dns-query"); err == nil || !strings.Contains(err.Error(), "503") {
 		t.Fatalf("second request: err = %v, want the 503 from a fresh connection", err)
 	}
 	if got := conns.Load(); got != 2 {
@@ -185,13 +256,12 @@ func TestDoHBodyReadErrorIsQuoted(t *testing.T) {
 	defer srv.Close()
 	roots := x509.NewCertPool()
 	roots.AddCert(srv.Certificate())
-	oldTransport := dohTransport
-	dohTransport = newDoHTransport(roots)
-	t.Cleanup(func() { dohTransport.CloseIdleConnections(); dohTransport = oldTransport })
+	transport := newDoHTransport(roots)
+	t.Cleanup(transport.CloseIdleConnections)
 
 	msg := new(dns.Msg)
 	msg.SetQuestion(dohTestQuery, DNSTypeAMTRELAY)
-	_, err := exchangeDoH(context.Background(), msg, srv.URL+"/dns-query")
+	_, err := exchangeDoH(context.Background(), transport, msg, srv.URL+"/dns-query")
 	if q := (quotedError{}); !errors.As(err, &q) {
 		t.Fatalf("err = %v; want the body-read error quoted", err)
 	}
@@ -207,7 +277,7 @@ func TestDoHQuotedErrorKeepsItsType(t *testing.T) {
 	ln.Close() // nothing listens: the dial is refused
 	msg := new(dns.Msg)
 	msg.SetQuestion(dohTestQuery, DNSTypeAMTRELAY)
-	_, err = exchangeDoH(context.Background(), msg, "https://"+addr+"/dns-query")
+	_, err = exchangeDoH(context.Background(), newDoHTransport(nil), msg, "https://"+addr+"/dns-query")
 	if !errors.Is(err, syscall.ECONNREFUSED) {
 		t.Fatalf("err = %v; want errors.Is(err, ECONNREFUSED) through the quoting", err)
 	}

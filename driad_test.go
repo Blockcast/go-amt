@@ -389,7 +389,7 @@ func TestResolveRelayAddrUsesConfiguredDNSForHostname(t *testing.T) {
 	go func() { _ = srv.ActivateAndServe() }()
 	t.Cleanup(func() { _ = srv.Shutdown() })
 
-	got, err := resolveRelayAddr(context.Background(), &AMTRelayRecord{
+	got, err := resolveRecord(context.Background(), &AMTRelayRecord{
 		RelayType: 3,
 		RelayAddr: "relay.example.",
 	}, DRIADConfig{
@@ -497,6 +497,26 @@ func TestNormalizeDNSServers(t *testing.T) {
 
 // With nothing configured DRIAD must use validating DoH, never the platform
 // resolver; DNSServers is an explicit plain-DNS override and is not augmented.
+// queryRecords and resolveRecord run one half of DRIAD with the resolver that
+// DiscoverRelays would build from cfg, and release it.
+func queryRecords(ctx context.Context, name string, cfg DRIADConfig) ([]AMTRelayRecord, error) {
+	r, err := newDRIADResolver(cfg)
+	if err != nil {
+		return nil, err
+	}
+	defer r.close()
+	return queryAMTRelayRecords(ctx, name, cfg, r)
+}
+
+func resolveRecord(ctx context.Context, record *AMTRelayRecord, cfg DRIADConfig) (netip.Addr, error) {
+	r, err := newDRIADResolver(cfg)
+	if err != nil {
+		return netip.Addr{}, err
+	}
+	defer r.close()
+	return resolveRelayAddr(ctx, record, cfg, r)
+}
+
 func TestNewDRIADResolverChoosesTransport(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -521,6 +541,7 @@ func TestNewDRIADResolverChoosesTransport(t *testing.T) {
 		{name: "other URI template variable", cfg: DRIADConfig{DoHServers: []string{"https://doh.example/dns-query{?ct}"}}, wantErr: "URI template"},
 		{name: "stray brace", cfg: DRIADConfig{DoHServers: []string{"https://doh.example/dns-query}"}}, wantErr: "URI template"},
 		{name: "repeated URI template", cfg: DRIADConfig{DoHServers: []string{"https://doh.example/dns-query{?dns}{?dns}"}}, wantErr: "URI template"},
+		{name: "DoH URL in DNSServers", cfg: DRIADConfig{DNSServers: []string{"192.0.2.53", "https://doh.example/dns-query"}}, wantErr: "DNSServers[1] is not a host[:port]"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -544,7 +565,7 @@ func TestQueryAMTRelayRecordsFailsOverDNSCandidates(t *testing.T) {
 	)
 	// Port 1 is intentionally not a resolver. The second candidate must still
 	// receive the query and produce the advertised record.
-	records, err := queryAMTRelayRecords(context.Background(), "1.95.25.69.in-addr.arpa.", DRIADConfig{
+	records, err := queryRecords(context.Background(), "1.95.25.69.in-addr.arpa.", DRIADConfig{
 		DNSServers: []string{"127.0.0.1:1", resolver},
 		Timeout:    time.Second,
 	})
@@ -586,7 +607,7 @@ func startRcodeResolver(t *testing.T, rcode int) string {
 
 func TestQueryAMTRelayRecordsNXDOMAINNotMaskedByTimeout(t *testing.T) {
 	nx := startRcodeResolver(t, dns.RcodeNameError)
-	_, err := queryAMTRelayRecords(context.Background(), "1.95.25.69.in-addr.arpa.", DRIADConfig{
+	_, err := queryRecords(context.Background(), "1.95.25.69.in-addr.arpa.", DRIADConfig{
 		DNSServers: []string{nx, "127.0.0.1:1"},
 		Timeout:    time.Second,
 	})
@@ -603,7 +624,7 @@ func TestQueryAMTRelayRecordsServfailBeatsLaterTimeout(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = silent.Close() })
-	_, err = queryAMTRelayRecords(context.Background(), "1.95.25.69.in-addr.arpa.", DRIADConfig{
+	_, err = queryRecords(context.Background(), "1.95.25.69.in-addr.arpa.", DRIADConfig{
 		DNSServers: []string{sf, silent.LocalAddr().String()},
 		Timeout:    500 * time.Millisecond,
 	})
@@ -621,7 +642,7 @@ func TestQueryAMTRelayRecordsHonoursParentCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	time.AfterFunc(100*time.Millisecond, cancel)
 	start := time.Now()
-	_, err = queryAMTRelayRecords(ctx, "1.95.25.69.in-addr.arpa.", DRIADConfig{
+	_, err = queryRecords(ctx, "1.95.25.69.in-addr.arpa.", DRIADConfig{
 		DNSServers: []string{silent.LocalAddr().String()},
 		Timeout:    5 * time.Second,
 	})
@@ -634,14 +655,14 @@ func TestQueryAMTRelayRecordsRejectsUnauthenticated(t *testing.T) {
 	const rr = "1.95.25.69.in-addr.arpa. 300 IN AMTRELAY 10 0 1 192.0.2.10"
 	resolver, sawDO := startFakeDRIADResolverAD(t, false, rr)
 	cfg := DRIADConfig{DNSServers: []string{resolver}, Timeout: time.Second}
-	if recs, err := queryAMTRelayRecords(context.Background(), "1.95.25.69.in-addr.arpa.", cfg); err == nil || !strings.Contains(err.Error(), "DNSSEC") {
+	if recs, err := queryRecords(context.Background(), "1.95.25.69.in-addr.arpa.", cfg); err == nil || !strings.Contains(err.Error(), "DNSSEC") {
 		t.Fatalf("unsigned answer accepted: recs=%v err=%v", recs, err)
 	}
 	if !sawDO.Load() {
 		t.Fatal("query did not set the DO bit")
 	}
 	cfg.AllowUnauthenticated = true
-	if recs, err := queryAMTRelayRecords(context.Background(), "1.95.25.69.in-addr.arpa.", cfg); err != nil || len(recs) != 1 {
+	if recs, err := queryRecords(context.Background(), "1.95.25.69.in-addr.arpa.", cfg); err != nil || len(recs) != 1 {
 		t.Fatalf("opt-in unsigned: recs=%v err=%v", recs, err)
 	}
 }
@@ -650,7 +671,7 @@ func TestResolveRelayAddrRejectsUnauthenticatedHostname(t *testing.T) {
 	resolver, _ := startFakeDRIADResolverAD(t, false, "relay.example. 60 IN A 192.0.2.44")
 	rec := &AMTRelayRecord{RelayType: 3, RelayAddr: "relay.example."}
 	cfg := DRIADConfig{DNSServers: []string{resolver}, Timeout: time.Second}
-	if got, err := resolveRelayAddr(context.Background(), rec, cfg); err == nil {
+	if got, err := resolveRecord(context.Background(), rec, cfg); err == nil {
 		t.Fatalf("unsigned address accepted: %s", got)
 	}
 }
@@ -718,7 +739,7 @@ func TestQueryAMTRelayRecordsRetriesTruncatedOverTCP(t *testing.T) {
 	go func() { _ = tcp.ActivateAndServe() }()
 	t.Cleanup(func() { _ = udp.Shutdown(); _ = tcp.Shutdown() })
 
-	records, err := queryAMTRelayRecords(context.Background(), "1.95.25.69.in-addr.arpa.", DRIADConfig{
+	records, err := queryRecords(context.Background(), "1.95.25.69.in-addr.arpa.", DRIADConfig{
 		DNSServers: []string{ln.Addr().String()},
 		Timeout:    2 * time.Second,
 	})

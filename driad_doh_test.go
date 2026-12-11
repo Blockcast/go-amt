@@ -42,9 +42,9 @@ func (f *fakeDoH) requests() []dohRequest {
 	return slices.Clone(f.reqs)
 }
 
-// startFakeDoH records each query and hands it to respond. It also makes the
-// production DoH transport trust the server for the rest of the test: only the
-// root pool is swapped, so redirects, HTTP/2 and verification stay production's.
+// startFakeDoH records each query and hands it to respond. It also makes DoH
+// transports built for the rest of the test trust the server: only the root
+// pool is swapped, so redirects, HTTP/2 and verification stay production's.
 func startFakeDoH(t *testing.T, respond func(http.ResponseWriter, *dns.Msg)) *fakeDoH {
 	t.Helper()
 	f := &fakeDoH{}
@@ -69,9 +69,9 @@ func startFakeDoH(t *testing.T, respond func(http.ResponseWriter, *dns.Msg)) *fa
 
 	pool := x509.NewCertPool()
 	pool.AddCert(srv.Certificate())
-	old := dohTransport
-	dohTransport = newDoHTransport(pool)
-	t.Cleanup(func() { dohTransport.CloseIdleConnections(); dohTransport = old })
+	old := dohRoots
+	dohRoots = pool
+	t.Cleanup(func() { dohRoots = old })
 
 	f.url = srv.URL + "/dns-query"
 	return f
@@ -181,12 +181,12 @@ func TestDoHRejectsUntrustedAnswersAndFailsOver(t *testing.T) {
 			bad := startFakeDoH(t, tc.respond)
 			good := startFakeDoH(t, dohAnswer(t, nil, dohTestQuery+" 300 IN AMTRELAY 10 0 1 192.0.2.20"))
 
-			_, err := queryAMTRelayRecords(context.Background(), dohTestQuery, DRIADConfig{DoHServers: []string{bad.url}, Timeout: 2 * time.Second})
+			_, err := queryRecords(context.Background(), dohTestQuery, DRIADConfig{DoHServers: []string{bad.url}, Timeout: 2 * time.Second})
 			if err == nil || !strings.Contains(err.Error(), tc.reason) {
 				t.Fatalf("err = %v, want rejection naming %q", err, tc.reason)
 			}
 
-			recs, err := queryAMTRelayRecords(context.Background(), dohTestQuery, DRIADConfig{DoHServers: []string{bad.url, good.url}, Timeout: 2 * time.Second})
+			recs, err := queryRecords(context.Background(), dohTestQuery, DRIADConfig{DoHServers: []string{bad.url, good.url}, Timeout: 2 * time.Second})
 			if err != nil || len(recs) != 1 || recs[0].ResolvedAddr != netip.MustParseAddr("192.0.2.20") {
 				t.Fatalf("records = %+v, %v; want the next resolver's 192.0.2.20", recs, err)
 			}
@@ -206,7 +206,7 @@ func TestDoHAcceptsAny2xx(t *testing.T) {
 		answer(w, q)
 	})
 
-	recs, err := queryAMTRelayRecords(context.Background(), dohTestQuery, DRIADConfig{DoHServers: []string{doh.url}, Timeout: 2 * time.Second})
+	recs, err := queryRecords(context.Background(), dohTestQuery, DRIADConfig{DoHServers: []string{doh.url}, Timeout: 2 * time.Second})
 	if err != nil || len(recs) != 1 || recs[0].ResolvedAddr != netip.MustParseAddr("192.0.2.10") {
 		t.Fatalf("records = %+v, %v; want 192.0.2.10 from a 203 answer", recs, err)
 	}
@@ -285,6 +285,12 @@ func TestDoHErrorsDoNotPrintPassword(t *testing.T) {
 			}
 		})
 	}
+
+	// A DoH URL put in DNSServers by mistake is refused by index, never dialed or printed as a host name.
+	_, err := DiscoverRelays(context.Background(), DRIADConfig{SourceAddr: driadTestSource, DNSServers: []string{withUser(dead, password)}, Timeout: 2 * time.Second})
+	if err == nil || strings.Contains(err.Error(), password) || !strings.Contains(err.Error(), "DNSServers[0]") {
+		t.Fatalf("DNSServers: err = %v; want a failure that names DNSServers[0] and not the password", err)
+	}
 }
 
 func TestDoHDoesNotFollowRedirects(t *testing.T) {
@@ -294,7 +300,7 @@ func TestDoHDoesNotFollowRedirects(t *testing.T) {
 		w.WriteHeader(http.StatusTemporaryRedirect) // 307 would replay the POST
 	})
 
-	_, err := queryAMTRelayRecords(context.Background(), dohTestQuery, DRIADConfig{DoHServers: []string{redirector.url}, Timeout: 2 * time.Second})
+	_, err := queryRecords(context.Background(), dohTestQuery, DRIADConfig{DoHServers: []string{redirector.url}, Timeout: 2 * time.Second})
 	if err == nil || !strings.Contains(err.Error(), "307") {
 		t.Fatalf("err = %v, want the redirect reported as a failure", err)
 	}
@@ -357,7 +363,7 @@ func TestDoHFailoverStaysInsideTimeout(t *testing.T) {
 
 	const timeout = 1500 * time.Millisecond
 	start := time.Now()
-	_, err := queryAMTRelayRecords(context.Background(), dohTestQuery, DRIADConfig{DoHServers: urls, Timeout: timeout})
+	_, err := queryRecords(context.Background(), dohTestQuery, DRIADConfig{DoHServers: urls, Timeout: timeout})
 	elapsed := time.Since(start)
 	if err == nil {
 		t.Fatal("query succeeded against resolvers that never answer")
@@ -378,8 +384,8 @@ func TestDoHVerifiesCertificates(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	// dohTransport is production's here: the system roots do not include httptest's.
-	_, err := queryAMTRelayRecords(context.Background(), dohTestQuery, DRIADConfig{DoHServers: []string{srv.URL + "/dns-query"}, Timeout: 2 * time.Second})
+	// dohRoots is production's here: the system roots do not include httptest's.
+	_, err := queryRecords(context.Background(), dohTestQuery, DRIADConfig{DoHServers: []string{srv.URL + "/dns-query"}, Timeout: 2 * time.Second})
 	if err == nil || !strings.Contains(err.Error(), "certificate") {
 		t.Fatalf("err = %v, want a certificate verification failure", err)
 	}
@@ -440,16 +446,16 @@ func TestDoHTarpitConnectionIsClosed(t *testing.T) {
 		_, _ = io.Copy(io.Discard, c) // swallow the ClientHello; returns once the client hangs up
 		close(closed)
 	}()
-	oldTimeout, oldTransport := dohDialTimeout, dohTransport
+	oldTimeout := dohDialTimeout
 	dohDialTimeout = 200 * time.Millisecond
-	dohTransport = newDoHTransport(nil)
-	t.Cleanup(func() { dohDialTimeout, dohTransport = oldTimeout, oldTransport })
+	t.Cleanup(func() { dohDialTimeout = oldTimeout })
+	transport := newDoHTransport(nil)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	msg := new(dns.Msg)
 	msg.SetQuestion(dohTestQuery, DNSTypeAMTRELAY)
-	if _, err := exchangeDoH(ctx, msg, "https://"+ln.Addr().String()+"/dns-query"); err == nil {
+	if _, err := exchangeDoH(ctx, transport, msg, "https://"+ln.Addr().String()+"/dns-query"); err == nil {
 		t.Fatal("the tarpit answered")
 	}
 	select {
@@ -463,7 +469,7 @@ func TestDoHTarpitConnectionIsClosed(t *testing.T) {
 // text and could carry terminal escapes into a log.
 func TestDoHStatusErrorPrintsCodeOnly(t *testing.T) {
 	busy := startFakeDoH(t, dohStatus(http.StatusServiceUnavailable))
-	_, err := queryAMTRelayRecords(context.Background(), dohTestQuery, DRIADConfig{DoHServers: []string{busy.url}, Timeout: 2 * time.Second})
+	_, err := queryRecords(context.Background(), dohTestQuery, DRIADConfig{DoHServers: []string{busy.url}, Timeout: 2 * time.Second})
 	if err == nil || !strings.Contains(err.Error(), "DoH HTTP status 503") || strings.Contains(err.Error(), "Service Unavailable") {
 		t.Fatalf("err = %v; want the status code without the reason phrase", err)
 	}
