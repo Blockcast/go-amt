@@ -67,7 +67,9 @@ type MulticastConn struct {
 	EnableDRIAD bool
 	// DNSServers, when set, sends DRIAD on the managed/mobile path over plain
 	// DNS to these servers instead of the default validating DoH resolvers
-	// (see DRIADConfig.DNSServers). Accepted on all builds for config parity.
+	// (see DRIADConfig.DNSServers: a plain DNS answer, AD bit included, can be
+	// forged on the path). Do not fill it with resolvers meant only for
+	// reachability. Accepted on all builds for config parity.
 	DNSServers []string
 
 	// Filter, if non-empty, is attached to the native socket with

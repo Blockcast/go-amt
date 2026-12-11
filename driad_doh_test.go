@@ -5,9 +5,11 @@ import (
 	"crypto/x509"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -223,14 +225,14 @@ func TestDoHAllResolversFailingNamesEach(t *testing.T) {
 	if err == nil {
 		t.Fatal("DiscoverRelays succeeded with every resolver failing")
 	}
-	for _, want := range []string{unsigned.url, "DNSSEC", busy.url, "503", json.url, "content type"} {
+	for _, want := range []string{dohHostOf(t, unsigned.url), "DNSSEC", dohHostOf(t, busy.url), "503", dohHostOf(t, json.url), "content type"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Fatalf("error %q does not name %q", err, want)
 		}
 	}
 }
 
-// A DoH URL may carry credentials: errors name the resolver without its password.
+// A DoH URL may carry credentials or a token: errors name the resolver by scheme and host only.
 func TestDoHErrorsDoNotPrintPassword(t *testing.T) {
 	const password = "hunter2"
 	withUser := func(u, pw string) string { return strings.Replace(u, "https://", "https://driad:"+pw+"@", 1) }
@@ -254,13 +256,16 @@ func TestDoHErrorsDoNotPrintPassword(t *testing.T) {
 		servers []string
 		named   string // the error still names the resolver
 	}{
-		{"AMTRELAY query", []string{withUser(dead, password), withUser(busy.url, password)}, withUser(busy.url, "xxxxx")},
-		{"relay name lookup", []string{withUser(nameDown.url, password)}, withUser(nameDown.url, "xxxxx")},
-		{"AD clear", []string{withUser(unsigned.url, password)}, withUser(unsigned.url, "xxxxx")},
-		{"SERVFAIL", []string{withUser(servfail.url, password)}, withUser(servfail.url, "xxxxx")},
-		{"relay name without addresses", []string{withUser(noAddrs.url, password)}, withUser(noAddrs.url, "xxxxx")},
-		{"cleartext URL", []string{"http://driad:" + password + "@doh.example/dns-query"}, "driad:xxxxx@doh.example"},
-		{"URI template", []string{"https://driad:" + password + "@doh.example/dns-query{?ct}"}, "driad:xxxxx@doh.example"},
+		{"AMTRELAY query", []string{withUser(dead, password), withUser(busy.url, password)}, dohHostOf(t, busy.url)},
+		{"relay name lookup", []string{withUser(nameDown.url, password)}, dohHostOf(t, nameDown.url)},
+		{"AD clear", []string{withUser(unsigned.url, password)}, dohHostOf(t, unsigned.url)},
+		{"SERVFAIL", []string{withUser(servfail.url, password)}, dohHostOf(t, servfail.url)},
+		{"relay name without addresses", []string{withUser(noAddrs.url, password)}, dohHostOf(t, noAddrs.url)},
+		{"token as username", []string{"https://" + password + "@127.0.0.1:1/dns-query"}, "https://127.0.0.1:1"},
+		{"token in path", []string{"https://127.0.0.1:1/" + password}, "https://127.0.0.1:1"},
+		{"token in query", []string{"https://127.0.0.1:1/dns-query?token=" + password}, "https://127.0.0.1:1"},
+		{"cleartext URL", []string{"http://driad:" + password + "@doh.example/dns-query"}, "DoHServers[0] (http://doh.example)"},
+		{"URI template", []string{"https://driad:" + password + "@doh.example/dns-query{?ct}"}, "DoHServers[0] (https://doh.example)"},
 		{"unparseable URL", []string{"https://driad:" + password + "@doh example/dns-query"}, "DoHServers[0]"},
 		// No authority parsed: the credentials land in Opaque or Path, which Redacted leaves alone.
 		{"no authority, opaque", []string{"https:driad:" + password + "@doh.example/dns-query"}, "DoHServers[0]"},
@@ -400,5 +405,63 @@ func TestRelayManagerOpenDiscoversOverDoH(t *testing.T) {
 	_ = rm.Open(context.Background()) // the relay is unreachable; where it came from is the point
 	if want := []string{"192.0.2.10"}; !slices.Equal(tried, want) {
 		t.Fatalf("relays tried = %v, want %v from the DoH answer", tried, want)
+	}
+}
+
+// dohHostOf is how a DRIAD error names the resolver at rawURL.
+func dohHostOf(t *testing.T, rawURL string) string {
+	t.Helper()
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return u.Scheme + "://" + u.Host
+}
+
+// A resolver that accepts TCP and never answers the ClientHello must not keep a
+// socket once DRIAD's budget is spent: net/http lets the dial outlive the
+// request, so only the transport's own handshake bound closes it.
+func TestDoHTarpitConnectionIsClosed(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	closed := make(chan struct{})
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		_, _ = io.Copy(io.Discard, c) // swallow the ClientHello; returns once the client hangs up
+		close(closed)
+	}()
+	oldTimeout, oldTransport := dohDialTimeout, dohTransport
+	dohDialTimeout = 200 * time.Millisecond
+	dohTransport = newDoHTransport(nil)
+	t.Cleanup(func() { dohDialTimeout, dohTransport = oldTimeout, oldTransport })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	msg := new(dns.Msg)
+	msg.SetQuestion(dohTestQuery, DNSTypeAMTRELAY)
+	if _, err := exchangeDoH(ctx, msg, "https://"+ln.Addr().String()+"/dns-query"); err == nil {
+		t.Fatal("the tarpit answered")
+	}
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the client still holds the tarpit connection 5s after a 200ms handshake bound")
+	}
+}
+
+// A status error prints the code only: the reason phrase is the resolver's own
+// text and could carry terminal escapes into a log.
+func TestDoHStatusErrorPrintsCodeOnly(t *testing.T) {
+	busy := startFakeDoH(t, dohStatus(http.StatusServiceUnavailable))
+	_, err := queryAMTRelayRecords(context.Background(), dohTestQuery, DRIADConfig{DoHServers: []string{busy.url}, Timeout: 2 * time.Second})
+	if err == nil || !strings.Contains(err.Error(), "DoH HTTP status 503") || strings.Contains(err.Error(), "Service Unavailable") {
+		t.Fatalf("err = %v; want the status code without the reason phrase", err)
 	}
 }

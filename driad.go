@@ -47,6 +47,10 @@ type DRIADConfig struct {
 	// DNSSEC, because its AD bit is the only DNSSEC check DRIAD makes. An
 	// RFC 8484 URI template is accepted when its only variable is a trailing
 	// {?dns}. Empty means the built-in list: Cloudflare, Google, then Quad9.
+	// TLS is verified against the system roots, which on a device include any
+	// user- or MDM-installed CA: such a CA, or an intercepting proxy it signs
+	// for, can forge DRIAD answers. Errors name a resolver by scheme and host
+	// only, so a token in its userinfo, path or query is never printed.
 	DoHServers []string
 
 	// DNSServers, when set, replaces DoH with plain DNS (UDP, then TCP when
@@ -349,9 +353,9 @@ func newDRIADResolver(config DRIADConfig) (driadResolver, error) {
 			return driadResolver{}, fmt.Errorf("DRIAD DoHServers[%d] is not an https URL", i)
 		case u.Scheme != "https":
 			// Plain http would let the path forge the AD bit DRIAD trusts.
-			return driadResolver{}, fmt.Errorf("DRIAD DoH server %q is not an https URL", u.Redacted())
+			return driadResolver{}, fmt.Errorf("DRIAD DoHServers[%d] (%s) is not an https URL", i, dohHost(u))
 		case strings.ContainsAny(server, "{}"):
-			return driadResolver{}, fmt.Errorf("DRIAD DoH server %q has a URI template variable other than a trailing {?dns}", u.Redacted())
+			return driadResolver{}, fmt.Errorf("DRIAD DoHServers[%d] (%s) has a URI template variable other than a trailing {?dns}", i, dohHost(u))
 		}
 		doh = append(doh, server)
 	}
@@ -374,15 +378,25 @@ func (r driadResolver) exchange(ctx context.Context, c *dns.Client, msg *dns.Msg
 	return exchangeAbortable(ctx, c, msg, server)
 }
 
-// name is how errors print server: a DoH URL loses its password.
+// name is how errors print server: a DoH URL is cut to scheme://host, so a
+// credential or token in its userinfo, path or query never reaches a log.
 func (r driadResolver) name(server string) string {
 	if u, err := url.Parse(server); r.doh && err == nil {
-		return u.Redacted()
+		return dohHost(u)
 	}
 	return server
 }
 
+func dohHost(u *url.URL) string { return u.Scheme + "://" + u.Host }
+
 const dohMediaType = "application/dns-message"
+
+// dohDialTimeout bounds each DoH dial and TLS handshake on its own. net/http
+// lets a dial outlive the request that started it (it keeps the connection for
+// reuse), so without this a resolver that accepts TCP and never answers the
+// ClientHello holds a socket and goroutines per DRIAD attempt. A variable only
+// so a test can shorten it.
+var dohDialTimeout = 10 * time.Second
 
 // dohTransport is shared so the relay-name lookups reuse the AMTRELAY query's
 // connection. It is a variable only so a test can trust its own roots.
@@ -392,10 +406,13 @@ var dohTransport = newDoHTransport(nil)
 // and speaks HTTP/2 when the server offers it.
 func newDoHTransport(roots *x509.CertPool) *http.Transport {
 	return &http.Transport{
-		Proxy:             http.ProxyFromEnvironment,
-		TLSClientConfig:   &tls.Config{RootCAs: roots},
-		ForceAttemptHTTP2: true,
-		IdleConnTimeout:   90 * time.Second,
+		Proxy:                  http.ProxyFromEnvironment,
+		DialContext:            (&net.Dialer{Timeout: dohDialTimeout, KeepAlive: 30 * time.Second}).DialContext,
+		TLSHandshakeTimeout:    dohDialTimeout,
+		TLSClientConfig:        &tls.Config{RootCAs: roots},
+		ForceAttemptHTTP2:      true,
+		IdleConnTimeout:        90 * time.Second,
+		MaxResponseHeaderBytes: 64 << 10, // a DoH answer needs a few headers, not net/http's 1 MiB default
 	}
 }
 
@@ -422,11 +439,16 @@ func exchangeDoH(ctx context.Context, msg *dns.Msg, server string) (*dns.Msg, er
 	}
 	resp, err := client.Do(req)
 	if err != nil {
+		// *url.Error repeats the whole URL; the caller already names the resolver.
+		var uerr *url.Error
+		if errors.As(err, &uerr) {
+			err = uerr.Err
+		}
 		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode/100 != 2 { // RFC 8484 §4.2.1: any 2xx carries a DNS response
-		return nil, fmt.Errorf("DoH HTTP status %s", resp.Status)
+		return nil, fmt.Errorf("DoH HTTP status %d", resp.StatusCode) // not resp.Status: the resolver's own text
 	}
 	contentType := resp.Header.Get("Content-Type")
 	if mediaType, _, err := mime.ParseMediaType(contentType); err != nil || mediaType != dohMediaType {

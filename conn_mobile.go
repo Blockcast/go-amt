@@ -41,8 +41,11 @@ type MulticastConn struct {
 	EnableDRIAD bool
 	// DNSServers, when set, sends DRIAD over plain DNS to these servers instead
 	// of the default validating DoH resolvers (see DRIADConfig.DNSServers).
-	// Leave it empty on devices: the platform resolver often does not
-	// validate DNSSEC, so DRIAD would fail closed. Forwarded to ManagedConn.
+	// Leave it empty on devices. A platform resolver that does not validate
+	// DNSSEC makes DRIAD fail closed; one that passes the AD bit through, or
+	// anyone on the path to it, can make DRIAD accept a forged relay. Do not
+	// fill it with resolvers meant only for reachability. Forwarded to
+	// ManagedConn.
 	DNSServers []string
 	// Filter mirrors the cgo build's field. ManagedConn cannot apply it, so
 	// Open rejects a non-empty Filter rather than deliver the whole flow.
