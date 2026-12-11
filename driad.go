@@ -46,8 +46,8 @@ type DRIADConfig struct {
 
 	// DoHServers lists the DNS-over-HTTPS (RFC 8484) resolver URLs that DRIAD
 	// queries, in order, moving to the next when one fails or answers without
-	// the AD bit. An NXDOMAIN ends the search, with or without the AD bit.
-	// Each must be an https URL of a resolver that validates
+	// the AD bit. An NXDOMAIN for the AMTRELAY query ends the search, with or
+	// without the AD bit. Each must be an https URL of a resolver that validates
 	// DNSSEC, because its AD bit is the only DNSSEC check DRIAD makes. An
 	// RFC 8484 URI template is accepted when its only variable is a trailing
 	// {?dns}. Empty means the built-in list: Cloudflare, Google, then Quad9.
@@ -554,7 +554,7 @@ func exchangeDoH(ctx context.Context, transport *http.Transport, msg *dns.Msg, s
 	}
 	contentType := resp.Header.Get("Content-Type")
 	if mediaType, _, err := mime.ParseMediaType(contentType); err != nil || mediaType != dohMediaType {
-		return nil, fmt.Errorf("DoH content type %q, want %s", cutText(contentType), dohMediaType)
+		return nil, fmt.Errorf("DoH content type %s, want %s", strconv.QuoteToASCII(cutText(contentType)), dohMediaType)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, dns.MaxMsgSize+1))
 	if err != nil {

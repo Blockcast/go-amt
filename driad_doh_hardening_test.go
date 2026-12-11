@@ -75,14 +75,31 @@ func TestDoHAbandonedProxyDialIsReleased(t *testing.T) {
 // A certificate's names never reach an error: the far end chose them, and a
 // certificate can hold thousands (CVE-2025-61729 made printing them quadratic).
 func TestDoHCertificateNamesNeverReachTheError(t *testing.T) {
+	srv, roots := startNamedTLSServer(t, "\x1b]0;OWNED\a.example", func(http.ResponseWriter, *http.Request) {})
+	msg := new(dns.Msg)
+	msg.SetQuestion(dohTestQuery, DNSTypeAMTRELAY)
+	// The chain is trusted; only the name is wrong.
+	_, err := exchangeDoH(context.Background(), newDoHTransport(roots), msg, srv.URL+"/dns-query")
+	if err == nil || !strings.Contains(err.Error(), "certificate is not valid for 127.0.0.1") {
+		t.Fatalf("err = %v; want a certificate name error", err)
+	}
+	if strings.Contains(err.Error(), "OWNED") || strings.ContainsAny(err.Error(), "\x1b\a") {
+		t.Fatalf("err = %q carries the certificate's own names", err)
+	}
+}
+
+// startNamedTLSServer serves handler over TLS on 127.0.0.1 with a certificate
+// issued for dnsName only, and returns the roots that trust it. A URL naming
+// the server by its address therefore fails only the name check.
+func startNamedTLSServer(t *testing.T, dnsName string, handler http.HandlerFunc) (*httptest.Server, *x509.CertPool) {
+	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
-	const evilName = "\x1b]0;OWNED\a.example"
 	tmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(1),
-		DNSNames:     []string{evilName},
+		DNSNames:     []string{dnsName},
 		NotBefore:    time.Now().Add(-time.Hour),
 		NotAfter:     time.Now().Add(time.Hour),
 	}
@@ -94,27 +111,13 @@ func TestDoHCertificateNamesNeverReachTheError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	srv := httptest.NewUnstartedServer(handler)
 	srv.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}
 	srv.StartTLS()
-	defer srv.Close()
+	t.Cleanup(srv.Close)
 	roots := x509.NewCertPool()
 	roots.AddCert(cert)
-	transport := newDoHTransport(roots) // the chain is trusted; only the name is wrong
-
-	_, port, err := net.SplitHostPort(srv.Listener.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	msg := new(dns.Msg)
-	msg.SetQuestion(dohTestQuery, DNSTypeAMTRELAY)
-	_, err = exchangeDoH(context.Background(), transport, msg, "https://localhost:"+port+"/dns-query")
-	if err == nil || !strings.Contains(err.Error(), "certificate is not valid for localhost") {
-		t.Fatalf("err = %v; want a certificate name error", err)
-	}
-	if strings.Contains(err.Error(), "OWNED") || strings.ContainsAny(err.Error(), "\x1b\a") {
-		t.Fatalf("err = %q carries the certificate's own names", err)
-	}
+	return srv, roots
 }
 
 // A proxy's reason phrase is the far end's text and can run to 64 KiB: it is
@@ -160,17 +163,10 @@ func TestDoHProxyReasonPhraseIsQuotedAndCut(t *testing.T) {
 
 // A name mismatch on an HTTPS proxy's own certificate says it is the proxy's.
 func TestDoHProxyCertificateMismatchNamesTheProxy(t *testing.T) {
-	proxy := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+	proxy, roots := startNamedTLSServer(t, "proxy.example", func(http.ResponseWriter, *http.Request) {
 		t.Error("request reached a proxy whose certificate does not match its name")
-	}))
-	defer proxy.Close()
-	roots := x509.NewCertPool()
-	roots.AddCert(proxy.Certificate()) // trusted, but not issued for "localhost"
-	_, port, err := net.SplitHostPort(proxy.Listener.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	proxyURL, err := url.Parse("https://localhost:" + port)
+	})
+	proxyURL, err := url.Parse(proxy.URL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -183,7 +179,7 @@ func TestDoHProxyCertificateMismatchNamesTheProxy(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_, err = exchangeDoH(ctx, newDoHTransport(roots), msg, "https://doh.invalid/dns-query")
-	if err == nil || !strings.Contains(err.Error(), "proxyconnect: x509: certificate is not valid for localhost") {
+	if err == nil || !strings.Contains(err.Error(), "proxyconnect: x509: certificate is not valid for 127.0.0.1") {
 		t.Fatalf("err = %v; want the mismatch named as the proxy's", err)
 	}
 }
