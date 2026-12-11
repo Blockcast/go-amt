@@ -516,6 +516,10 @@ func TestNewDRIADResolverChoosesTransport(t *testing.T) {
 			wantErr: "not both"},
 		{name: "cleartext DoH", cfg: DRIADConfig{DoHServers: []string{"http://doh.example/dns-query"}}, wantErr: "not an https URL"},
 		{name: "no host", cfg: DRIADConfig{DoHServers: []string{"https:///dns-query"}}, wantErr: "not an https URL"},
+		{name: "RFC 8484 URI template", cfg: DRIADConfig{DoHServers: []string{"https://dns.google/dns-query{?dns}"}},
+			want: driadResolver{doh: true, servers: []string{"https://dns.google/dns-query"}}},
+		{name: "other URI template variable", cfg: DRIADConfig{DoHServers: []string{"https://doh.example/dns-query{?ct}"}}, wantErr: "URI template"},
+		{name: "stray brace", cfg: DRIADConfig{DoHServers: []string{"https://doh.example/dns-query}"}}, wantErr: "URI template"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -167,6 +167,10 @@ func TestDoHRejectsUntrustedAnswersAndFailsOver(t *testing.T) {
 		{"oversized body", dohBody(dohMediaType, make([]byte, dns.MaxMsgSize+1)), "larger than a DNS message"},
 		{"ID mismatch", dohAnswer(t, func(m *dns.Msg) { m.Id = 4242 }, rr), "does not match"},
 		{"question mismatch", dohAnswer(t, func(m *dns.Msg) { m.Question[0].Name = "2.95.25.69.in-addr.arpa." }, rr), "does not match"},
+		{"not a response", dohAnswer(t, func(m *dns.Msg) { m.Response = false }, rr), "does not match"},
+		{"qtype mismatch", dohAnswer(t, func(m *dns.Msg) { m.Question[0].Qtype = dns.TypeA }, rr), "does not match"},
+		{"qclass mismatch", dohAnswer(t, func(m *dns.Msg) { m.Question[0].Qclass = dns.ClassCHAOS }, rr), "does not match"},
+		{"two questions", dohAnswer(t, func(m *dns.Msg) { m.Question = append(m.Question, m.Question[0]) }, rr), "does not match"},
 		{"truncated", dohAnswer(t, func(m *dns.Msg) { m.Truncated = true }, rr), "truncated"},
 	}
 	for _, tc := range cases {
@@ -190,6 +194,21 @@ func TestDoHRejectsUntrustedAnswersAndFailsOver(t *testing.T) {
 	}
 }
 
+// RFC 8484 §4.2.1: any 2xx status carries a DNS response, not only 200.
+func TestDoHAcceptsAny2xx(t *testing.T) {
+	answer := dohAnswer(t, nil, dohTestQuery+" 300 IN AMTRELAY 10 0 1 192.0.2.10")
+	doh := startFakeDoH(t, func(w http.ResponseWriter, q *dns.Msg) {
+		w.Header().Set("Content-Type", dohMediaType)
+		w.WriteHeader(http.StatusNonAuthoritativeInfo)
+		answer(w, q)
+	})
+
+	recs, err := queryAMTRelayRecords(context.Background(), dohTestQuery, DRIADConfig{DoHServers: []string{doh.url}, Timeout: 2 * time.Second})
+	if err != nil || len(recs) != 1 || recs[0].ResolvedAddr != netip.MustParseAddr("192.0.2.10") {
+		t.Fatalf("records = %+v, %v; want 192.0.2.10 from a 203 answer", recs, err)
+	}
+}
+
 func TestDoHAllResolversFailingNamesEach(t *testing.T) {
 	unsigned := startFakeDoH(t, dohAnswer(t, func(m *dns.Msg) { m.AuthenticatedData = false }, dohTestQuery+" 300 IN AMTRELAY 10 0 1 192.0.2.10"))
 	busy := startFakeDoH(t, dohStatus(http.StatusServiceUnavailable))
@@ -207,6 +226,42 @@ func TestDoHAllResolversFailingNamesEach(t *testing.T) {
 		if !strings.Contains(err.Error(), want) {
 			t.Fatalf("error %q does not name %q", err, want)
 		}
+	}
+}
+
+// A DoH URL may carry credentials: errors name the resolver without its password.
+func TestDoHErrorsDoNotPrintPassword(t *testing.T) {
+	const password = "hunter2"
+	withUser := func(u, pw string) string { return strings.Replace(u, "https://", "https://driad:"+pw+"@", 1) }
+	busy := startFakeDoH(t, dohStatus(http.StatusServiceUnavailable))
+	relayByName := dohAnswer(t, nil, dohTestQuery+" 300 IN AMTRELAY 10 0 3 relay.example.")
+	nameDown := startFakeDoH(t, func(w http.ResponseWriter, q *dns.Msg) {
+		if q.Question[0].Qtype == DNSTypeAMTRELAY {
+			relayByName(w, q)
+			return
+		}
+		http.Error(w, "unavailable", http.StatusServiceUnavailable) // the relay-name lookup fails
+	})
+	const dead = "https://127.0.0.1:1/dns-query"
+
+	cases := []struct {
+		name    string
+		servers []string
+		named   string // the error still names the resolver
+	}{
+		{"AMTRELAY query", []string{withUser(dead, password), withUser(busy.url, password)}, withUser(busy.url, "xxxxx")},
+		{"relay name lookup", []string{withUser(nameDown.url, password)}, withUser(nameDown.url, "xxxxx")},
+		{"cleartext URL", []string{"http://driad:" + password + "@doh.example/dns-query"}, "driad:xxxxx@doh.example"},
+		{"URI template", []string{"https://driad:" + password + "@doh.example/dns-query{?ct}"}, "driad:xxxxx@doh.example"},
+		{"unparseable URL", []string{"https://driad:" + password + "@doh example/dns-query"}, "DoHServers[0]"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := DiscoverRelays(context.Background(), DRIADConfig{SourceAddr: driadTestSource, DoHServers: tc.servers, Timeout: 2 * time.Second})
+			if err == nil || strings.Contains(err.Error(), password) || !strings.Contains(err.Error(), tc.named) {
+				t.Fatalf("err = %v; want a failure that names %q and not the password", err, tc.named)
+			}
+		})
 	}
 }
 

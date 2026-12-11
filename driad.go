@@ -44,8 +44,9 @@ type DRIADConfig struct {
 	// DoHServers lists the DNS-over-HTTPS (RFC 8484) resolver URLs that DRIAD
 	// queries, in order, moving to the next when one fails or answers without
 	// the AD bit. Each must be an https URL of a resolver that validates
-	// DNSSEC, because its AD bit is the only DNSSEC check DRIAD makes. Empty
-	// means the built-in list: Cloudflare, Google, then Quad9.
+	// DNSSEC, because its AD bit is the only DNSSEC check DRIAD makes. An
+	// RFC 8484 URI template is accepted when its only variable is a trailing
+	// {?dns}. Empty means the built-in list: Cloudflare, Google, then Quad9.
 	DoHServers []string
 
 	// DNSServers, when set, replaces DoH with plain DNS (UDP, then TCP when
@@ -251,16 +252,17 @@ func queryAMTRelayRecords(ctx context.Context, queryName string, config DRIADCon
 		attemptCtx, attemptCancel := context.WithTimeout(queryCtx, attemptBudget)
 		resp, err := resolver.exchange(attemptCtx, c, msg, dnsServer)
 		attemptCancel()
+		name := resolver.name(dnsServer)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("%s: %w", dnsServer, err))
+			errs = append(errs, fmt.Errorf("%s: %w", name, err))
 			continue
 		}
 		if resp == nil {
-			errs = append(errs, fmt.Errorf("%s: DNS query returned nil response", dnsServer))
+			errs = append(errs, fmt.Errorf("%s: DNS query returned nil response", name))
 			continue
 		}
 		if resp.Rcode != dns.RcodeSuccess {
-			rcodeErr := fmt.Errorf("%s: DNS query failed with rcode: %s", dnsServer, dns.RcodeToString[resp.Rcode])
+			rcodeErr := fmt.Errorf("%s: DNS query failed with rcode: %s", name, dns.RcodeToString[resp.Rcode])
 			if resp.Rcode == dns.RcodeNameError {
 				// NXDOMAIN is the same answer from every resolver; trying
 				// more candidates can only replace it with a timeout.
@@ -271,7 +273,7 @@ func queryAMTRelayRecords(ctx context.Context, queryName string, config DRIADCon
 		}
 
 		if !config.AllowUnauthenticated && !resp.AuthenticatedData {
-			errs = append(errs, fmt.Errorf("%s: AMTRELAY answer is not DNSSEC-authenticated (AD bit clear; set DRIADConfig.AllowUnauthenticated / RelayManagerConfig.DRIADAllowUnauthenticated to accept unsigned zones)", dnsServer))
+			errs = append(errs, fmt.Errorf("%s: AMTRELAY answer is not DNSSEC-authenticated (AD bit clear; set DRIADConfig.AllowUnauthenticated / RelayManagerConfig.DRIADAllowUnauthenticated to accept unsigned zones)", name))
 			continue
 		}
 
@@ -333,13 +335,22 @@ type driadResolver struct {
 func newDRIADResolver(config DRIADConfig) (driadResolver, error) {
 	plain := normalizeDNSServers(config.DNSServers)
 	var doh []string
-	for _, server := range config.DoHServers {
+	for i, server := range config.DoHServers {
 		if server = strings.TrimSpace(server); server == "" {
 			continue
 		}
-		// Plain http would let the path forge the AD bit DRIAD trusts.
-		if u, err := url.Parse(server); err != nil || u.Scheme != "https" || u.Host == "" {
-			return driadResolver{}, fmt.Errorf("DRIAD DoH server %q is not an https URL", server)
+		// RFC 8484 §4.1: a POST expands the URI template with no variables.
+		server = strings.TrimSuffix(server, "{?dns}")
+		u, err := url.Parse(server)
+		switch {
+		case err != nil:
+			// Named by index: text that does not parse cannot be redacted.
+			return driadResolver{}, fmt.Errorf("DRIAD DoHServers[%d] is not an https URL", i)
+		case u.Scheme != "https" || u.Host == "":
+			// Plain http would let the path forge the AD bit DRIAD trusts.
+			return driadResolver{}, fmt.Errorf("DRIAD DoH server %q is not an https URL", u.Redacted())
+		case strings.ContainsAny(server, "{}"):
+			return driadResolver{}, fmt.Errorf("DRIAD DoH server %q has a URI template variable other than a trailing {?dns}", u.Redacted())
 		}
 		doh = append(doh, server)
 	}
@@ -360,6 +371,14 @@ func (r driadResolver) exchange(ctx context.Context, c *dns.Client, msg *dns.Msg
 		return exchangeDoH(ctx, msg, server)
 	}
 	return exchangeAbortable(ctx, c, msg, server)
+}
+
+// name is how errors print server: a DoH URL loses its password.
+func (r driadResolver) name(server string) string {
+	if u, err := url.Parse(server); r.doh && err == nil {
+		return u.Redacted()
+	}
+	return server
 }
 
 const dohMediaType = "application/dns-message"
@@ -405,7 +424,7 @@ func exchangeDoH(ctx context.Context, msg *dns.Msg, server string) (*dns.Msg, er
 		return nil, err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
+	if resp.StatusCode/100 != 2 { // RFC 8484 §4.2.1: any 2xx carries a DNS response
 		return nil, fmt.Errorf("DoH HTTP status %s", resp.Status)
 	}
 	contentType := resp.Header.Get("Content-Type")
@@ -667,7 +686,7 @@ func lookupRelayIP(ctx context.Context, host string, resolver driadResolver, req
 	deadline, hasDeadline := ctx.Deadline()
 	var errs []error
 	for i, server := range resolver.servers {
-		dnsServer := server
+		name := resolver.name(server)
 		attemptCtx := ctx
 		var cancel context.CancelFunc
 		if hasDeadline {
@@ -677,7 +696,7 @@ func lookupRelayIP(ctx context.Context, host string, resolver driadResolver, req
 			}
 			attemptCtx, cancel = context.WithTimeout(ctx, dnsAttemptBudget(remaining, i, len(resolver.servers)))
 		}
-		ips, err := lookupAddrsAD(attemptCtx, resolver, dnsServer, host, requireAD)
+		ips, err := lookupAddrsAD(attemptCtx, resolver, server, host, requireAD)
 		if cancel != nil {
 			cancel()
 		}
@@ -685,9 +704,9 @@ func lookupRelayIP(ctx context.Context, host string, resolver driadResolver, req
 			return ips, nil
 		}
 		if err != nil {
-			errs = append(errs, fmt.Errorf("%s: %w", dnsServer, err))
+			errs = append(errs, fmt.Errorf("%s: %w", name, err))
 		} else {
-			errs = append(errs, fmt.Errorf("%s: no IP addresses found for %s", dnsServer, host))
+			errs = append(errs, fmt.Errorf("%s: no IP addresses found for %s", name, host))
 		}
 	}
 	if err := ctx.Err(); err != nil {
