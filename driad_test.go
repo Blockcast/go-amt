@@ -520,6 +520,7 @@ func TestNewDRIADResolverChoosesTransport(t *testing.T) {
 			want: driadResolver{doh: true, servers: []string{"https://dns.google/dns-query"}}},
 		{name: "other URI template variable", cfg: DRIADConfig{DoHServers: []string{"https://doh.example/dns-query{?ct}"}}, wantErr: "URI template"},
 		{name: "stray brace", cfg: DRIADConfig{DoHServers: []string{"https://doh.example/dns-query}"}}, wantErr: "URI template"},
+		{name: "repeated URI template", cfg: DRIADConfig{DoHServers: []string{"https://doh.example/dns-query{?dns}{?dns}"}}, wantErr: "URI template"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -343,10 +343,11 @@ func newDRIADResolver(config DRIADConfig) (driadResolver, error) {
 		server = strings.TrimSuffix(server, "{?dns}")
 		u, err := url.Parse(server)
 		switch {
-		case err != nil:
-			// Named by index: text that does not parse cannot be redacted.
+		case err != nil || u.Host == "":
+			// Named by index: without a parsed authority any credentials sit in
+			// Opaque or Path (https:user:pw@host), where Redacted cannot see them.
 			return driadResolver{}, fmt.Errorf("DRIAD DoHServers[%d] is not an https URL", i)
-		case u.Scheme != "https" || u.Host == "":
+		case u.Scheme != "https":
 			// Plain http would let the path forge the AD bit DRIAD trusts.
 			return driadResolver{}, fmt.Errorf("DRIAD DoH server %q is not an https URL", u.Redacted())
 		case strings.ContainsAny(server, "{}"):

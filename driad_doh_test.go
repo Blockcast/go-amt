@@ -171,6 +171,7 @@ func TestDoHRejectsUntrustedAnswersAndFailsOver(t *testing.T) {
 		{"qtype mismatch", dohAnswer(t, func(m *dns.Msg) { m.Question[0].Qtype = dns.TypeA }, rr), "does not match"},
 		{"qclass mismatch", dohAnswer(t, func(m *dns.Msg) { m.Question[0].Qclass = dns.ClassCHAOS }, rr), "does not match"},
 		{"two questions", dohAnswer(t, func(m *dns.Msg) { m.Question = append(m.Question, m.Question[0]) }, rr), "does not match"},
+		{"no question", dohAnswer(t, func(m *dns.Msg) { m.Question = nil }, rr), "does not match"},
 		{"truncated", dohAnswer(t, func(m *dns.Msg) { m.Truncated = true }, rr), "truncated"},
 	}
 	for _, tc := range cases {
@@ -243,6 +244,10 @@ func TestDoHErrorsDoNotPrintPassword(t *testing.T) {
 		http.Error(w, "unavailable", http.StatusServiceUnavailable) // the relay-name lookup fails
 	})
 	const dead = "https://127.0.0.1:1/dns-query"
+	const rr = dohTestQuery + " 300 IN AMTRELAY 10 0 1 192.0.2.10"
+	unsigned := startFakeDoH(t, dohAnswer(t, func(m *dns.Msg) { m.AuthenticatedData = false }, rr))
+	servfail := startFakeDoH(t, dohAnswer(t, func(m *dns.Msg) { m.Rcode = dns.RcodeServerFailure }, rr))
+	noAddrs := startFakeDoH(t, relayByName) // A/AAAA for relay.example. get an authenticated answer with no address
 
 	cases := []struct {
 		name    string
@@ -251,9 +256,18 @@ func TestDoHErrorsDoNotPrintPassword(t *testing.T) {
 	}{
 		{"AMTRELAY query", []string{withUser(dead, password), withUser(busy.url, password)}, withUser(busy.url, "xxxxx")},
 		{"relay name lookup", []string{withUser(nameDown.url, password)}, withUser(nameDown.url, "xxxxx")},
+		{"AD clear", []string{withUser(unsigned.url, password)}, withUser(unsigned.url, "xxxxx")},
+		{"SERVFAIL", []string{withUser(servfail.url, password)}, withUser(servfail.url, "xxxxx")},
+		{"relay name without addresses", []string{withUser(noAddrs.url, password)}, withUser(noAddrs.url, "xxxxx")},
 		{"cleartext URL", []string{"http://driad:" + password + "@doh.example/dns-query"}, "driad:xxxxx@doh.example"},
 		{"URI template", []string{"https://driad:" + password + "@doh.example/dns-query{?ct}"}, "driad:xxxxx@doh.example"},
 		{"unparseable URL", []string{"https://driad:" + password + "@doh example/dns-query"}, "DoHServers[0]"},
+		// No authority parsed: the credentials land in Opaque or Path, which Redacted leaves alone.
+		{"no authority, opaque", []string{"https:driad:" + password + "@doh.example/dns-query"}, "DoHServers[0]"},
+		{"no authority, one slash", []string{"https:/driad:" + password + "@doh.example/dns-query"}, "DoHServers[0]"},
+		{"no authority, three slashes", []string{"https:///driad:" + password + "@doh.example/dns-query"}, "DoHServers[0]"},
+		{"no authority, missing colon", []string{"https//driad:" + password + "@doh.example/dns-query"}, "DoHServers[0]"},
+		{"no authority, no scheme", []string{"driad:" + password + "@doh.example/dns-query"}, "DoHServers[0]"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
