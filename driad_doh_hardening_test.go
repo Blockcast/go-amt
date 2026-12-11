@@ -97,6 +97,10 @@ func TestDoHCertificateNamesNeverReachTheError(t *testing.T) {
 	if strings.Contains(err.Error(), "OWNED") || strings.ContainsAny(err.Error(), "\x1b\a") {
 		t.Fatalf("err = %q carries the certificate's own names", err)
 	}
+	// Control: x509's own text lists the names, so the check above can fire.
+	if h := (x509.HostnameError{}); !errors.As(err, &h) || !strings.Contains(h.Error(), "OWNED") {
+		t.Fatal("control: x509's text lists no names; the leak check cannot fire")
+	}
 }
 
 // startNamedTLSServer serves handler over TLS on 127.0.0.1 with a certificate
@@ -177,21 +181,32 @@ func TestDoHProxyCertificateMismatchNamesTheProxy(t *testing.T) {
 	proxy, roots := startNamedTLSServer(t, "proxy.example", func(http.ResponseWriter, *http.Request) {
 		t.Error("request reached a proxy whose certificate does not match its name")
 	})
-	proxyURL, err := url.Parse(proxy.URL)
+	_, port, err := net.SplitHostPort(proxy.Listener.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}
-	oldProxy := dohProxy
-	dohProxy = http.ProxyURL(proxyURL)
-	t.Cleanup(func() { dohProxy = oldProxy })
+	proxyURL, err := url.Parse("https://proxy.test:" + port)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The proxy is reached as proxy.test, a DNS name, so a leak of the
+	// certificate's names would show; the dial is pinned to it.
+	transport := newDoHTransport(roots)
+	transport.Proxy = http.ProxyURL(proxyURL)
+	transport.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, proxy.Listener.Addr().String())
+	}
 
 	msg := new(dns.Msg)
 	msg.SetQuestion(dohTestQuery, DNSTypeAMTRELAY)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_, err = exchangeDoH(ctx, newDoHTransport(roots), msg, "https://doh.invalid/dns-query")
-	if err == nil || !strings.Contains(err.Error(), "proxyconnect: x509: certificate is not valid for 127.0.0.1") {
+	_, err = exchangeDoH(ctx, transport, msg, "https://doh.invalid/dns-query")
+	if err == nil || !strings.Contains(err.Error(), "proxyconnect: x509: certificate is not valid for proxy.test") {
 		t.Fatalf("err = %v; want the mismatch named as the proxy's", err)
+	}
+	if strings.Contains(err.Error(), "proxy.example") {
+		t.Fatalf("err = %q carries the proxy certificate's own names", err)
 	}
 }
 
