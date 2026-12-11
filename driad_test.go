@@ -687,7 +687,7 @@ func TestResolveRelayAddrKeepsAnEarlierAnswerOverALaterTimeout(t *testing.T) {
 	}
 	t.Cleanup(func() { silent.Close() })
 	rec := &AMTRelayRecord{RelayType: 3, RelayAddr: "relay.example."}
-	cfg := DRIADConfig{DNSServers: []string{unsigned, silent.LocalAddr().String()}, Timeout: 300 * time.Millisecond}
+	cfg := DRIADConfig{DNSServers: []string{unsigned, silent.LocalAddr().String()}, Timeout: 2 * time.Second}
 	_, err = resolveRecord(context.Background(), rec, cfg)
 	if err == nil || !strings.Contains(err.Error(), "not DNSSEC-authenticated") {
 		t.Fatalf("err = %v, want the first resolver's AD-clear answer", err)

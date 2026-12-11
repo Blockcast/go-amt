@@ -850,9 +850,11 @@ func lookupRelayIP(ctx context.Context, host string, resolver driadResolver, req
 	return nil, fmt.Errorf("no DNS nameservers available")
 }
 
-// lookupAddrsAD asks one resolver for A and AAAA with DO set, both at once so a
-// slow answer for one family does not use up the other's budget. With requireAD
-// an answer whose AD bit is clear is an error, never a partial result.
+// lookupAddrsAD asks one resolver for A and AAAA with DO set, both at once over
+// plain DNS or HTTP/2, so a slow answer for one family does not use up the
+// other's budget; a DoH resolver that speaks only HTTP/1.1 gets them one after
+// the other on its one connection. With requireAD an answer whose AD bit is
+// clear is an error, never a partial result.
 func lookupAddrsAD(ctx context.Context, resolver driadResolver, server, host string, requireAD bool) ([]net.IP, error) {
 	qtypes := [...]uint16{dns.TypeA, dns.TypeAAAA}
 	var found [len(qtypes)][]net.IP
