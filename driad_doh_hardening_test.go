@@ -144,7 +144,9 @@ func TestDoHProxyReasonPhraseIsQuotedAndCut(t *testing.T) {
 
 	msg := new(dns.Msg)
 	msg.SetQuestion(dohTestQuery, DNSTypeAMTRELAY)
-	_, err = exchangeDoH(context.Background(), newDoHTransport(nil), msg, "https://doh.invalid/dns-query")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err = exchangeDoH(ctx, newDoHTransport(nil), msg, "https://doh.invalid/dns-query")
 	if err == nil || !strings.Contains(err.Error(), "OWNED") {
 		t.Fatalf("err = %v; want the proxy's reason phrase", err)
 	}
@@ -153,6 +155,49 @@ func TestDoHProxyReasonPhraseIsQuotedAndCut(t *testing.T) {
 	}
 	if n := len(err.Error()); n > 2*maxErrorText {
 		t.Fatalf("err is %d bytes; want the proxy's text cut to about %d", n, maxErrorText)
+	}
+}
+
+// A name mismatch on an HTTPS proxy's own certificate says it is the proxy's.
+func TestDoHProxyCertificateMismatchNamesTheProxy(t *testing.T) {
+	proxy := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("request reached a proxy whose certificate does not match its name")
+	}))
+	defer proxy.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(proxy.Certificate()) // trusted, but not issued for "localhost"
+	_, port, err := net.SplitHostPort(proxy.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxyURL, err := url.Parse("https://localhost:" + port)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldProxy := dohProxy
+	dohProxy = http.ProxyURL(proxyURL)
+	t.Cleanup(func() { dohProxy = oldProxy })
+
+	msg := new(dns.Msg)
+	msg.SetQuestion(dohTestQuery, DNSTypeAMTRELAY)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err = exchangeDoH(ctx, newDoHTransport(roots), msg, "https://doh.invalid/dns-query")
+	if err == nil || !strings.Contains(err.Error(), "proxyconnect: x509: certificate is not valid for localhost") {
+		t.Fatalf("err = %v; want the mismatch named as the proxy's", err)
+	}
+}
+
+// A resolver's Content-Type is its own text and can run to the header limit:
+// the error cuts it to maxErrorText.
+func TestDoHContentTypeErrorIsCut(t *testing.T) {
+	doh := startFakeDoH(t, dohBody(strings.Repeat("x", 20000), []byte{0}))
+	_, err := queryRecords(context.Background(), dohTestQuery, DRIADConfig{DoHServers: []string{doh.url}, Timeout: 2 * time.Second})
+	if err == nil || !strings.Contains(err.Error(), "content type") {
+		t.Fatalf("err = %v; want a content type error", err)
+	}
+	if n := len(err.Error()); n > 2*maxErrorText {
+		t.Fatalf("err is %d bytes; want the content type cut to about %d", n, maxErrorText)
 	}
 }
 

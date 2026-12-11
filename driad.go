@@ -46,8 +46,8 @@ type DRIADConfig struct {
 
 	// DoHServers lists the DNS-over-HTTPS (RFC 8484) resolver URLs that DRIAD
 	// queries, in order, moving to the next when one fails or answers without
-	// the AD bit. An NXDOMAIN ends the search: every resolver would say the
-	// same, so the next one could only replace it with a timeout. Each must be an https URL of a resolver that validates
+	// the AD bit. An NXDOMAIN ends the search, with or without the AD bit.
+	// Each must be an https URL of a resolver that validates
 	// DNSSEC, because its AD bit is the only DNSSEC check DRIAD makes. An
 	// RFC 8484 URI template is accepted when its only variable is a trailing
 	// {?dns}. Empty means the built-in list: Cloudflare, Google, then Quad9.
@@ -443,13 +443,22 @@ func (e quotedError) Error() string {
 		// Not its Error(): that lists every name in the certificate, which the
 		// far end chooses, and before Go 1.25.5 builds the list in quadratic
 		// time (CVE-2025-61729).
-		return strconv.QuoteToASCII("x509: certificate is not valid for " + hostErr.Host)
+		text := "x509: certificate is not valid for " + hostErr.Host
+		var opErr *net.OpError
+		if errors.As(e.err, &opErr) && opErr.Op == "proxyconnect" {
+			text = "proxyconnect: " + text // the proxy's certificate, not the resolver's
+		}
+		return strconv.QuoteToASCII(text)
 	}
-	text := e.err.Error()
+	return strconv.QuoteToASCII(cutText(e.err.Error()))
+}
+
+// cutText cuts text the far end chose to maxErrorText bytes.
+func cutText(text string) string {
 	if len(text) > maxErrorText {
-		text = text[:maxErrorText] + "..."
+		return text[:maxErrorText] + "..."
 	}
-	return strconv.QuoteToASCII(text)
+	return text
 }
 
 func (e quotedError) Unwrap() error { return e.err }
@@ -545,7 +554,7 @@ func exchangeDoH(ctx context.Context, transport *http.Transport, msg *dns.Msg, s
 	}
 	contentType := resp.Header.Get("Content-Type")
 	if mediaType, _, err := mime.ParseMediaType(contentType); err != nil || mediaType != dohMediaType {
-		return nil, fmt.Errorf("DoH content type %q, want %s", contentType, dohMediaType)
+		return nil, fmt.Errorf("DoH content type %q, want %s", cutText(contentType), dohMediaType)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, dns.MaxMsgSize+1))
 	if err != nil {
