@@ -36,8 +36,10 @@ type MulticastConn struct {
 	Mode AMTMode
 	// EnableDRIAD enables RFC 8777 relay discovery when RelayAddr is empty.
 	EnableDRIAD bool
-	// DNSServers mirrors the native/mobile connection field for build parity.
+	// DNSServers and DoHServers mirror the native/mobile connection fields for
+	// build parity.
 	DNSServers []string
+	DoHServers []string
 	// Filter mirrors the cgo build's field; this build's Open always fails.
 	Filter []bpf.RawInstruction
 }

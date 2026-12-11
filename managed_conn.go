@@ -61,6 +61,9 @@ type ManagedConn struct {
 	// DNSServers, when set, sends DRIAD over plain DNS to these servers instead
 	// of the default validating DoH resolvers (see DRIADConfig.DNSServers).
 	DNSServers []string
+	// DoHServers overrides the validating DNS-over-HTTPS resolvers DRIAD
+	// queries; empty means the built-in list (see DRIADConfig.DoHServers).
+	DoHServers []string
 
 	// Internal state
 	rm         *RelayManager
@@ -293,6 +296,7 @@ func (mc *ManagedConn) subscribeRelay(done chan struct{}, readBuffer chan *DataP
 		transportCfg.RelayAddr = net.UDPAddr{}
 		config = DefaultRelayManagerConfigWithDRIAD(mc.SrcAddr)
 		config.DNSServers = append([]string(nil), mc.DNSServers...)
+		config.DoHServers = append([]string(nil), mc.DoHServers...)
 	} else {
 		config = DefaultRelayManagerConfig(mc.RelayAddr)
 	}

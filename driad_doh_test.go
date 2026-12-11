@@ -121,6 +121,32 @@ func dohStatus(code int) func(http.ResponseWriter, *dns.Msg) {
 	return func(w http.ResponseWriter, _ *dns.Msg) { http.Error(w, "unavailable", code) }
 }
 
+// ManagedConn hands its DoHServers to the relay manager's discovery; dropped,
+// DRIAD would go to the built-in public resolvers instead.
+func TestManagedConnSendsDRIADToItsDoHServers(t *testing.T) {
+	doh := startFakeDoH(t, dohAnswer(t, func(m *dns.Msg) { m.Rcode = dns.RcodeNameError }))
+	src := netip.MustParseAddr("192.0.2.201") // its own registry key, opened by no other test
+	want, err := BuildDRIADQuery(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mc := &ManagedConn{
+		SrcAddr:     src,
+		GroupAddr:   netip.MustParseAddr("232.1.2.201"),
+		GroupPort:   8000,
+		EnableDRIAD: true,
+		DoHServers:  []string{doh.url},
+	}
+	t.Cleanup(func() { _ = mc.Close() })
+	if err := mc.Open(); err == nil {
+		t.Fatal("Open succeeded although the only resolver answered NXDOMAIN")
+	}
+	reqs := doh.requests()
+	if len(reqs) == 0 || reqs[0].query == nil || reqs[0].query.Question[0].Name != want {
+		t.Fatalf("DRIAD did not query ManagedConn.DoHServers for %s: %d requests", want, len(reqs))
+	}
+}
+
 func TestDiscoverRelaysOverDoH(t *testing.T) {
 	doh := startFakeDoH(t, dohAnswer(t, nil, dohTestQuery+" 300 IN AMTRELAY 10 0 1 192.0.2.10"))
 

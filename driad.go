@@ -50,7 +50,12 @@ type DRIADConfig struct {
 	// without the AD bit. Each must be an https URL of a resolver that validates
 	// DNSSEC, because its AD bit is the only DNSSEC check DRIAD makes. An
 	// RFC 8484 URI template is accepted when its only variable is a trailing
-	// {?dns}. Empty means the built-in list: Cloudflare, Google, then Quad9.
+	// {?dns}. An unescaped '@' after the host is refused, because it is almost
+	// always a password split by url.Parse; write a literal one as %40.
+	// Empty means the built-in list: Cloudflare, Google, then Quad9.
+	// The platform resolves their host names, so an Android build needs cgo,
+	// as gomobile builds have: Go's own resolver cannot resolve names on
+	// Android (golang/go#10714).
 	// A cold DoH exchange costs about four round trips (resolver name, TCP,
 	// TLS, request) and the first resolver gets half of Timeout, so on links
 	// slower than about 600 ms RTT raise Timeout.
@@ -829,58 +834,78 @@ func lookupRelayIP(ctx context.Context, host string, resolver driadResolver, req
 			errs = append(errs, fmt.Errorf("%s: no IP addresses found for %s", name, host))
 		}
 	}
+	// The resolvers' own errors come first: ctx is this name's lookup
+	// deadline, which the last resolver usually runs out, so ctx.Err() would
+	// hide an earlier definite answer (AD clear, SERVFAIL) behind a timeout.
+	if len(errs) > 0 {
+		return nil, errors.Join(errs...)
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if len(errs) == 0 {
-		return nil, fmt.Errorf("no DNS nameservers available")
-	}
-	return nil, errors.Join(errs...)
+	return nil, fmt.Errorf("no DNS nameservers available")
 }
 
-// lookupAddrsAD asks one resolver for A and AAAA with DO set. With requireAD
+// lookupAddrsAD asks one resolver for A and AAAA with DO set, both at once so a
+// slow answer for one family does not use up the other's budget. With requireAD
 // an answer whose AD bit is clear is an error, never a partial result.
 func lookupAddrsAD(ctx context.Context, resolver driadResolver, server, host string, requireAD bool) ([]net.IP, error) {
-	c := new(dns.Client)
+	qtypes := [...]uint16{dns.TypeA, dns.TypeAAAA}
+	var found [len(qtypes)][]net.IP
+	var errs [len(qtypes)]error
+	var wg sync.WaitGroup
+	for i, qt := range qtypes {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			found[i], errs[i] = lookupFamilyAD(ctx, resolver, server, host, qt, requireAD)
+		}()
+	}
+	wg.Wait()
+
 	var ips []net.IP
 	var firstErr error
-	for _, qt := range []uint16{dns.TypeA, dns.TypeAAAA} {
-		msg := new(dns.Msg)
-		msg.SetQuestion(dns.Fqdn(host), qt)
-		msg.RecursionDesired = true
-		msg.SetEdns0(dns.DefaultMsgSize, true)
-		resp, err := resolver.exchange(ctx, c, msg, server)
-		if err == nil && resp == nil {
-			err = fmt.Errorf("nil DNS response")
+	for i := range qtypes {
+		if firstErr == nil {
+			firstErr = errs[i]
 		}
-		if err == nil && resp.Rcode != dns.RcodeSuccess && resp.Rcode != dns.RcodeNameError {
-			err = fmt.Errorf("DNS query failed with rcode: %s", dns.RcodeToString[resp.Rcode])
-		}
-		if err == nil && requireAD && !resp.AuthenticatedData {
-			err = fmt.Errorf("%s answer for %s is not DNSSEC-authenticated (AD bit clear; see AllowUnauthenticated)", dns.TypeToString[qt], host)
-		}
-		if err != nil {
-			// Any failed family poisons the lookup: a stripped AAAA must not
-			// silently steer us to an attacker-chosen A.
-			if firstErr == nil {
-				firstErr = err
-			}
-			continue
-		}
-		for _, rr := range resp.Answer {
-			switch r := rr.(type) {
-			case *dns.A:
-				ips = append(ips, r.A)
-			case *dns.AAAA:
-				ips = append(ips, r.AAAA)
-			}
-		}
+		ips = append(ips, found[i]...)
 	}
-	if firstErr != nil && requireAD {
+	// Any failed family poisons the lookup: a stripped AAAA must not
+	// silently steer us to an attacker-chosen A.
+	if firstErr != nil && (requireAD || len(ips) == 0) {
 		return nil, firstErr
 	}
-	if len(ips) == 0 && firstErr != nil {
-		return nil, firstErr
+	return ips, nil
+}
+
+// lookupFamilyAD asks one resolver for one address type with DO set.
+func lookupFamilyAD(ctx context.Context, resolver driadResolver, server, host string, qt uint16, requireAD bool) ([]net.IP, error) {
+	msg := new(dns.Msg)
+	msg.SetQuestion(dns.Fqdn(host), qt)
+	msg.RecursionDesired = true
+	msg.SetEdns0(dns.DefaultMsgSize, true)
+	resp, err := resolver.exchange(ctx, new(dns.Client), msg, server)
+	if err == nil && resp == nil {
+		err = fmt.Errorf("nil DNS response")
+	}
+	if err == nil && resp.Rcode != dns.RcodeSuccess && resp.Rcode != dns.RcodeNameError {
+		err = fmt.Errorf("DNS query failed with rcode: %s", dns.RcodeToString[resp.Rcode])
+	}
+	if err == nil && requireAD && !resp.AuthenticatedData {
+		err = fmt.Errorf("%s answer for %s is not DNSSEC-authenticated (AD bit clear; see AllowUnauthenticated)", dns.TypeToString[qt], host)
+	}
+	if err != nil {
+		return nil, err
+	}
+	var ips []net.IP
+	for _, rr := range resp.Answer {
+		switch r := rr.(type) {
+		case *dns.A:
+			ips = append(ips, r.A)
+		case *dns.AAAA:
+			ips = append(ips, r.AAAA)
+		}
 	}
 	return ips, nil
 }
