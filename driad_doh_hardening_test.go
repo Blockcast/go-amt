@@ -76,11 +76,22 @@ func TestDoHAbandonedProxyDialIsReleased(t *testing.T) {
 // certificate can hold thousands (CVE-2025-61729 made printing them quadratic).
 func TestDoHCertificateNamesNeverReachTheError(t *testing.T) {
 	srv, roots := startNamedTLSServer(t, "\x1b]0;OWNED\a.example", func(http.ResponseWriter, *http.Request) {})
+	// Reach it as doh.test: a mismatch between DNS names is the error that lists
+	// the certificate's names. The dial is pinned to the server, so neither a
+	// resolver nor a proxy is involved. The chain is trusted; only the name is wrong.
+	transport := newDoHTransport(roots)
+	transport.Proxy = nil
+	transport.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, srv.Listener.Addr().String())
+	}
+	_, port, err := net.SplitHostPort(srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
 	msg := new(dns.Msg)
 	msg.SetQuestion(dohTestQuery, DNSTypeAMTRELAY)
-	// The chain is trusted; only the name is wrong.
-	_, err := exchangeDoH(context.Background(), newDoHTransport(roots), msg, srv.URL+"/dns-query")
-	if err == nil || !strings.Contains(err.Error(), "certificate is not valid for 127.0.0.1") {
+	_, err = exchangeDoH(context.Background(), transport, msg, "https://doh.test:"+port+"/dns-query")
+	if err == nil || !strings.Contains(err.Error(), "certificate is not valid for doh.test") {
 		t.Fatalf("err = %v; want a certificate name error", err)
 	}
 	if strings.Contains(err.Error(), "OWNED") || strings.ContainsAny(err.Error(), "\x1b\a") {
@@ -89,8 +100,8 @@ func TestDoHCertificateNamesNeverReachTheError(t *testing.T) {
 }
 
 // startNamedTLSServer serves handler over TLS on 127.0.0.1 with a certificate
-// issued for dnsName only, and returns the roots that trust it. A URL naming
-// the server by its address therefore fails only the name check.
+// issued for dnsName only, and returns the roots that trust it. Any other name
+// for the server, its address included, fails only the name check.
 func startNamedTLSServer(t *testing.T, dnsName string, handler http.HandlerFunc) (*httptest.Server, *x509.CertPool) {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -185,15 +196,20 @@ func TestDoHProxyCertificateMismatchNamesTheProxy(t *testing.T) {
 }
 
 // A resolver's Content-Type is its own text and can run to the header limit:
-// the error cuts it to maxErrorText.
+// the error quotes it to ASCII and cuts it to maxErrorText.
 func TestDoHContentTypeErrorIsCut(t *testing.T) {
-	doh := startFakeDoH(t, dohBody(strings.Repeat("x", 20000), []byte{0}))
+	doh := startFakeDoH(t, dohBody("application/dns-\u043cessage"+strings.Repeat("x", 20000), []byte{0}))
 	_, err := queryRecords(context.Background(), dohTestQuery, DRIADConfig{DoHServers: []string{doh.url}, Timeout: 2 * time.Second})
 	if err == nil || !strings.Contains(err.Error(), "content type") {
 		t.Fatalf("err = %v; want a content type error", err)
 	}
 	if n := len(err.Error()); n > 2*maxErrorText {
 		t.Fatalf("err is %d bytes; want the content type cut to about %d", n, maxErrorText)
+	}
+	for _, r := range err.Error() {
+		if r > 0x7e {
+			t.Fatalf("err = %q carries the resolver's non-ASCII text raw", err)
+		}
 	}
 }
 
