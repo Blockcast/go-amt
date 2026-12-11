@@ -571,8 +571,10 @@ jobs:
           # ControlFlags4/ControlFlags6 rather than a local copy — the v6 half
           # has no counterpart in any other lane, and a drift there silently
           # truncates Dst off every v6 datagram in the consumer that sizes its
-          # OOB buffer from those constants.
-          for t in conn_close_during_open_test.go control_flags_conn_test.go; do
+          # OOB buffer from those constants. conn_managed_test.go is the only run
+          # of newManagedConn's DRIAD resolver forwarding: conn_managed.go shares
+          # it with the mobile build, which mobile-typecheck only type-checks.
+          for t in conn_close_during_open_test.go control_flags_conn_test.go conn_managed_test.go; do
             grep -qxF "$t" <<<"$tst" || {
               echo "::error::$t is not in the cgo test selection; the MulticastConn guards in it are not running anywhere"
               rc=1

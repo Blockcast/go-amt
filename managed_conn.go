@@ -58,8 +58,15 @@ type ManagedConn struct {
 	// When EnableDRIAD is true and no usable same-family RelayAddr is configured,
 	// discovers a relay via DNS.
 	EnableDRIAD bool
-	// DNSServers are optional DNS endpoints used by DRIAD discovery.
+	// DNSServers, when set, sends DRIAD over plain DNS to these servers instead
+	// of the default validating DoH resolvers (see DRIADConfig.DNSServers).
 	DNSServers []string
+	// DoHServers overrides the validating DNS-over-HTTPS resolvers DRIAD
+	// queries; empty means the built-in list (see DRIADConfig.DoHServers).
+	// Discovery runs once per source: while a relay manager is open for
+	// SrcAddr, a later conn for that source uses its relay, which the first
+	// conn's resolvers found.
+	DoHServers []string
 
 	// Internal state
 	rm         *RelayManager
@@ -292,6 +299,7 @@ func (mc *ManagedConn) subscribeRelay(done chan struct{}, readBuffer chan *DataP
 		transportCfg.RelayAddr = net.UDPAddr{}
 		config = DefaultRelayManagerConfigWithDRIAD(mc.SrcAddr)
 		config.DNSServers = append([]string(nil), mc.DNSServers...)
+		config.DoHServers = append([]string(nil), mc.DoHServers...)
 	} else {
 		config = DefaultRelayManagerConfig(mc.RelayAddr)
 	}

@@ -65,9 +65,16 @@ type MulticastConn struct {
 	// EnableDRIAD enables RFC 8777 relay discovery on the managed/mobile path
 	// when no usable same-family RelayAddr is configured.
 	EnableDRIAD bool
-	// DNSServers are optional DNS endpoints used by DRIAD discovery on the
-	// managed/mobile path. They are accepted on all builds for config parity.
+	// DNSServers, when set, sends DRIAD on the managed/mobile path over plain
+	// DNS to these servers instead of the default validating DoH resolvers
+	// (see DRIADConfig.DNSServers: a plain DNS answer, AD bit included, can be
+	// forged on the path). Do not fill it with resolvers meant only for
+	// reachability. Accepted on all builds for config parity.
 	DNSServers []string
+	// DoHServers overrides the validating DNS-over-HTTPS resolvers DRIAD
+	// queries on the managed/mobile path; empty means the built-in list (see
+	// DRIADConfig.DoHServers). Accepted on all builds for config parity.
+	DoHServers []string
 
 	// Filter, if non-empty, is attached to the native socket with
 	// SO_ATTACH_FILTER before the group join, so it governs every datagram the
@@ -118,26 +125,6 @@ func (mc *MulticastConn) activeConn() nativeConn {
 		return mc.conn6
 	}
 	return nil
-}
-
-func (mc *MulticastConn) newManagedConn() *ManagedConn {
-	return &ManagedConn{
-		RelayAddr:             mc.RelayAddr,
-		SrcAddr:               mc.SrcAddr,
-		GroupAddr:             mc.GroupAddr,
-		GroupPort:             mc.GroupPort,
-		TTL:                   mc.TTL,
-		IFace:                 mc.IFace,
-		Timeout:               mc.Timeout,
-		ProbeWindow:           mc.ProbeWindow,
-		RelayHandshakeTimeout: mc.RelayHandshakeTimeout,
-		Timestamp:             mc.Timestamp,
-		RcvBufBytes:           mc.RcvBufBytes,
-		SndBufBytes:           mc.SndBufBytes,
-		Mode:                  mc.Mode,
-		EnableDRIAD:           mc.EnableDRIAD,
-		DNSServers:            append([]string(nil), mc.DNSServers...),
-	}
 }
 
 func (mc *MulticastConn) Open() error {

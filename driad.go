@@ -1,15 +1,26 @@
 package amt
 
 import (
+	"bytes"
 	"cmp"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
+	"mime"
 	"net"
+	"net/http"
+	"net/http/httptrace"
 	"net/netip"
+	"net/url"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	m "github.com/blockcast/go-amt/messages"
@@ -33,7 +44,35 @@ type DRIADConfig struct {
 	// SourceAddr is the multicast source address to discover relay for
 	SourceAddr netip.Addr
 
-	// DNSServers is a list of DNS servers to query (optional, uses system default if empty)
+	// DoHServers lists the DNS-over-HTTPS (RFC 8484) resolver URLs that DRIAD
+	// queries, in order, moving to the next when one fails or answers without
+	// the AD bit. An NXDOMAIN for the AMTRELAY query ends the search, with or
+	// without the AD bit. Each must be an https URL of a resolver that validates
+	// DNSSEC, because its AD bit is the only DNSSEC check DRIAD makes. An
+	// RFC 8484 URI template is accepted when its only variable is a trailing
+	// {?dns}. An unescaped '@' after the host is refused, because it is almost
+	// always a password split by url.Parse; write a literal one as %40.
+	// Empty means the built-in list: Cloudflare, Google, then Quad9.
+	// The platform resolves their host names, so an Android build needs cgo,
+	// as gomobile builds have: Go's own resolver cannot resolve names on
+	// Android (golang/go#10714).
+	// A cold DoH exchange costs about four round trips (resolver name, TCP,
+	// TLS, request) and the first resolver gets half of Timeout, so on links
+	// slower than about 600 ms RTT raise Timeout.
+	// TLS is verified against the system roots, which on a device include any
+	// user- or MDM-installed CA: such a CA, or an intercepting proxy it signs
+	// for, can forge DRIAD answers. Errors name a resolver by scheme and host
+	// only, so a token in its userinfo, path or query is never printed.
+	DoHServers []string
+
+	// DNSServers, when set, replaces DoH with plain DNS (UDP, then TCP when
+	// truncated) to these host[:port] servers. Anyone on the path can forge a
+	// plain DNS answer, AD bit included, so use it only for labs and tests or a
+	// validating resolver on a protected path. Set DNSServers or DoHServers,
+	// not both. DRIAD never sends its queries to the platform's resolvers
+	// (resolv.conf, Android net.dns*) unless they are listed here: they often
+	// do not validate DNSSEC. The platform still resolves the DoH servers' own
+	// host names; TLS authenticates the server whatever address it returns.
 	DNSServers []string
 
 	// Timeout for DNS queries
@@ -41,17 +80,23 @@ type DRIADConfig struct {
 
 	// AllowUnauthenticated accepts AMTRELAY and relay-address answers that the
 	// resolver did not DNSSEC-validate (AD bit clear). The zero value fails
-	// closed: only answers with AD set are used, so DNSServers must name a
-	// trusted validating resolver (ideally over a protected channel).
+	// closed: only answers with AD set are used.
 	// shortcut: no local RRSIG validation; add one if non-validating resolvers must be supported.
 	AllowUnauthenticated bool
+}
+
+// defaultDoHServers are public DoH resolvers that validate DNSSEC, tried in order.
+var defaultDoHServers = []string{
+	"https://cloudflare-dns.com/dns-query",
+	"https://dns.google/dns-query",
+	"https://dns.quad9.net/dns-query",
 }
 
 // DefaultDRIADConfig returns a config with sensible defaults
 func DefaultDRIADConfig(sourceAddr netip.Addr) DRIADConfig {
 	return DRIADConfig{
 		SourceAddr: sourceAddr,
-		DNSServers: nil, // Use system default
+		DNSServers: nil, // DoH to the built-in validating resolvers
 		Timeout:    DefaultDNSDTimeout,
 	}
 }
@@ -100,15 +145,22 @@ func DiscoverRelays(ctx context.Context, config DRIADConfig) ([]*net.UDPAddr, er
 	if !config.SourceAddr.IsValid() {
 		return nil, fmt.Errorf("invalid source address")
 	}
-
 	// Build DRIAD query name
 	queryName, err := BuildDRIADQuery(config.SourceAddr)
 	if err != nil {
 		return nil, fmt.Errorf("failed to build DRIAD query: %w", err)
 	}
 
+	// One resolver for both halves of DRIAD, so the relay-name lookups reuse
+	// the AMTRELAY query's DoH connection.
+	resolver, err := newDRIADResolver(config)
+	if err != nil {
+		return nil, fmt.Errorf("DRIAD DNS query failed: %w", err)
+	}
+	defer resolver.close()
+
 	// Perform DNS query
-	records, err := queryAMTRelayRecords(ctx, queryName, config)
+	records, err := queryAMTRelayRecords(ctx, queryName, config, resolver)
 	if err != nil {
 		return nil, fmt.Errorf("DRIAD DNS query failed: %w", err)
 	}
@@ -125,7 +177,7 @@ func DiscoverRelays(ctx context.Context, config DRIADConfig) ([]*net.UDPAddr, er
 	for i := range ordered {
 		// A name that does not resolve disqualifies that relay, not the rest of
 		// the RRset.
-		relayAddr, err := resolveRelayAddr(ctx, &ordered[i], config)
+		relayAddr, err := resolveRelayAddr(ctx, &ordered[i], config, resolver)
 		if err != nil {
 			if resolveErr == nil {
 				resolveErr = err
@@ -185,7 +237,7 @@ func BuildDRIADQuery(sourceAddr netip.Addr) (string, error) {
 }
 
 // queryAMTRelayRecords queries DNS for AMTRELAY records
-func queryAMTRelayRecords(ctx context.Context, queryName string, config DRIADConfig) ([]AMTRelayRecord, error) {
+func queryAMTRelayRecords(ctx context.Context, queryName string, config DRIADConfig, resolver driadResolver) ([]AMTRelayRecord, error) {
 	queryTimeout := config.Timeout
 	if queryTimeout <= 0 {
 		queryTimeout = DefaultDNSDTimeout
@@ -202,50 +254,46 @@ func queryAMTRelayRecords(ctx context.Context, queryName string, config DRIADCon
 	// that get dropped.
 	msg.SetEdns0(dns.DefaultMsgSize, true) // DO: ask the resolver to validate
 
-	// A mobile process can inherit a stale or loopback resolver (for example
-	// 127.0.0.53) while the platform has usable DNS servers in its network
-	// properties. Try every discovered server so one dead candidate does not
-	// turn a valid AMTRELAY RRset into an HTTP-only playback session.
-	servers := dnsServers(ctx, config.DNSServers)
-	if len(servers) == 0 {
-		return nil, fmt.Errorf("no DNS nameservers available for DRIAD discovery")
-	}
+	// Try every resolver in order so one dead or non-validating candidate does
+	// not turn a valid AMTRELAY RRset into an HTTP-only playback session.
 	// Keep the complete candidate loop bounded. RelayManager.Open calls
 	// discovery while holding its manager lock, so retrying each dead resolver
 	// for the full timeout would multiply startup stalls by the candidate count.
 	queryCtx, queryCancel := context.WithTimeout(ctx, queryTimeout)
 	defer queryCancel()
 	deadline, _ := queryCtx.Deadline()
-	var lastErr, rcodeErr error
-	for i, dnsServer := range servers {
+	var errs []error
+	for i, dnsServer := range resolver.servers {
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
 			break
 		}
-		attemptBudget := dnsAttemptBudget(remaining, i, len(servers))
+		attemptBudget := dnsAttemptBudget(remaining, i, len(resolver.servers))
 		attemptCtx, attemptCancel := context.WithTimeout(queryCtx, attemptBudget)
-		resp, err := exchangeAbortable(attemptCtx, c, msg, dnsServer)
+		resp, err := resolver.exchange(attemptCtx, c, msg, dnsServer)
 		attemptCancel()
+		name := resolver.name(dnsServer)
 		if err != nil {
-			lastErr = fmt.Errorf("%s: %w", dnsServer, err)
+			errs = append(errs, fmt.Errorf("%s: %w", name, err))
 			continue
 		}
 		if resp == nil {
-			lastErr = fmt.Errorf("%s: DNS query returned nil response", dnsServer)
+			errs = append(errs, fmt.Errorf("%s: DNS query returned nil response", name))
 			continue
 		}
 		if resp.Rcode != dns.RcodeSuccess {
-			rcodeErr = fmt.Errorf("%s: DNS query failed with rcode: %s", dnsServer, dns.RcodeToString[resp.Rcode])
+			rcodeErr := fmt.Errorf("%s: DNS query failed with rcode: %s", name, dns.RcodeToString[resp.Rcode])
 			if resp.Rcode == dns.RcodeNameError {
 				// NXDOMAIN is the same answer from every resolver; trying
 				// more candidates can only replace it with a timeout.
 				return nil, rcodeErr
 			}
+			errs = append(errs, rcodeErr)
 			continue
 		}
 
 		if !config.AllowUnauthenticated && !resp.AuthenticatedData {
-			rcodeErr = fmt.Errorf("%s: AMTRELAY answer is not DNSSEC-authenticated (AD bit clear; set DRIADConfig.AllowUnauthenticated / RelayManagerConfig.DRIADAllowUnauthenticated to accept unsigned zones)", dnsServer)
+			errs = append(errs, fmt.Errorf("%s: AMTRELAY answer is not DNSSEC-authenticated (AD bit clear; set DRIADConfig.AllowUnauthenticated / RelayManagerConfig.DRIADAllowUnauthenticated to accept unsigned zones)", name))
 			continue
 		}
 
@@ -262,14 +310,12 @@ func queryAMTRelayRecords(ctx context.Context, queryName string, config DRIADCon
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	// A resolver's definite answer (SERVFAIL, REFUSED) beats a later timeout.
-	if rcodeErr != nil {
-		return nil, rcodeErr
+	// Report every resolver's failure, so a definite answer (SERVFAIL, AD
+	// clear) is not masked by a later timeout.
+	if len(errs) == 0 {
+		return nil, fmt.Errorf("DNS query failed")
 	}
-	if lastErr == nil {
-		lastErr = fmt.Errorf("DNS query failed")
-	}
-	return nil, lastErr
+	return nil, errors.Join(errs...)
 }
 
 // exchangeAbortable returns as soon as ctx is done. ExchangeContext only
@@ -297,6 +343,251 @@ func exchangeAbortable(ctx context.Context, c *dns.Client, msg *dns.Msg, server 
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+}
+
+// driadResolver is where every DRIAD query goes: DoH URLs, or plain DNS
+// host:port servers when DRIADConfig.DNSServers overrides DoH.
+type driadResolver struct {
+	servers []string
+	doh     bool
+	// transport carries this resolver's DoH requests and nobody else's, so a
+	// request that gives up and closes its connection cannot kill another
+	// discovery's request on it. close releases it.
+	transport *http.Transport
+}
+
+func newDRIADResolver(config DRIADConfig) (driadResolver, error) {
+	for i, server := range config.DNSServers {
+		if strings.ContainsAny(server, "/@") {
+			// A URL here would be dialed, and printed, as a host name.
+			return driadResolver{}, fmt.Errorf("DRIAD DNSServers[%d] is not a host[:port]; put a DoH URL in DoHServers", i)
+		}
+	}
+	plain := normalizeDNSServers(config.DNSServers)
+	var doh []string
+	for i, server := range config.DoHServers {
+		if server = strings.TrimSpace(server); server == "" {
+			continue
+		}
+		// RFC 8484 §4.1: a POST expands the URI template with no variables.
+		server = strings.TrimSuffix(server, "{?dns}")
+		u, err := url.Parse(server)
+		switch {
+		case err != nil || u.Host == "":
+			// Named by index: without a parsed authority any credentials sit in
+			// Opaque or Path (https:user:pw@host), where Redacted cannot see them.
+			return driadResolver{}, fmt.Errorf("DRIAD DoHServers[%d] is not an https URL", i)
+		case strings.Contains(u.EscapedPath()+u.RawQuery+u.EscapedFragment(), "@"):
+			// An '@' after the authority is almost always a credential that
+			// url.Parse split at an unescaped '/', '?' or '#', making part of it
+			// the host. Named by index, never printed or dialed.
+			return driadResolver{}, fmt.Errorf("DRIAD DoHServers[%d] has an '@' outside its userinfo; percent-encode a literal '@' as %%40", i)
+		case u.Scheme != "https":
+			// Plain http would let the path forge the AD bit DRIAD trusts.
+			return driadResolver{}, fmt.Errorf("DRIAD DoHServers[%d] (%s) is not an https URL", i, dohHost(u))
+		case strings.ContainsAny(server, "{}"):
+			return driadResolver{}, fmt.Errorf("DRIAD DoHServers[%d] (%s) has a URI template variable other than a trailing {?dns}", i, dohHost(u))
+		}
+		doh = append(doh, server)
+	}
+	switch {
+	case len(plain) > 0 && len(doh) > 0:
+		return driadResolver{}, fmt.Errorf("DRIAD: set DNSServers (plain DNS) or DoHServers, not both")
+	case len(plain) > 0:
+		return driadResolver{servers: plain}, nil
+	case len(doh) == 0:
+		doh = defaultDoHServers
+	}
+	return driadResolver{servers: doh, doh: true, transport: newDoHTransport(dohRoots)}, nil
+}
+
+// close releases the resolver's DoH transport. net/http finishes a DoH dial in
+// the background after its request gives up, and a dial through a proxy (SOCKS
+// greeting, HTTP CONNECT) has steps no timeout of ours covers. This cancels
+// every dial the resolver abandoned and drops its idle connections, so nothing
+// outlives the discovery.
+func (r driadResolver) close() {
+	if r.transport != nil {
+		r.transport.CloseIdleConnections()
+	}
+}
+
+// exchange sends msg to one resolver. c carries plain DNS; DoH ignores it.
+func (r driadResolver) exchange(ctx context.Context, c *dns.Client, msg *dns.Msg, server string) (*dns.Msg, error) {
+	if r.doh {
+		return exchangeDoH(ctx, r.transport, msg, server)
+	}
+	return exchangeAbortable(ctx, c, msg, server)
+}
+
+// name is how errors print server: a DoH URL is cut to scheme://host, so a
+// credential or token in its userinfo, path or query never reaches a log.
+func (r driadResolver) name(server string) string {
+	if u, err := url.Parse(server); r.doh && err == nil {
+		return dohHost(u)
+	}
+	return server
+}
+
+func dohHost(u *url.URL) string { return u.Scheme + "://" + u.Host }
+
+const dohMediaType = "application/dns-message"
+
+// quotedError prints err quoted and cut to maxErrorText, so bytes the far end
+// chose cannot reach a log raw or unbounded, while errors.Is and errors.As
+// still see err.
+type quotedError struct{ err error }
+
+// maxErrorText bounds the far end's text in one error: a proxy's reason
+// phrase can run to the 64 KiB header limit.
+const maxErrorText = 512
+
+func (e quotedError) Error() string {
+	var hostErr x509.HostnameError
+	if errors.As(e.err, &hostErr) {
+		// Not its Error(): that lists every name in the certificate, which the
+		// far end chooses, and before Go 1.25.5 builds the list in quadratic
+		// time (CVE-2025-61729).
+		text := "x509: certificate is not valid for " + hostErr.Host
+		var opErr *net.OpError
+		if errors.As(e.err, &opErr) && opErr.Op == "proxyconnect" {
+			text = "proxyconnect: " + text // the proxy's certificate, not the resolver's
+		}
+		return strconv.QuoteToASCII(text)
+	}
+	return strconv.QuoteToASCII(cutText(e.err.Error()))
+}
+
+// cutText cuts text the far end chose to maxErrorText bytes.
+func cutText(text string) string {
+	if len(text) > maxErrorText {
+		return text[:maxErrorText] + "..."
+	}
+	return text
+}
+
+func (e quotedError) Unwrap() error { return e.err }
+
+// dohDialTimeout bounds each DoH TCP connect and TLS handshake on its own,
+// because net/http lets a dial outlive the request that started it. A dial
+// through a proxy has further steps this does not cover; DiscoverRelays
+// releases those when it returns. A variable only so a test can shorten it.
+var dohDialTimeout = 10 * time.Second
+
+// dohProxy picks the proxy for a DoH request. A variable only so a test can
+// set one: http.ProxyFromEnvironment reads the environment once per process.
+var dohProxy = http.ProxyFromEnvironment
+
+// dohRoots are the roots a DoH transport trusts; nil means the system roots.
+// A variable only so a test can trust its own server.
+var dohRoots *x509.CertPool
+
+// newDoHTransport verifies certificates against roots (nil: the system roots)
+// and speaks HTTP/2 when the server offers it.
+func newDoHTransport(roots *x509.CertPool) *http.Transport {
+	return &http.Transport{
+		Proxy:                  dohProxy,
+		DialContext:            (&net.Dialer{Timeout: dohDialTimeout, KeepAlive: 30 * time.Second}).DialContext,
+		TLSHandshakeTimeout:    dohDialTimeout,
+		TLSClientConfig:        &tls.Config{RootCAs: roots},
+		ForceAttemptHTTP2:      true,
+		IdleConnTimeout:        90 * time.Second,
+		MaxResponseHeaderBytes: 64 << 10, // a DoH answer needs a few headers, not net/http's 1 MiB default
+		// One connection per resolver: HTTP/2 carries a relay name's A and AAAA
+		// on it together. Without the cap each family dialed its own, and the
+		// spare could land in the pool after close and live until the idle timeout.
+		MaxConnsPerHost: 1,
+	}
+}
+
+// exchangeDoH POSTs msg to a DNS-over-HTTPS URL (RFC 8484 §4.1). Any answer it
+// cannot vouch for is an error, which sends the caller to the next resolver.
+func exchangeDoH(ctx context.Context, transport *http.Transport, msg *dns.Msg, server string) (*dns.Msg, error) {
+	query := msg.Copy()
+	query.Id = 0 // RFC 8484 §4.1: HTTP pairs the answer with the query
+	wire, err := query.Pack()
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, server, bytes.NewReader(wire))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", dohMediaType)
+	req.Header.Set("Accept", dohMediaType)
+	// A request that gives up closes its connection, which only this
+	// discovery's requests use. A cancelled HTTP/2 stream is removed in another
+	// goroutine, so the connection could otherwise stay pooled, stalled or
+	// dead, for this discovery's next request to that resolver.
+	var connMu sync.Mutex
+	var conn net.Conn
+	req = req.WithContext(httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(i httptrace.GotConnInfo) {
+		connMu.Lock()
+		conn = i.Conn
+		connMu.Unlock()
+	}}))
+	fail := func(err error) error {
+		isCtx := errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+		if isCtx || ctx.Err() != nil {
+			connMu.Lock()
+			if conn != nil {
+				conn.Close()
+			}
+			connMu.Unlock()
+		}
+		if isCtx {
+			return err // callers test context errors with errors.Is
+		}
+		// The far end chooses some of this text (a certificate's names, a
+		// proxy's reason phrase, a header line): quote it.
+		return quotedError{err}
+	}
+	client := &http.Client{
+		Transport: transport,
+		// The answer must come from the resolver the caller trusts, not from
+		// wherever it points.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		// *url.Error repeats the whole URL; the caller already names the resolver.
+		var uerr *url.Error
+		if errors.As(err, &uerr) {
+			err = uerr.Err
+		}
+		return nil, fail(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode/100 != 2 { // RFC 8484 §4.2.1: any 2xx carries a DNS response
+		return nil, fmt.Errorf("DoH HTTP status %d", resp.StatusCode) // not resp.Status: the resolver's own text
+	}
+	contentType := resp.Header.Get("Content-Type")
+	if mediaType, _, err := mime.ParseMediaType(contentType); err != nil || mediaType != dohMediaType {
+		return nil, fmt.Errorf("DoH content type %s, want %s", strconv.QuoteToASCII(cutText(contentType)), dohMediaType)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, dns.MaxMsgSize+1))
+	if err != nil {
+		return nil, fail(err)
+	}
+	if len(body) > dns.MaxMsgSize {
+		return nil, fmt.Errorf("DoH answer is larger than a DNS message (%d bytes)", dns.MaxMsgSize)
+	}
+	answer := new(dns.Msg)
+	if err := answer.Unpack(body); err != nil {
+		return nil, fmt.Errorf("malformed DoH answer: %w", err)
+	}
+	q := query.Question[0]
+	if answer.Id != query.Id || !answer.Response || len(answer.Question) != 1 ||
+		!strings.EqualFold(answer.Question[0].Name, q.Name) ||
+		answer.Question[0].Qtype != q.Qtype || answer.Question[0].Qclass != q.Qclass {
+		return nil, fmt.Errorf("DoH answer does not match the query (ID or question)")
+	}
+	if answer.Truncated {
+		// Plain DNS retries a truncated answer over TCP; DoH has no bigger
+		// transport, so try the next resolver rather than use a partial RRset.
+		return nil, fmt.Errorf("DoH answer is truncated")
+	}
+	return answer, nil
 }
 
 func dnsAttemptBudget(remaining time.Duration, index, total int) time.Duration {
@@ -462,7 +753,7 @@ func parseDNSName(data []byte) (string, int, bool) {
 }
 
 // resolveRelayAddr resolves the relay address to an IP
-func resolveRelayAddr(ctx context.Context, record *AMTRelayRecord, config DRIADConfig) (netip.Addr, error) {
+func resolveRelayAddr(ctx context.Context, record *AMTRelayRecord, config DRIADConfig, resolver driadResolver) (netip.Addr, error) {
 	if record.ResolvedAddr.IsValid() {
 		return record.ResolvedAddr, nil
 	}
@@ -488,10 +779,9 @@ func resolveRelayAddr(ctx context.Context, record *AMTRelayRecord, config DRIADC
 		defer cancel()
 	}
 
-	// Use the same resolver candidates for both halves of DRIAD. A configured
-	// or platform resolver must not be bypassed by the hostname-valued relay
-	// lookup.
-	ips, err := lookupRelayIP(ctx, record.RelayAddr, config.DNSServers, !config.AllowUnauthenticated)
+	// The same resolvers as the AMTRELAY query: the relay name must not be
+	// resolved by anything less trusted than the answer that named it.
+	ips, err := lookupRelayIP(ctx, record.RelayAddr, resolver, !config.AllowUnauthenticated)
 	if err != nil {
 		return netip.Addr{}, err
 	}
@@ -517,29 +807,15 @@ func resolveRelayAddr(ctx context.Context, record *AMTRelayRecord, config DRIADC
 	return netip.Addr{}, fmt.Errorf("failed to parse resolved IP")
 }
 
-// getDefaultDNSServer returns a DNS server to use
-func getDefaultDNSServer(configured []string) string {
-	servers := dnsServers(context.Background(), configured)
-	if len(servers) > 0 {
-		return servers[0]
-	}
-	return ""
-}
-
 // lookupRelayIP resolves a domain-valued AMTRELAY target through the same
-// configured/platform DNS candidates used for the AMTRELAY query. Each
-// candidate gets a share of the caller's remaining deadline so one dead
-// resolver cannot consume the whole discovery budget.
-func lookupRelayIP(ctx context.Context, host string, configured []string, requireAD bool) ([]net.IP, error) {
-	servers := dnsServers(ctx, configured)
-	if len(servers) == 0 {
-		return nil, fmt.Errorf("no DNS nameservers available for DRIAD discovery")
-	}
-
+// resolvers used for the AMTRELAY query. Each candidate gets a share of the
+// caller's remaining deadline so one dead resolver cannot consume the whole
+// discovery budget.
+func lookupRelayIP(ctx context.Context, host string, resolver driadResolver, requireAD bool) ([]net.IP, error) {
 	deadline, hasDeadline := ctx.Deadline()
-	var lastErr error
-	for i, server := range servers {
-		dnsServer := server
+	var errs []error
+	for i, server := range resolver.servers {
+		name := resolver.name(server)
 		attemptCtx := ctx
 		var cancel context.CancelFunc
 		if hasDeadline {
@@ -547,9 +823,9 @@ func lookupRelayIP(ctx context.Context, host string, configured []string, requir
 			if remaining <= 0 {
 				break
 			}
-			attemptCtx, cancel = context.WithTimeout(ctx, dnsAttemptBudget(remaining, i, len(servers)))
+			attemptCtx, cancel = context.WithTimeout(ctx, dnsAttemptBudget(remaining, i, len(resolver.servers)))
 		}
-		ips, err := lookupAddrsAD(attemptCtx, dnsServer, host, requireAD)
+		ips, err := lookupAddrsAD(attemptCtx, resolver, server, host, requireAD)
 		if cancel != nil {
 			cancel()
 		}
@@ -557,80 +833,91 @@ func lookupRelayIP(ctx context.Context, host string, configured []string, requir
 			return ips, nil
 		}
 		if err != nil {
-			lastErr = fmt.Errorf("%s: %w", dnsServer, err)
+			errs = append(errs, fmt.Errorf("%s: %w", name, err))
 		} else {
-			lastErr = fmt.Errorf("%s: no IP addresses found for %s", dnsServer, host)
+			errs = append(errs, fmt.Errorf("%s: no IP addresses found for %s", name, host))
 		}
+	}
+	// The resolvers' own errors come first: ctx is this name's lookup
+	// deadline, which the last resolver usually runs out, so ctx.Err() would
+	// hide an earlier definite answer (AD clear, SERVFAIL) behind a timeout.
+	if len(errs) > 0 {
+		return nil, errors.Join(errs...)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if lastErr == nil {
-		lastErr = fmt.Errorf("no DNS nameservers available")
-	}
-	return nil, lastErr
+	return nil, fmt.Errorf("no DNS nameservers available")
 }
 
-// lookupAddrsAD asks one resolver for A and AAAA with DO set. With requireAD
-// an answer whose AD bit is clear is an error, never a partial result.
-func lookupAddrsAD(ctx context.Context, server, host string, requireAD bool) ([]net.IP, error) {
-	c := new(dns.Client)
+// lookupAddrsAD asks one resolver for A and AAAA with DO set, both at once over
+// plain DNS or HTTP/2, so a slow answer for one family does not use up the
+// other's budget; a DoH resolver that speaks only HTTP/1.1 gets them one after
+// the other on its one connection. With requireAD an answer whose AD bit is
+// clear is an error, never a partial result.
+func lookupAddrsAD(ctx context.Context, resolver driadResolver, server, host string, requireAD bool) ([]net.IP, error) {
+	qtypes := [...]uint16{dns.TypeA, dns.TypeAAAA}
+	var found [len(qtypes)][]net.IP
+	var errs [len(qtypes)]error
+	var wg sync.WaitGroup
+	for i, qt := range qtypes {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			found[i], errs[i] = lookupFamilyAD(ctx, resolver, server, host, qt, requireAD)
+		}()
+	}
+	wg.Wait()
+
 	var ips []net.IP
 	var firstErr error
-	for _, qt := range []uint16{dns.TypeA, dns.TypeAAAA} {
-		msg := new(dns.Msg)
-		msg.SetQuestion(dns.Fqdn(host), qt)
-		msg.RecursionDesired = true
-		msg.SetEdns0(dns.DefaultMsgSize, true)
-		resp, err := exchangeAbortable(ctx, c, msg, server)
-		if err == nil && resp == nil {
-			err = fmt.Errorf("nil DNS response")
+	for i := range qtypes {
+		if firstErr == nil {
+			firstErr = errs[i]
 		}
-		if err == nil && resp.Rcode != dns.RcodeSuccess && resp.Rcode != dns.RcodeNameError {
-			err = fmt.Errorf("DNS query failed with rcode: %s", dns.RcodeToString[resp.Rcode])
-		}
-		if err == nil && requireAD && !resp.AuthenticatedData {
-			err = fmt.Errorf("%s answer for %s is not DNSSEC-authenticated (AD bit clear; see AllowUnauthenticated)", dns.TypeToString[qt], host)
-		}
-		if err != nil {
-			// Any failed family poisons the lookup: a stripped AAAA must not
-			// silently steer us to an attacker-chosen A.
-			if firstErr == nil {
-				firstErr = err
-			}
-			continue
-		}
-		for _, rr := range resp.Answer {
-			switch r := rr.(type) {
-			case *dns.A:
-				ips = append(ips, r.A)
-			case *dns.AAAA:
-				ips = append(ips, r.AAAA)
-			}
-		}
+		ips = append(ips, found[i]...)
 	}
-	if firstErr != nil && requireAD {
-		return nil, firstErr
-	}
-	if len(ips) == 0 && firstErr != nil {
+	// Any failed family poisons the lookup: a stripped AAAA must not
+	// silently steer us to an attacker-chosen A.
+	if firstErr != nil && (requireAD || len(ips) == 0) {
 		return nil, firstErr
 	}
 	return ips, nil
 }
 
-// dnsServers returns the configured DNS endpoints, or the platform's current
-// endpoints when configuration is omitted. A configured list is deliberately
-// not augmented: callers that provide DNS servers are requesting an explicit
-// override, while mobile callers normally leave it empty to use system DNS.
-func dnsServers(ctx context.Context, configured []string) []string {
-	if len(configured) > 0 {
-		if servers := normalizeDNSServers(configured); len(servers) > 0 {
-			return servers
+// lookupFamilyAD asks one resolver for one address type with DO set.
+func lookupFamilyAD(ctx context.Context, resolver driadResolver, server, host string, qt uint16, requireAD bool) ([]net.IP, error) {
+	msg := new(dns.Msg)
+	msg.SetQuestion(dns.Fqdn(host), qt)
+	msg.RecursionDesired = true
+	msg.SetEdns0(dns.DefaultMsgSize, true)
+	resp, err := resolver.exchange(ctx, new(dns.Client), msg, server)
+	if err == nil && resp == nil {
+		err = fmt.Errorf("nil DNS response")
+	}
+	if err == nil && resp.Rcode != dns.RcodeSuccess && resp.Rcode != dns.RcodeNameError {
+		err = fmt.Errorf("DNS query failed with rcode: %s", dns.RcodeToString[resp.Rcode])
+	}
+	if err == nil && requireAD && !resp.AuthenticatedData {
+		err = fmt.Errorf("%s answer for %s is not DNSSEC-authenticated (AD bit clear; see AllowUnauthenticated)", dns.TypeToString[qt], host)
+	}
+	if err != nil {
+		return nil, err
+	}
+	var ips []net.IP
+	for _, rr := range resp.Answer {
+		switch r := rr.(type) {
+		case *dns.A:
+			ips = append(ips, r.A)
+		case *dns.AAAA:
+			ips = append(ips, r.AAAA)
 		}
 	}
-	return systemDNSServers(ctx)
+	return ips, nil
 }
 
+// normalizeDNSServers turns configured plain DNS servers into host:port
+// endpoints, defaulting the port to 53 and dropping blanks and duplicates.
 func normalizeDNSServers(servers []string) []string {
 	result := make([]string, 0, len(servers))
 	seen := make(map[string]struct{}, len(servers))
@@ -652,44 +939,6 @@ func normalizeDNSServers(servers []string) []string {
 		result = append(result, server)
 	}
 	return result
-}
-
-// resolvConfPath is a variable only so a test can point it at a fixture.
-var resolvConfPath = "/etc/resolv.conf"
-
-// systemDNSServers returns all nameservers currently exposed by the platform.
-// This deliberately has no guessed loopback fallback: a guessed 127.0.0.53
-// can be an unavailable systemd-resolved stub on containers and mobile
-// processes, and would hide the real resolver failure from candidate failover.
-func systemDNSServers(ctx context.Context) []string {
-	// Android's resolver is network-scoped and may not expose a useful
-	// resolv.conf to an application. platformDNSServers reads the same
-	// net.dns1..4 properties used by Android's resolver; on other platforms it
-	// returns nil.
-	platform := platformDNSServers(ctx)
-	var resolv []string
-	if cfg, err := dns.ClientConfigFromFile(resolvConfPath); err == nil {
-		resolv = cfg.Servers
-	}
-	return discoverDNSServers(platform, resolv)
-}
-
-// discoverDNSServers merges platform-provided and resolv.conf candidates,
-// preferring the platform list because it reflects the currently active
-// network on mobile. Duplicate endpoints are removed while preserving order.
-func discoverDNSServers(platform, resolv []string) []string {
-	servers := append(append([]string(nil), platform...), resolv...)
-	return normalizeDNSServers(servers)
-}
-
-// systemDNSServer is retained for source compatibility with callers that only
-// need one endpoint. New DRIAD queries use systemDNSServers and fail over.
-func systemDNSServer() string {
-	servers := systemDNSServers(context.Background())
-	if len(servers) == 0 {
-		return ""
-	}
-	return servers[0]
 }
 
 // ParseAMTRelayRdata parses raw AMTRELAY RDATA bytes
