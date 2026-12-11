@@ -170,6 +170,33 @@ func TestDoHCancelledRequestClosesItsConnection(t *testing.T) {
 	}
 }
 
+// A body-read error is quoted too: the resolver can choose its text (Go
+// 1.25.0-1.25.6 copies a chunked trailer line raw into one).
+func TestDoHBodyReadErrorIsQuoted(t *testing.T) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", dohMediaType)
+		w.Header().Set("Content-Length", "100")
+		_, _ = w.Write([]byte{0, 1})
+		w.(http.Flusher).Flush()
+		panic(http.ErrAbortHandler) // cut the body short after the headers
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(srv.Certificate())
+	oldTransport := dohTransport
+	dohTransport = newDoHTransport(roots)
+	t.Cleanup(func() { dohTransport.CloseIdleConnections(); dohTransport = oldTransport })
+
+	msg := new(dns.Msg)
+	msg.SetQuestion(dohTestQuery, DNSTypeAMTRELAY)
+	_, err := exchangeDoH(context.Background(), msg, srv.URL+"/dns-query")
+	if q := (quotedError{}); !errors.As(err, &q) {
+		t.Fatalf("err = %v; want the body-read error quoted", err)
+	}
+}
+
 // Quoting keeps the error's identity: callers can still classify a refused dial.
 func TestDoHQuotedErrorKeepsItsType(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
