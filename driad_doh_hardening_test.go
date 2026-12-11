@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"io"
 	"math/big"
 	"net"
@@ -14,6 +15,9 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -114,21 +118,74 @@ func TestDoHTransportErrorsAreQuoted(t *testing.T) {
 	}
 }
 
-// A cold DoH exchange costs several round trips, so the first of several DoH
-// resolvers gets three quarters of the budget; plain DNS keeps its half.
-func TestDoHFirstResolverGetsThreeQuarters(t *testing.T) {
-	three := []string{"a", "b", "c"}
-	doh := driadResolver{doh: true, servers: three}
-	if got := doh.attemptBudget(4*time.Second, 0); got != 3*time.Second {
-		t.Fatalf("first DoH attempt = %s, want 3s", got)
+// A request that gave up closes its connection, so the next request dials a new
+// one instead of queueing behind a stalled HTTP/2 connection.
+func TestDoHCancelledRequestClosesItsConnection(t *testing.T) {
+	var conns atomic.Int32
+	release := make(chan struct{})
+	defer close(release)
+	first := true
+	var mu sync.Mutex
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		stall := first
+		first = false
+		mu.Unlock()
+		if stall {
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			}
+			return
+		}
+		w.Header().Set("Content-Type", dohMediaType)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	srv.EnableHTTP2 = true
+	srv.Config.ConnState = func(_ net.Conn, s http.ConnState) {
+		if s == http.StateNew {
+			conns.Add(1)
+		}
 	}
-	if got := doh.attemptBudget(time.Second, 1); got != 500*time.Millisecond {
-		t.Fatalf("second DoH attempt = %s, want 500ms (split as before)", got)
+	srv.StartTLS()
+	defer srv.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(srv.Certificate())
+	oldTransport := dohTransport
+	dohTransport = newDoHTransport(roots)
+	t.Cleanup(func() { dohTransport.CloseIdleConnections(); dohTransport = oldTransport })
+
+	msg := new(dns.Msg)
+	msg.SetQuestion(dohTestQuery, DNSTypeAMTRELAY)
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if _, err := exchangeDoH(ctx, msg, srv.URL+"/dns-query"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("stalled request: err = %v, want a deadline", err)
 	}
-	if got := (driadResolver{servers: three}).attemptBudget(4*time.Second, 0); got != 2*time.Second {
-		t.Fatalf("first plain-DNS attempt = %s, want 2s", got)
+	if _, err := exchangeDoH(context.Background(), msg, srv.URL+"/dns-query"); err == nil || !strings.Contains(err.Error(), "503") {
+		t.Fatalf("second request: err = %v, want the 503 from a fresh connection", err)
 	}
-	if got := (driadResolver{doh: true, servers: three[:1]}).attemptBudget(4*time.Second, 0); got != 4*time.Second {
-		t.Fatalf("a lone DoH resolver = %s, want the whole 4s", got)
+	if got := conns.Load(); got != 2 {
+		t.Fatalf("connections = %d, want 2: the stalled one must be closed, not reused", got)
+	}
+}
+
+// Quoting keeps the error's identity: callers can still classify a refused dial.
+func TestDoHQuotedErrorKeepsItsType(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	ln.Close() // nothing listens: the dial is refused
+	msg := new(dns.Msg)
+	msg.SetQuestion(dohTestQuery, DNSTypeAMTRELAY)
+	_, err = exchangeDoH(context.Background(), msg, "https://"+addr+"/dns-query")
+	if !errors.Is(err, syscall.ECONNREFUSED) {
+		t.Fatalf("err = %v; want errors.Is(err, ECONNREFUSED) through the quoting", err)
+	}
+	var opErr *net.OpError
+	if !errors.As(err, &opErr) {
+		t.Fatalf("err = %v; want errors.As(*net.OpError) through the quoting", err)
 	}
 }

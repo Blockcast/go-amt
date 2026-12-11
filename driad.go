@@ -14,11 +14,13 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/netip"
 	"net/url"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	m "github.com/blockcast/go-amt/messages"
@@ -48,6 +50,9 @@ type DRIADConfig struct {
 	// DNSSEC, because its AD bit is the only DNSSEC check DRIAD makes. An
 	// RFC 8484 URI template is accepted when its only variable is a trailing
 	// {?dns}. Empty means the built-in list: Cloudflare, Google, then Quad9.
+	// A cold DoH exchange costs about four round trips (resolver name, TCP,
+	// TLS, request) and the first resolver gets half of Timeout, so on links
+	// slower than about 600 ms RTT raise Timeout.
 	// TLS is verified against the system roots, which on a device include any
 	// user- or MDM-installed CA: such a CA, or an intercepting proxy it signs
 	// for, can forge DRIAD answers. Errors name a resolver by scheme and host
@@ -258,7 +263,7 @@ func queryAMTRelayRecords(ctx context.Context, queryName string, config DRIADCon
 		if remaining <= 0 {
 			break
 		}
-		attemptBudget := resolver.attemptBudget(remaining, i)
+		attemptBudget := dnsAttemptBudget(remaining, i, len(resolver.servers))
 		attemptCtx, attemptCancel := context.WithTimeout(queryCtx, attemptBudget)
 		resp, err := resolver.exchange(attemptCtx, c, msg, dnsServer)
 		attemptCancel()
@@ -353,12 +358,15 @@ func newDRIADResolver(config DRIADConfig) (driadResolver, error) {
 		server = strings.TrimSuffix(server, "{?dns}")
 		u, err := url.Parse(server)
 		switch {
-		case err != nil || u.Host == "" || (u.User == nil && strings.Contains(server, "@")):
+		case err != nil || u.Host == "":
 			// Named by index: without a parsed authority any credentials sit in
-			// Opaque or Path (https:user:pw@host), where Redacted cannot see them,
-			// and an '@' outside a parsed userinfo is one url.Parse split wrongly
-			// (a token with an unescaped '/' or '?' becomes the host).
+			// Opaque or Path (https:user:pw@host), where Redacted cannot see them.
 			return driadResolver{}, fmt.Errorf("DRIAD DoHServers[%d] is not an https URL", i)
+		case strings.Contains(u.EscapedPath()+u.RawQuery+u.EscapedFragment(), "@"):
+			// An '@' after the authority is almost always a credential that
+			// url.Parse split at an unescaped '/', '?' or '#', making part of it
+			// the host. Named by index, never printed or dialed.
+			return driadResolver{}, fmt.Errorf("DRIAD DoHServers[%d] has an '@' outside its userinfo; percent-encode a literal '@' as %%40", i)
 		case u.Scheme != "https":
 			// Plain http would let the path forge the AD bit DRIAD trusts.
 			return driadResolver{}, fmt.Errorf("DRIAD DoHServers[%d] (%s) is not an https URL", i, dohHost(u))
@@ -398,6 +406,13 @@ func (r driadResolver) name(server string) string {
 func dohHost(u *url.URL) string { return u.Scheme + "://" + u.Host }
 
 const dohMediaType = "application/dns-message"
+
+// quotedError prints err quoted, so bytes the far end chose cannot reach a log
+// raw, while errors.Is and errors.As still see err.
+type quotedError struct{ err error }
+
+func (e quotedError) Error() string { return strconv.QuoteToASCII(e.err.Error()) }
+func (e quotedError) Unwrap() error { return e.err }
 
 // dohDialTimeout bounds each DoH TCP connect and TLS handshake on its own,
 // because net/http lets a dial outlive the request that started it. A dial
@@ -442,6 +457,33 @@ func exchangeDoH(ctx context.Context, msg *dns.Msg, server string) (*dns.Msg, er
 	}
 	req.Header.Set("Content-Type", dohMediaType)
 	req.Header.Set("Accept", dohMediaType)
+	// A request that gives up closes its connection. A cancelled HTTP/2 stream
+	// is removed in another goroutine, so DiscoverRelays' CloseIdleConnections
+	// can still find the connection busy and leave a stalled or dead one pooled
+	// for the next call.
+	var connMu sync.Mutex
+	var conn net.Conn
+	req = req.WithContext(httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(i httptrace.GotConnInfo) {
+		connMu.Lock()
+		conn = i.Conn
+		connMu.Unlock()
+	}}))
+	fail := func(err error) error {
+		isCtx := errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+		if isCtx || ctx.Err() != nil {
+			connMu.Lock()
+			if conn != nil {
+				conn.Close()
+			}
+			connMu.Unlock()
+		}
+		if isCtx {
+			return err // callers test context errors with errors.Is
+		}
+		// The far end chooses some of this text (a certificate's names, a
+		// proxy's reason phrase, a header line): quote it.
+		return quotedError{err}
+	}
 	client := &http.Client{
 		Transport: dohTransport,
 		// The answer must come from the resolver the caller trusts, not from
@@ -455,12 +497,7 @@ func exchangeDoH(ctx context.Context, msg *dns.Msg, server string) (*dns.Msg, er
 		if errors.As(err, &uerr) {
 			err = uerr.Err
 		}
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return nil, err
-		}
-		// The far end chooses some of this text (a certificate's names, a
-		// proxy's CONNECT reason phrase): quote it so no control byte reaches a log.
-		return nil, errors.New(strconv.QuoteToASCII(err.Error()))
+		return nil, fail(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode/100 != 2 { // RFC 8484 §4.2.1: any 2xx carries a DNS response
@@ -472,7 +509,7 @@ func exchangeDoH(ctx context.Context, msg *dns.Msg, server string) (*dns.Msg, er
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, dns.MaxMsgSize+1))
 	if err != nil {
-		return nil, err
+		return nil, fail(err)
 	}
 	if len(body) > dns.MaxMsgSize {
 		return nil, fmt.Errorf("DoH answer is larger than a DNS message (%d bytes)", dns.MaxMsgSize)
@@ -506,18 +543,6 @@ func dnsAttemptBudget(remaining time.Duration, index, total int) time.Duration {
 		return remaining / 2
 	}
 	return remaining / time.Duration(total-index)
-}
-
-// attemptBudget is how much of remaining resolver i may spend. A cold DoH
-// exchange costs about four round trips (a lookup of the resolver's name, TCP,
-// TLS, then the request) where plain DNS costs one, so the first DoH resolver
-// gets three quarters rather than half: on a 700 ms RTT link half of the
-// default 5 s runs out before the answer arrives.
-func (r driadResolver) attemptBudget(remaining time.Duration, i int) time.Duration {
-	if r.doh && i == 0 && len(r.servers) > 1 {
-		return remaining * 3 / 4
-	}
-	return dnsAttemptBudget(remaining, i, len(r.servers))
 }
 
 // parseAMTRelayRR parses an AMTRELAY resource record
@@ -745,7 +770,7 @@ func lookupRelayIP(ctx context.Context, host string, resolver driadResolver, req
 			if remaining <= 0 {
 				break
 			}
-			attemptCtx, cancel = context.WithTimeout(ctx, resolver.attemptBudget(remaining, i))
+			attemptCtx, cancel = context.WithTimeout(ctx, dnsAttemptBudget(remaining, i, len(resolver.servers)))
 		}
 		ips, err := lookupAddrsAD(attemptCtx, resolver, server, host, requireAD)
 		if cancel != nil {

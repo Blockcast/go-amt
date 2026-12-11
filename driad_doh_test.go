@@ -269,6 +269,7 @@ func TestDoHErrorsDoNotPrintPassword(t *testing.T) {
 		{"unparseable URL", []string{"https://driad:" + password + "@doh example/dns-query"}, "DoHServers[0]"},
 		// An unescaped '/' in a token makes url.Parse take its first part as the host.
 		{"slash in userinfo", []string{"https://AbCdEfGh/" + password + "@doh.example/dns-query"}, "DoHServers[0]"},
+		{"@ inside the password", []string{"https://driad:hun@" + password + "/x@doh.example/dns-query"}, "DoHServers[0]"},
 		// No authority parsed: the credentials land in Opaque or Path, which Redacted leaves alone.
 		{"no authority, opaque", []string{"https:driad:" + password + "@doh.example/dns-query"}, "DoHServers[0]"},
 		{"no authority, one slash", []string{"https:/driad:" + password + "@doh.example/dns-query"}, "DoHServers[0]"},
