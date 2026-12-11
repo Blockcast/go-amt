@@ -493,6 +493,10 @@ func newDoHTransport(roots *x509.CertPool) *http.Transport {
 		ForceAttemptHTTP2:      true,
 		IdleConnTimeout:        90 * time.Second,
 		MaxResponseHeaderBytes: 64 << 10, // a DoH answer needs a few headers, not net/http's 1 MiB default
+		// One connection per resolver: HTTP/2 carries a relay name's A and AAAA
+		// on it together. Without the cap each family dialed its own, and the
+		// spare could land in the pool after close and live until the idle timeout.
+		MaxConnsPerHost: 1,
 	}
 }
 

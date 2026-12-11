@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -31,9 +32,10 @@ type dohRequest struct {
 
 // fakeDoH is an RFC 8484 resolver on an httptest TLS server that offers HTTP/2.
 type fakeDoH struct {
-	url  string
-	mu   sync.Mutex
-	reqs []dohRequest
+	conns atomic.Int32 // connections accepted
+	url   string
+	mu    sync.Mutex
+	reqs  []dohRequest
 }
 
 func (f *fakeDoH) requests() []dohRequest {
@@ -64,6 +66,11 @@ func startFakeDoH(t *testing.T, respond func(http.ResponseWriter, *dns.Msg)) *fa
 		respond(w, query)
 	}))
 	srv.EnableHTTP2 = true
+	srv.Config.ConnState = func(_ net.Conn, s http.ConnState) {
+		if s == http.StateNew {
+			f.conns.Add(1)
+		}
+	}
 	srv.StartTLS()
 	t.Cleanup(srv.Close)
 
@@ -354,8 +361,45 @@ func TestDiscoverRelaysResolvesRelayNameOverDoH(t *testing.T) {
 	for _, r := range doh.requests() {
 		asked = append(asked, r.query.Question[0].Qtype)
 	}
+	if len(asked) > 1 {
+		slices.Sort(asked[1:]) // A and AAAA go out together, in either order
+	}
 	if want := []uint16{DNSTypeAMTRELAY, dns.TypeA, dns.TypeAAAA}; !slices.Equal(asked, want) {
 		t.Fatalf("DoH resolver asked %v, want %v: the relay name must resolve over DoH too", asked, want)
+	}
+}
+
+// A relay name's A and AAAA share one HTTP/2 connection and are in flight
+// together: the A answer waits for the AAAA request.
+func TestDoHAsksBothFamiliesOnOneConnection(t *testing.T) {
+	answer := dohAnswer(t, nil, "relay.example. 60 IN A 192.0.2.44", "relay.example. 60 IN AAAA 2001:db8::44")
+	sawAAAA := make(chan struct{})
+	var once sync.Once
+	doh := startFakeDoH(t, func(w http.ResponseWriter, q *dns.Msg) {
+		if q.Question[0].Qtype == dns.TypeAAAA {
+			once.Do(func() { close(sawAAAA) })
+		} else {
+			select {
+			case <-sawAAAA:
+			case <-time.After(time.Second):
+				http.Error(w, "the AAAA query never came", http.StatusServiceUnavailable)
+				return
+			}
+		}
+		answer(w, q)
+	})
+	r, err := newDRIADResolver(DRIADConfig{DoHServers: []string{doh.url}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if ips, err := lookupAddrsAD(ctx, r, doh.url, "relay.example.", true); err != nil || len(ips) != 2 {
+		t.Fatalf("lookupAddrsAD = %v, %v; want both addresses", ips, err)
+	}
+	if n := doh.conns.Load(); n != 1 {
+		t.Fatalf("resolver saw %d connections, want 1: each family dialed its own", n)
 	}
 }
 
