@@ -468,7 +468,8 @@ func (mc *MulticastConn) openTunnel() (err error) {
 	mc.pathMu.Lock()
 	if mc.closed {
 		mc.pathMu.Unlock()
-		gw.abortOpen()
+		// Not abortOpen: the handshake is done, so the relay has the join.
+		_ = gw.Close()
 		return net.ErrClosed
 	}
 	mc.amtGw = gw

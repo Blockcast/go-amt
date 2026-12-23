@@ -217,6 +217,28 @@ func TestRelayManagerCloseTearsTheTunnelDown(t *testing.T) {
 	}
 }
 
+// TestReconnectTearsTheOldTunnelDown: a reconnect joins from a new port, so the
+// tunnel it gives up must be torn down, or a source that was only paused is sent
+// to both.
+func TestReconnectTearsTheOldTunnelDown(t *testing.T) {
+	fr := newFakeRelay(t, withGatewayAddress())
+	rm := newTestManager(t, fr)
+	if err := rm.Open(context.Background()); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	_, old := fr.waitTeardowns(0)
+
+	rm.reconnectWithBackoff()
+
+	got, current := fr.waitTeardowns(1)
+	if len(got) != 1 || !bytes.Equal(got[0], old) {
+		t.Errorf("Teardowns = %x\nwant one of %x", got, old)
+	}
+	if bytes.Equal(old, current) {
+		t.Error("the reconnect kept the old tunnel's endpoint and nonce")
+	}
+}
+
 // TestHandshakeAnswersQueryWithCurrentStateUpdate pins the invariant that a
 // handshake completes the Query -> Update exchange even with no subscriptions,
 // leaving the protocol in Active rather than parked in Querying.

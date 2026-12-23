@@ -4,7 +4,9 @@ package amt
 
 import (
 	"bytes"
+	"errors"
 	"net"
+	"net/netip"
 	"testing"
 	"time"
 )
@@ -125,6 +127,32 @@ func TestCloseTearsTheTunnelDownAtARelayWithTheGatewayFlag(t *testing.T) {
 	}
 	got, spec := fr.waitTeardowns(1)
 	if len(got) != 1 || len(spec) != 30 || !bytes.Equal(got[0], spec) {
+		t.Errorf("Teardowns = %x\nwant one of %x", got, spec)
+	}
+}
+
+// A connection closed while its handshake is in flight has joined by the time
+// Open sees it, so it must still leave.
+func TestCloseDuringTheHandshakeTearsTheTunnelDown(t *testing.T) {
+	fr := newFakeRelay(t, withGatewayAddress(), withQueryDelay(200*time.Millisecond))
+	mc := &MulticastConn{
+		SrcAddr:   netip.MustParseAddr("192.0.2.1"),
+		GroupAddr: netip.MustParseAddr("232.0.0.1"),
+		GroupPort: 5005,
+		IFace:     &net.Interface{Name: "gonotexist0", MTU: 1500},
+		RelayAddr: fr.Addr(),
+		Mode:      AMTModeTunnel,
+	}
+	opened := make(chan error, 1)
+	go func() { opened <- mc.Open() }()
+	waitFor(t, 5*time.Second, func() bool { return fr.requests.Load() > 0 }, "the Request")
+	if err := mc.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := <-opened; !errors.Is(err, net.ErrClosed) {
+		t.Errorf("Open = %v, want net.ErrClosed", err)
+	}
+	if got, spec := fr.waitTeardowns(1); len(got) != 1 || !bytes.Equal(got[0], spec) {
 		t.Errorf("Teardowns = %x\nwant one of %x", got, spec)
 	}
 }

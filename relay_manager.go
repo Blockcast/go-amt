@@ -589,9 +589,7 @@ func (rm *RelayManager) Close() error {
 
 	// Send teardown if connected
 	if rm.protocol != nil && rm.transport != nil {
-		if teardown, err := rm.protocol.CreateTeardownMessage(); err == nil {
-			_ = rm.transport.Send(teardown)
-		}
+		rm.sendTeardown()
 		rm.protocol.Close()
 	}
 
@@ -602,6 +600,14 @@ func (rm *RelayManager) Close() error {
 	}
 
 	return nil
+}
+
+// sendTeardown ends the tunnel at the relay, if one is up and the relay
+// supports Teardown.
+func (rm *RelayManager) sendTeardown() {
+	if teardown, err := rm.protocol.CreateTeardownMessage(); err == nil {
+		_ = rm.transport.Send(teardown)
+	}
 }
 
 // Subscribe creates a new subscription for the given (S,G,Port)
@@ -1395,7 +1401,9 @@ func (rm *RelayManager) reconnectWithBackoff() {
 		default:
 		}
 
-		// Reset protocol
+		// The next tunnel joins from a new port. Silence does not mean the relay
+		// dropped this one: when the source resumes it would send to both.
+		rm.sendTeardown()
 		rm.protocol.Reset()
 
 		// Close the transport and wait for the old reader before reopening it.
