@@ -5,6 +5,7 @@ package amt
 import (
 	"crypto/rand"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
 	"time"
@@ -202,12 +203,10 @@ func (g *GatewayWASM) handleMembershipQuery(data []byte) error {
 	g.responseMac = membershipQuery.ResponseMAC[:]
 	g.requestNonce = membershipQuery.Nonce[:]
 
-	// Save gateway address if provided (for teardown)
-	if membershipQuery.HasGatewayAddress {
-		g.gatewayPort = membershipQuery.GatewayPortNumber
-		// The 16 bytes as sent: the relay's MAC covers them, so a Teardown must echo them.
-		g.gatewayIP = membershipQuery.GatewayIPAddress
-	}
+	// Save this Query's gateway address for a Teardown: the 16 bytes as sent, which the
+	// relay's MAC covers, or nil when it has no G flag.
+	g.gatewayPort = membershipQuery.GatewayPortNumber
+	g.gatewayIP = membershipQuery.GatewayIPAddress
 
 	// Extract IGMP query interval if present
 	if len(membershipQuery.EncapsulatedQuery) > 0 && membershipQuery.EncapsulatedQuery[0]>>4 == 4 {
@@ -275,9 +274,12 @@ func (g *GatewayWASM) decapsulateMulticastData(data []byte) (payload []byte, sou
 func (g *GatewayWASM) Close() error {
 	g.leave = true
 
-	// Send teardown if we have the necessary state
+	// Send teardown if we have the necessary state, or a leave to a relay that does not
+	// support Teardown (RFC 7450 section 5.2.3.8). Best effort.
 	if g.requestNonce != nil && g.responseMac != nil {
-		_ = g.SendTeardown() // Best effort
+		if errors.Is(g.SendTeardown(), ErrTeardownUnsupported) {
+			_ = g.SendMembershipUpdate(false)
+		}
 	}
 
 	return g.conn.Close()
@@ -319,10 +321,14 @@ func createMembershipUpdate(groupIP, sourceIP net.IP, join bool, nonce, mac []by
 			src := sourceIP.To4()
 			sources = [][4]byte{{src[0], src[1], src[2], src[3]}}
 		}
-	} else {
-		// Leave: CHANGE_TO_INCLUDE_MODE with empty sources
+	} else if sourceIP.IsUnspecified() {
+		// ASM leave: CHANGE_TO_INCLUDE_MODE with empty sources
 		recordType = m.IGMPv3ChangeToIncludeMode
 		sources = [][4]byte{}
+	} else {
+		// SSM leave: BLOCK_OLD_SOURCES with source; a relay that keys on (S,G) discards a record with none
+		recordType = m.IGMPv3BlockOldSources
+		sources = [][4]byte{[4]byte(sourceIP.To4())}
 	}
 
 	groupRecord := m.IGMPv3GroupRecord{

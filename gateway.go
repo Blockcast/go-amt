@@ -22,6 +22,7 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"net"
+	"net/netip"
 	"os"
 	"sync"
 	"syscall"
@@ -253,7 +254,11 @@ func (g *Gateway) sendMembershipUpdate(membershipQuery m.MembershipQueryMessage)
 	if err != nil {
 		return fmt.Errorf("failed to create IGMP report: %w", err)
 	}
+	return g.sendReport(igmpReport)
+}
 
+// sendReport sends igmpReport in an AMT Membership Update message.
+func (g *Gateway) sendReport(igmpReport []byte) error {
 	// Send update using Rust library
 	var outMsg C.amt_buffer_t
 	result := C.amt_gateway_send_update(
@@ -268,16 +273,20 @@ func (g *Gateway) sendMembershipUpdate(membershipQuery m.MembershipQueryMessage)
 	defer C.amt_buffer_free(outMsg)
 
 	data := C.GoBytes(unsafe.Pointer(outMsg.data), C.int(outMsg.len))
-	_, err = g.conn.WriteTo(data, g.cm, g.dest())
+	_, err := g.conn.WriteTo(data, g.cm, g.dest())
 	return err
 }
 
-// sendMembershipLeave sends a leave report (CHANGE_TO_INCLUDE with empty sources).
-func (g *Gateway) sendMembershipLeave(membershipQuery m.MembershipQueryMessage) error {
-	// For leave, we send CHANGE_TO_INCLUDE_MODE with no sources
-	// This is handled by the existing sendMembershipUpdate logic in Rust
-	// For now, we just don't send anything as teardown handles the leave
-	return nil
+// sendMembershipLeave leaves the group at a relay that does not support
+// Teardown (RFC 7450 section 5.2.3.8).
+func (g *Gateway) sendMembershipLeave() error {
+	source, _ := netip.AddrFromSlice(g.SourceAddr.To4())
+	group, _ := netip.AddrFromSlice(g.GroupAddr.To4())
+	igmpReport, err := buildIGMPSourceLeaveReport(source, group, AMTStateQuerying)
+	if err != nil {
+		return fmt.Errorf("failed to create IGMP report: %w", err)
+	}
+	return g.sendReport(igmpReport)
 }
 
 // sendTeardown sends AMT Teardown message.
@@ -708,8 +717,11 @@ func (g *Gateway) handleMembershipQuery(data []byte) error {
 	}
 
 	if g.leave.Load() {
-		// No G flag: the relay does not support Teardown, so neither it nor the Update that precedes it is useful.
+		// No G flag: the relay does not support Teardown, so it gets a leave.
 		if !membershipQuery.HasGatewayAddress {
+			if err = g.sendMembershipLeave(); err != nil {
+				return fmt.Errorf("error in sendMembershipLeave: %w", err)
+			}
 			return g.conn.Close()
 		}
 		// The crate only builds a Teardown from Active, which takes a send_update after this Query.
@@ -718,9 +730,6 @@ func (g *Gateway) handleMembershipQuery(data []byte) error {
 		}
 		if err = g.sendTeardown(*membershipQuery); err != nil {
 			return fmt.Errorf("error in sendTeardown: %w", err)
-		}
-		if err = g.sendMembershipLeave(*membershipQuery); err != nil {
-			return fmt.Errorf("error in sendMembershipLeave: %w", err)
 		}
 		return g.conn.Close()
 	}
@@ -743,15 +752,31 @@ func (g *Gateway) Close() error {
 
 	go func() {
 		defer close(errc)
+		// One Request, resent with back-off until a Query answers it, not one
+		// per data message read meanwhile.
+		var resendAt time.Time
+		wait := handshakeRetransmit
 		for {
-			g.handleMu.Lock()
-			err := g.sendRequest()
-			g.handleMu.Unlock()
-			if err != nil {
-				errc <- fmt.Errorf("failed to send request: %w", err)
+			if !time.Now().Before(resendAt) {
+				g.handleMu.Lock()
+				err := g.sendRequest()
+				g.handleMu.Unlock()
+				if err != nil {
+					errc <- fmt.Errorf("failed to send request: %w", err)
+					return
+				}
+				resendAt = time.Now().Add(wait)
+				wait *= 2
+			}
+			// Also replaces a deadline the caller's last read left expired.
+			if err := g.conn.SetReadDeadline(resendAt); err != nil {
+				errc <- fmt.Errorf("error setting close deadline: %w", err)
 				return
 			}
 			n, _, _, err := g.conn.ReadFrom(buffer)
+			if errors.Is(err, os.ErrDeadlineExceeded) {
+				continue
+			}
 			if err != nil {
 				errc <- fmt.Errorf("error reading from connection: %w", err)
 				return

@@ -576,6 +576,13 @@ func (rm *RelayManager) Close() error {
 
 	rm.state.Store(RelayStateClosed)
 
+	// Send teardown if connected, while the subscriptions it may have to leave
+	// are still listed
+	if rm.protocol != nil && rm.transport != nil {
+		rm.sendTeardown()
+		rm.protocol.Close()
+	}
+
 	// Close all subscriptions
 	rm.subscriptions.Range(func(key SubscriptionKey, sub *Subscription) bool {
 		sub.setState(SubscriptionStateClosed)
@@ -587,12 +594,6 @@ func (rm *RelayManager) Close() error {
 	})
 	rm.subscriptions.Clear()
 
-	// Send teardown if connected
-	if rm.protocol != nil && rm.transport != nil {
-		rm.sendTeardown()
-		rm.protocol.Close()
-	}
-
 	if rm.transport != nil {
 		err := rm.transport.Close()
 		rm.waitLoops()
@@ -602,12 +603,54 @@ func (rm *RelayManager) Close() error {
 	return nil
 }
 
-// sendTeardown ends the tunnel at the relay, if one is up and the relay
-// supports Teardown.
+// sendTeardown ends the tunnel at the relay, if one is up. A relay that does
+// not support Teardown gets a leave for each subscription instead (RFC 7450
+// section 5.2.3.8).
 func (rm *RelayManager) sendTeardown() {
-	if teardown, err := rm.protocol.CreateTeardownMessage(); err == nil {
+	teardown, err := rm.protocol.CreateTeardownMessage()
+	if err == nil {
 		_ = rm.transport.Send(teardown)
 	}
+	if !errors.Is(err, ErrTeardownUnsupported) {
+		return
+	}
+	rm.subscriptions.Range(func(key SubscriptionKey, _ *Subscription) bool {
+		_, _ = rm.sendLeave(key)
+		return true
+	})
+}
+
+// sendLeave sends a leave for key's (S,G) and returns its report.
+func (rm *RelayManager) sendLeave(key SubscriptionKey) ([]byte, error) {
+	var report []byte
+	var err error
+	// An SSM membership is INCLUDE({S}), and RFC 3376 §5.1 reports leaving it
+	// as BLOCK_OLD_SOURCES({S}), which also keeps any other source in the group
+	// joined. The empty CHANGE_TO_INCLUDE_MODE form is only a fallback: a relay
+	// that keys its forwarding on (S,G) discards a record with no source, and
+	// streams on to an exited gateway until the membership times out.
+	if key.Source.Is6() {
+		// MLDv2 spells the source-specific leave the same way
+		// (RFC 3810 §6.1).
+		report, err = buildMLDReport(m.IGMPv3BlockOldSources, key.Source, []netip.Addr{key.Group})
+	} else if sourceLeaver, ok := rm.protocol.(SourceSpecificLeaveReporter); ok {
+		report, err = sourceLeaver.CreateIGMPSourceLeaveReport(key.Source, key.Group)
+	} else {
+		// A group-wide leave is safer than reporting an error after
+		// teardown: the removed source must not remain subscribed.
+		report, err = rm.protocol.CreateIGMPLeaveReport(key.Source, key.Group)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to build leave report for %s: %w", key.String(), err)
+	}
+	update, err := rm.protocol.CreateMembershipUpdate(report)
+	if err != nil {
+		return nil, fmt.Errorf("failed to build membership update for %s: %w", key.String(), err)
+	}
+	if err := rm.transport.Send(update); err != nil {
+		return nil, fmt.Errorf("failed to send leave for %s: %w", key.String(), err)
+	}
+	return report, nil
 }
 
 // Subscribe creates a new subscription for the given (S,G,Port)
@@ -738,41 +781,14 @@ func (rm *RelayManager) UnsubscribeHolder(key SubscriptionKey, id uint64) error 
 	var leaveErr error
 	if rm.State() == RelayStateActive || rm.State() == RelayStateQuerying {
 		if !rm.sourceGroupSubscribed(key) {
-			var report []byte
-			var err error
-			// An SSM membership is INCLUDE({S}), and RFC 3376 §5.1 reports
-			// leaving it as BLOCK_OLD_SOURCES({S}), which also keeps any other
-			// source in the group joined. The empty CHANGE_TO_INCLUDE_MODE form
-			// is only a fallback. The production relay's forwarding table
-			// (linux-amt amt-astats, mrouteSyncer.OnMembership) keys on (S,G)
-			// and discards a record with no source, so that form left it
-			// streaming to an exited gateway until its 3-minute liveness sweep
-			// (BLO-45606).
-			if key.Source.Is6() {
-				// MLDv2 spells the source-specific leave the same way
-				// (RFC 3810 §6.1).
-				report, err = buildMLDReport(m.IGMPv3BlockOldSources, key.Source, []netip.Addr{key.Group})
-			} else if sourceLeaver, ok := rm.protocol.(SourceSpecificLeaveReporter); ok {
-				report, err = sourceLeaver.CreateIGMPSourceLeaveReport(key.Source, key.Group)
-			} else {
-				// A group-wide leave is safer than reporting an error after
-				// teardown: the removed source must not remain subscribed.
-				report, err = rm.protocol.CreateIGMPLeaveReport(key.Source, key.Group)
-			}
 			// Do not swallow this. A leave that is never sent leaves the relay
 			// forwarding the stream for the life of the session while the caller
 			// believes it detached, which is indistinguishable from success.
+			report, err := rm.sendLeave(key)
 			if err != nil {
-				leaveErr = fmt.Errorf("failed to build leave report for %s: %w", key.String(), err)
+				leaveErr = err
 			} else {
-				update, uerr := rm.protocol.CreateMembershipUpdate(report)
-				if uerr != nil {
-					leaveErr = fmt.Errorf("failed to build membership update for %s: %w", key.String(), uerr)
-				} else if serr := rm.transport.Send(update); serr != nil {
-					leaveErr = fmt.Errorf("failed to send leave for %s: %w", key.String(), serr)
-				} else {
-					rm.retransmitLeave(key, report)
-				}
+				rm.retransmitLeave(key, report)
 			}
 		}
 	}
@@ -1036,16 +1052,8 @@ func (rm *RelayManager) performHandshake() error {
 			// with a current-state report, empty when it holds no groups
 			// (`src/subscription/mod.rs:278`). A gateway with no subscriptions
 			// still owes the relay that empty report. BLO-28805.
-			report, err := buildIGMPCurrentStateReport()
-			if err != nil {
-				return fmt.Errorf("failed to build current-state report: %w", err)
-			}
-			update, err := rm.protocol.CreateMembershipUpdate(report)
-			if err != nil {
-				return fmt.Errorf("failed to create current-state membership update: %w", err)
-			}
-			if err := rm.transport.Send(update); err != nil {
-				return fmt.Errorf("failed to send current-state membership update: %w", err)
+			if err := rm.sendCurrentState(); err != nil {
+				return err
 			}
 
 			// Clear deadline for normal operation
@@ -1056,6 +1064,22 @@ func (rm *RelayManager) performHandshake() error {
 			return fmt.Errorf("unexpected message type during handshake: %d", msgType)
 		}
 	}
+}
+
+// sendCurrentState answers a Membership Query with an empty current-state report.
+func (rm *RelayManager) sendCurrentState() error {
+	report, err := buildIGMPCurrentStateReport()
+	if err != nil {
+		return fmt.Errorf("failed to build current-state report: %w", err)
+	}
+	update, err := rm.protocol.CreateMembershipUpdate(report)
+	if err != nil {
+		return fmt.Errorf("failed to create current-state membership update: %w", err)
+	}
+	if err := rm.transport.Send(update); err != nil {
+		return fmt.Errorf("failed to send current-state membership update: %w", err)
+	}
+	return nil
 }
 
 // earliest returns the earlier of two times.
@@ -1238,8 +1262,13 @@ func (rm *RelayManager) readLoop(ctx context.Context, generation uint64) {
 			if _, _, err := rm.protocol.HandleQuery(buffer[:n]); err != nil {
 				continue
 			}
-			// Re-send membership update
+			// Re-send membership update. With nothing subscribed that sends none,
+			// and a Query left unanswered blocks the next Request and the Teardown:
+			// see performHandshake.
 			_ = rm.sendBatchedMembershipUpdate()
+			if rm.protocol.State() == AMTStateQuerying {
+				_ = rm.sendCurrentState()
+			}
 
 		case m.RelayAdvertisementType:
 			// During active state, advertisement means we need to re-request

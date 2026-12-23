@@ -217,6 +217,67 @@ func TestRelayManagerCloseTearsTheTunnelDown(t *testing.T) {
 	}
 }
 
+// TestCloseLeavesAtARelayWithoutTeardownSupport: with no G flag there is no
+// Teardown to send, so Close leaves each subscription instead (RFC 7450 section
+// 5.2.3.8). Without it the relay streams on to the closed socket.
+func TestCloseLeavesAtARelayWithoutTeardownSupport(t *testing.T) {
+	t.Run("ipv4", func(t *testing.T) {
+		fr := newFakeRelay(t)
+		rm := newTestManager(t, fr)
+		if err := rm.Open(context.Background()); err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		subscribeActive(t, rm, SubscriptionKey{Source: testHarnessSource, Group: testHarnessGroup, Port: testHarnessPort})
+		if err := rm.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if rt, err := fr.WaitForLeaveRecord(2 * time.Second); err != nil || rt != m.IGMPv3BlockOldSources {
+			t.Errorf("leave record = %d, %v, want BLOCK_OLD_SOURCES", rt, err)
+		}
+	})
+	t.Run("ipv6", func(t *testing.T) {
+		fr := newFakeRelay(t, withIPv6())
+		rm := newTestManager(t, fr)
+		if err := rm.Open(context.Background()); err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		subscribeActive(t, rm, SubscriptionKey{Source: v6Source, Group: v6Groups[0], Port: v6Port})
+		if err := rm.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		waitForMLD(t, fr, m.IGMPv3BlockOldSources)
+	})
+}
+
+// TestKeepaliveQueryWithNothingSubscribedIsAnswered: an unanswered Query parks
+// the Rust gateway in Querying, where it refuses the next Request and the
+// Teardown.
+func TestKeepaliveQueryWithNothingSubscribedIsAnswered(t *testing.T) {
+	fr := newFakeRelay(t, withGatewayAddress(), withQueryIntervalCode(0x7f))
+	rm := newTestManager(t, fr)
+	if err := rm.Open(context.Background()); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if _, err := fr.WaitForUpdate(2 * time.Second); err != nil {
+		t.Fatalf("the handshake's Update: %v", err)
+	}
+
+	request, err := rm.createRequest()
+	if err != nil {
+		t.Fatalf("createRequest: %v", err)
+	}
+	if err := rm.transport.Send(request); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	if _, err := fr.WaitForUpdate(2 * time.Second); err != nil {
+		t.Errorf("the Query a keepalive solicited got no Update: %v", err)
+	}
+	if err := rm.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	fr.waitTeardowns(1)
+}
+
 // TestReconnectTearsTheOldTunnelDown: a reconnect joins from a new port, so the
 // tunnel it gives up must be torn down, or a source that was only paused is sent
 // to both.

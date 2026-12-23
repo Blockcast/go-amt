@@ -9,6 +9,8 @@ import (
 	"net/netip"
 	"testing"
 	"time"
+
+	m "github.com/blockcast/go-amt/messages"
 )
 
 // BLO-44822: the Rust handle must not be freed while the keepalive goroutine
@@ -101,9 +103,62 @@ func TestCloseSucceedsWhenRelayQueryLacksGatewayFlag(t *testing.T) {
 	if err := gw.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	// Nothing to tear down, so Close must not refresh the relay's membership timer with a join Update.
-	if _, err := fr.WaitForUpdate(500 * time.Millisecond); err == nil {
-		t.Error("Close sent a Membership Update to a relay without Teardown support")
+	// The relay takes no Teardown, so Close must leave, and not refresh the membership timer with a join first.
+	u, err := fr.WaitForUpdate(2 * time.Second)
+	if err != nil {
+		t.Fatalf("Close sent no leave to a relay without Teardown support: %v", err)
+	}
+	if rt, _, _ := firstRecord(u); rt != m.IGMPv3BlockOldSources {
+		t.Errorf("Close sent record type %d, want BLOCK_OLD_SOURCES", rt)
+	}
+}
+
+// Close's Teardown needs a fresh Query. Its one Request is resent when lost, is
+// not repeated for every data message still unread, and does not inherit a read
+// deadline the caller left expired.
+func TestCloseResendsALostRequest(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		unread  int
+		lost    int64
+		expired bool
+	}{
+		{name: "quiet stream", lost: 1},
+		{name: "busy stream", unread: 20, lost: 1},
+		{name: "expired deadline", expired: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fr := newFakeRelay(t, withGatewayAddress())
+			addr := fr.Addr()
+			gw := &Gateway{
+				RelayAddr:  &addr,
+				GroupAddr:  testHarnessGroup.AsSlice(),
+				SourceAddr: testHarnessSource.AsSlice(),
+				MTU:        1500,
+				Timeout:    5 * time.Second,
+			}
+			if err := gw.Open(); err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			for range tc.unread {
+				fr.SendData(testHarnessSource, testHarnessGroup, 4321, testHarnessPort, []byte("data"))
+			}
+			if tc.expired {
+				if err := gw.conn.SetReadDeadline(time.Now()); err != nil {
+					t.Fatalf("SetReadDeadline: %v", err)
+				}
+			}
+			before := fr.requests.Load()
+			fr.dropRequests.Store(tc.lost)
+
+			if err := gw.Close(); err != nil {
+				t.Errorf("Close: %v", err)
+			}
+			fr.waitTeardowns(1)
+			if n := fr.requests.Load() - before; n != tc.lost+1 {
+				t.Errorf("Close sent %d Requests, want %d", n, tc.lost+1)
+			}
+		})
 	}
 }
 
