@@ -25,6 +25,12 @@ func TestDecodeMembershipQueryFlags(t *testing.T) {
 	if !bytes.Equal(got.EncapsulatedQuery, query[12:48]) {
 		t.Errorf("encapsulated query = %x", got.EncapsulatedQuery)
 	}
+	if b, err := got.MarshalBinary(); err != nil || !bytes.Equal(b, query) {
+		t.Errorf("MarshalBinary = %x, %v\nwant            %x", b, err, query)
+	}
+	if b, err := got.UnmarshalBinary(); err != nil || b[0] != 0x01 {
+		t.Errorf("UnmarshalBinary = %x, %v, want the G flag as 0x01", b, err)
+	}
 
 	limited := append([]byte{0x04, 0x02}, query[2:48]...)
 	got, err = DecodeMembershipQueryMessage(limited)
@@ -33,6 +39,9 @@ func TestDecodeMembershipQueryFlags(t *testing.T) {
 	}
 	if got.HasGatewayAddress || !got.LimitedMembership || !bytes.Equal(got.EncapsulatedQuery, query[12:48]) {
 		t.Errorf("flags 0x02: %+v, want only L and the whole query", got)
+	}
+	if b, err := got.MarshalBinary(); err != nil || !bytes.Equal(b, limited) {
+		t.Errorf("MarshalBinary = %x, %v\nwant            %x", b, err, limited)
 	}
 
 	if _, err := DecodeMembershipQueryMessage(query[:29]); err == nil {

@@ -55,26 +55,26 @@ type MembershipQueryMessage struct {
 	GatewayIPAddress  []byte
 }
 
-func (mqm *MembershipQueryMessage) MarshalBinary() (data []byte, err error) {
-
-	var b byte
-	b |= (0 << 4) // Shift Version to the first nibble
-	b |= byte(4)  // Set Type in the next nibble
-	ret := []byte{b, 0, 0, 0}
-
-	flags := uint8(0)
+// flags is the message's second byte, |Reserved(6)|L|G|.
+func (mqm *MembershipQueryMessage) flags() (b uint8) {
 	if mqm.LimitedMembership {
-		flags |= 0x40 // Sets the L bit
+		b |= 0x2
 	}
 	if mqm.HasGatewayAddress {
-		flags |= 0x20 // Sets the G bit
+		b |= 0x1
 	}
-	ret = append(ret, flags)
-	ret = append(ret, mqm.ResponseMAC...)
+	return b
+}
 
+func (mqm *MembershipQueryMessage) MarshalBinary() (data []byte, err error) {
+	ret := []byte{0x04, mqm.flags()} // version 0, type 4
+	ret = append(ret, mqm.ResponseMAC...)
 	ret = append(ret, mqm.Nonce[:]...)
-	ret = append(ret, mqm.EncapsulatedQuery[:]...)
-	ret = append(ret, mqm.GatewayIPAddress...)
+	ret = append(ret, mqm.EncapsulatedQuery...)
+	if mqm.HasGatewayAddress {
+		ret = binary.BigEndian.AppendUint16(ret, mqm.GatewayPortNumber)
+		ret = append(ret, mqm.GatewayIPAddress...)
+	}
 	return ret, nil
 }
 
@@ -87,14 +87,7 @@ func (mqm *MembershipQueryMessage) UnmarshalBinary() ([]byte, error) {
 	// if err := binary.Write(buf, binary.BigEndian, mqm.Header.Type); err != nil {
 	// 	return nil, err
 	// }
-	flags := uint8(0)
-	if mqm.LimitedMembership {
-		flags |= 0x40 // Sets the L bit
-	}
-	if mqm.HasGatewayAddress {
-		flags |= 0x20 // Sets the G bit
-	}
-	if err := buf.WriteByte(flags); err != nil {
+	if err := buf.WriteByte(mqm.flags()); err != nil {
 		return nil, err
 	}
 	if _, err := buf.Write(mqm.ResponseMAC); err != nil {
