@@ -28,6 +28,10 @@ type PureGoProtocol struct {
 	state       AMTState
 	nonce       [4]byte
 	responseMAC []byte
+	// The gateway's endpoint as the relay saw it, from the same Query as
+	// responseMAC and nonce; gatewayIP is nil when that Query had no G flag.
+	gatewayPort uint16
+	gatewayIP   []byte
 	mu          sync.Mutex
 }
 
@@ -152,6 +156,8 @@ func (p *PureGoProtocol) HandleQuery(data []byte) ([]byte, time.Duration, error)
 	// Store response MAC and nonce for later use
 	p.responseMAC = mqm.ResponseMAC
 	p.nonce = mqm.Nonce
+	p.gatewayPort = mqm.GatewayPortNumber
+	p.gatewayIP = mqm.GatewayIPAddress
 
 	// Parse IGMP query to get interval time
 	intervalTime := 10 * time.Second // default
@@ -488,12 +494,17 @@ func (p *PureGoProtocol) CreateTeardownMessage() ([]byte, error) {
 			Message: "no response MAC available",
 		}
 	}
+	if p.gatewayIP == nil {
+		return nil, ErrTeardownUnsupported
+	}
 
+	// RFC 7450 section 5.2.3.7.2: every field is copied from the Query. The relay
+	// authenticates the MAC against these exact port and address bytes.
 	msg := &m.MembershipTeardownMessage{
 		ResponseMAC: p.responseMAC,
 		Nonce:       p.nonce,
-		GWPortNum:   0,
-		GWIPAddr:    make([]byte, 16), // IPv6-compatible zeros
+		GWPortNum:   p.gatewayPort,
+		GWIPAddr:    p.gatewayIP,
 	}
 
 	data, err := msg.MarshalBinary()

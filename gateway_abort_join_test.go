@@ -3,6 +3,7 @@
 package amt
 
 import (
+	"bytes"
 	"net"
 	"testing"
 	"time"
@@ -101,5 +102,29 @@ func TestCloseSucceedsWhenRelayQueryLacksGatewayFlag(t *testing.T) {
 	// Nothing to tear down, so Close must not refresh the relay's membership timer with a join Update.
 	if _, err := fr.WaitForUpdate(500 * time.Millisecond); err == nil {
 		t.Error("Close sent a Membership Update to a relay without Teardown support")
+	}
+}
+
+// Close must read the G flag linux-amt sets (0x01) and leave with a Teardown;
+// reading it as absent, it closed the socket and the relay streamed on to it.
+func TestCloseTearsTheTunnelDownAtARelayWithTheGatewayFlag(t *testing.T) {
+	fr := newFakeRelay(t, withGatewayAddress())
+	addr := fr.Addr()
+	gw := &Gateway{
+		RelayAddr:  &addr,
+		GroupAddr:  net.ParseIP("232.0.0.1"),
+		SourceAddr: net.ParseIP("192.0.2.1"),
+		MTU:        1500,
+		Timeout:    5 * time.Second,
+	}
+	if err := gw.Open(); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	got, spec := fr.waitTeardowns(1)
+	if len(got) != 1 || len(spec) != 30 || !bytes.Equal(got[0], spec) {
+		t.Errorf("Teardowns = %x\nwant one of %x", got, spec)
 	}
 }

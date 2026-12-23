@@ -116,6 +116,9 @@ func (g *GatewayWASM) SendTeardown() error {
 	if g.requestNonce == nil || g.responseMac == nil {
 		return fmt.Errorf("cannot send teardown without prior Query")
 	}
+	if g.gatewayIP == nil {
+		return ErrTeardownUnsupported
+	}
 
 	msg := createTeardownMessage(g.requestNonce, g.responseMac, g.gatewayIP, g.gatewayPort)
 	data, err := msg.Body.MarshalBinary()
@@ -202,8 +205,8 @@ func (g *GatewayWASM) handleMembershipQuery(data []byte) error {
 	// Save gateway address if provided (for teardown)
 	if membershipQuery.HasGatewayAddress {
 		g.gatewayPort = membershipQuery.GatewayPortNumber
-		// Gateway IP is in last 16 bytes, extract IPv4 from last 4 bytes
-		g.gatewayIP = net.IP(membershipQuery.GatewayIPAddress[12:16])
+		// The 16 bytes as sent: the relay's MAC covers them, so a Teardown must echo them.
+		g.gatewayIP = membershipQuery.GatewayIPAddress
 	}
 
 	// Extract IGMP query interval if present
@@ -368,11 +371,6 @@ func createMembershipUpdate(groupIP, sourceIP net.IP, join bool, nonce, mac []by
 }
 
 func createTeardownMessage(nonce, mac []byte, gatewayIP net.IP, gatewayPort uint16) m.Message {
-	var ipv6 = make([]byte, 16)
-	if len(gatewayIP) >= 4 {
-		copy(ipv6[12:], gatewayIP.To4())
-	}
-
 	// ResponseMAC in teardown is []byte
 	return m.Message{
 		Version: m.Version,
@@ -381,7 +379,7 @@ func createTeardownMessage(nonce, mac []byte, gatewayIP net.IP, gatewayPort uint
 			ResponseMAC: mac[:6],
 			Nonce:       [4]byte(nonce),
 			GWPortNum:   gatewayPort,
-			GWIPAddr:    ipv6,
+			GWIPAddr:    gatewayIP,
 		},
 	}
 }

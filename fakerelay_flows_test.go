@@ -180,6 +180,43 @@ func TestHandshakeErrorCountsEveryRetransmission(t *testing.T) {
 	}
 }
 
+// TestRelayManagerCloseTearsTheTunnelDown: Close sends the 30-byte Teardown, every
+// field copied from the relay's Query. One naming port 0 and address 0 is
+// ignored by linux-amt, which then sends the stream to the closed socket for
+// minutes. A relay without the G flag supports no Teardown and gets none.
+func TestRelayManagerCloseTearsTheTunnelDown(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts []fakeRelayOption
+		want int
+	}{
+		{"ipv4", []fakeRelayOption{withGatewayAddress()}, 1},
+		{"ipv6", []fakeRelayOption{withGatewayAddress(), withIPv6()}, 1},
+		{"no G flag", nil, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fr := newFakeRelay(t, tc.opts...)
+			rm := NewRelayManager(DefaultRelayManagerConfig(fr.Addr()))
+			if err := rm.Open(context.Background()); err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			if err := rm.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			if tc.want == 0 {
+				time.Sleep(200 * time.Millisecond)
+			}
+			got, spec := fr.waitTeardowns(tc.want)
+			if len(got) != tc.want {
+				t.Fatalf("%d Teardowns, want %d: %x", len(got), tc.want, got)
+			}
+			if tc.want == 1 && (len(spec) != 30 || !bytes.Equal(got[0], spec)) {
+				t.Errorf("Teardown = %x\nwant       %x", got[0], spec)
+			}
+		})
+	}
+}
+
 // TestHandshakeAnswersQueryWithCurrentStateUpdate pins the invariant that a
 // handshake completes the Query -> Update exchange even with no subscriptions,
 // leaving the protocol in Active rather than parked in Querying.

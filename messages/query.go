@@ -125,8 +125,13 @@ func DecodeMembershipQueryMessage(data []byte) (*MembershipQueryMessage, error) 
 	if err := binary.Read(buf, binary.BigEndian, &flags); err != nil {
 		return nil, err
 	}
-	mqm.LimitedMembership = flags&0x4 != 0
-	mqm.HasGatewayAddress = flags&0x2 != 0
+	// The low byte is |Reserved(6)|L|G| (RFC 7450 sections 5.1.4.4 and 5.1.4.5).
+	mqm.LimitedMembership = flags&0x2 != 0
+	mqm.HasGatewayAddress = flags&0x1 != 0
+	// Header, MAC and nonce (12), then the port and the 16-byte address (18).
+	if mqm.HasGatewayAddress && len(data) < 30 {
+		return nil, errors.New("data too short for the gateway address fields of a MembershipQueryMessage")
+	}
 
 	macBytes := make([]byte, 6)
 	if err := binary.Read(buf, binary.LittleEndian, &macBytes); err != nil {
