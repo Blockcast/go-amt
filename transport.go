@@ -12,7 +12,9 @@ import (
 // Transport abstracts the underlying network transport for AMT relay communication.
 // UDPTransport is the primary implementation for all platforms.
 type Transport interface {
-	// Open initializes the transport connection
+	// Open initializes the transport connection. It must return once ctx is done:
+	// RelayManager calls it under a lock that Subscribe and Close wait for, and
+	// Close cancels ctx first.
 	Open(ctx context.Context) error
 
 	// Close shuts down the transport
@@ -22,7 +24,9 @@ type Transport interface {
 	Send(data []byte) error
 
 	// Receive reads data from the relay with optional deadline
-	// Returns the data, source address (if applicable), and any error
+	// Returns the data, source address (a *net.UDPAddr, or nil if not known), and
+	// any error. RelayManager ignores data from an address that is not the
+	// relay's. It cannot compare an address of another type; see fromRelay.
 	Receive(buf []byte) (n int, addr net.Addr, err error)
 
 	// SetReadDeadline sets the deadline for receive operations
@@ -182,6 +186,67 @@ func advertisedRelayDest(data []byte, discovered *net.UDPAddr) *net.UDPAddr {
 	slog.Debug("amt: using advertised relay address",
 		"advertised", adv.RelayAddr.String(), "discovery", discovered.String())
 	return &net.UDPAddr{IP: adv.RelayAddr, Port: discovered.Port, Zone: discovered.Zone}
+}
+
+// fromRelay reports whether msg may have come from the relay, which answers from
+// one of relays. RFC 7450 has a gateway ignore a Membership Query (section
+// 5.2.3.5.4) and a Multicast Data message (section 5.2.3.3) from any other
+// address or port than the one it sends Requests and Updates to. A real relay
+// can be seen at two more:
+//
+//   - the address its Advertisement named, when advertisedRelayDest refused to
+//     send there: the Linux relay sends everything from it;
+//   - the address the Discovery went to, after another was adopted: a load
+//     balancer on the way, or in the gateway's own kernel, can rewrite the source
+//     to it.
+//
+// A Relay Advertisement always passes, and its nonce decides. Section 5.2.3.4.4
+// also wants it from the address the Discovery went to, but over IPv4 the Linux
+// relay sends it from the address it names, which under anycast is another one.
+//
+// A sender that is nil, has no address or is not a *net.UDPAddr is not known, and
+// matches, as every sender does when no relay address is known. The senders
+// 0.0.0.0 and :: never match: a kernel does deliver datagrams from them, from
+// 0.0.0.0 when they are sent to 255.255.255.255. Zones are not compared: one side
+// may name the interface where the other numbers it, or have none.
+func fromRelay(msg []byte, from net.Addr, relays ...net.Addr) bool {
+	if len(msg) > 0 && msg[0] == byte(m.RelayAdvertisementType) {
+		return true
+	}
+	if u, ok := from.(*net.UDPAddr); ok && u != nil && u.IP.IsUnspecified() {
+		return false
+	}
+	f, known := knownUDPAddr(from), false
+	if f == nil {
+		return true
+	}
+	for _, relay := range relays {
+		if r := knownUDPAddr(relay); r != nil {
+			if f.Port == r.Port && f.IP.Equal(r.IP) {
+				return true
+			}
+			known = true
+		}
+	}
+	return !known
+}
+
+// namedRelay returns the address in a Relay Advertisement as it is, with the
+// port of discovered, the address the Discovery went to.
+func namedRelay(data []byte, discovered net.Addr) *net.UDPAddr {
+	var adv m.RelayAdvertisementMessage
+	d := knownUDPAddr(discovered)
+	if d == nil || adv.UnmarshalBinary(data) != nil {
+		return nil
+	}
+	return &net.UDPAddr{IP: adv.RelayAddr, Port: d.Port}
+}
+
+func knownUDPAddr(a net.Addr) *net.UDPAddr {
+	if u, ok := a.(*net.UDPAddr); ok && u != nil && len(u.IP) > 0 && !u.IP.IsUnspecified() {
+		return u
+	}
+	return nil
 }
 
 func routableBeyondSite(ip net.IP) bool {

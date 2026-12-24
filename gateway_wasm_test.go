@@ -3,7 +3,10 @@
 package amt
 
 import (
+	"bytes"
+	"errors"
 	"net"
+	"syscall/js"
 	"testing"
 
 	m "github.com/blockcast/go-amt/messages"
@@ -143,7 +146,7 @@ func TestCreateMembershipUpdateLeave(t *testing.T) {
 		t.Errorf("Expected type %d, got %d", m.MembershipUpdateType, msg.Type)
 	}
 
-	// Verify it's a leave message (CHANGE_TO_INCLUDE_MODE with empty sources)
+	// Verify it's a leave message (BLOCK_OLD_SOURCES with the source)
 	updateBody, ok := msg.Body.(*m.MembershipUpdateMessage)
 	if !ok {
 		t.Fatal("Message body should be *MembershipUpdateMessage")
@@ -180,6 +183,58 @@ func TestCreateTeardownMessage(t *testing.T) {
 	}
 }
 
+// The Teardown echoes the 18 bytes of the latest Query's gateway endpoint. When
+// that Query has no G flag there is no Teardown, whatever an earlier one
+// carried, and Close leaves the group instead.
+func TestTeardownFollowsTheLatestQuery(t *testing.T) {
+	var sent [][]byte
+	send := js.FuncOf(func(_ js.Value, args []js.Value) any {
+		b := make([]byte, args[1].Get("length").Int())
+		js.CopyBytesToGo(b, args[1])
+		sent = append(sent, b)
+		return len(b)
+	})
+	defer send.Release()
+	js.Global().Set("_goUDPSend", send)
+	defer js.Global().Delete("_goUDPSend")
+
+	gw := NewGatewayWASM(NewChromeUDPConn(), &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: m.DefaultPort},
+		net.ParseIP("192.0.2.2"), net.ParseIP("232.1.2.3"))
+	macAndNonce := []byte{1, 2, 3, 4, 5, 6, 10, 11, 12, 13}
+	endpoint := append([]byte{0xc3, 0x50}, net.ParseIP("2001:db8::7")...)
+
+	if err := gw.handleMembershipQuery(append([]byte{0x04, 0x00}, macAndNonce...)); err == nil {
+		t.Fatal("a Query was accepted before any Request was sent")
+	}
+	gw.requestNonce = macAndNonce[6:]
+
+	if err := gw.handleMembershipQuery(append(append([]byte{0x04, 0x01}, macAndNonce...), endpoint...)); err != nil {
+		t.Fatalf("Query with the G flag: %v", err)
+	}
+	if err := gw.SendTeardown(); err != nil {
+		t.Fatalf("SendTeardown: %v", err)
+	}
+	if want := append(append([]byte{0x07, 0x00}, macAndNonce...), endpoint...); !bytes.Equal(sent[len(sent)-1], want) {
+		t.Errorf("Teardown = %x\nwant       %x", sent[len(sent)-1], want)
+	}
+
+	if err := gw.handleMembershipQuery(append([]byte{0x04, 0x00}, macAndNonce...)); err != nil {
+		t.Fatalf("Query without the G flag: %v", err)
+	}
+	if err := gw.SendTeardown(); !errors.Is(err, ErrTeardownUnsupported) {
+		t.Errorf("SendTeardown = %v, want ErrTeardownUnsupported", err)
+	}
+
+	sent = nil
+	if err := gw.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	// 12 bytes of AMT header, 24 of IPv4 and 8 of IGMPv3 precede the record type.
+	if len(sent) != 1 || sent[0][0] != byte(m.MembershipUpdateType) || sent[0][44] != m.IGMPv3BlockOldSources {
+		t.Errorf("Close sent %x, want one BLOCK_OLD_SOURCES leave", sent)
+	}
+}
+
 func TestDecapsulateMulticastDataRejectsMalformedIP(t *testing.T) {
 	gw := &GatewayWASM{GroupAddr: net.ParseIP("232.1.2.3")}
 
@@ -192,5 +247,83 @@ func TestDecapsulateMulticastDataRejectsMalformedIP(t *testing.T) {
 	truncatedIPv4 := append([]byte{byte(m.MulticastDataType), 0, 0x45}, make([]byte, 19)...)
 	if _, _, err := gw.decapsulateMulticastData(truncatedIPv4); err == nil {
 		t.Fatal("expected truncated IPv4 data to be rejected")
+	}
+}
+
+// A UDP datagram without payload is an empty datagram, not an error.
+func TestDecapsulateMulticastDataWithoutPayload(t *testing.T) {
+	gw := &GatewayWASM{SourceAddr: net.IPv4zero, GroupAddr: fragGroup.AsSlice()}
+	payload, from, err := gw.decapsulateMulticastData(amtData(ipv4UDP(t, 1, nil)))
+	if err != nil || payload == nil || len(payload) != 0 || !from.Equal(fragSource.AsSlice()) {
+		t.Errorf("decapsulateMulticastData = %q from %s, %v; want an empty payload from %s", payload, from, err, fragSource)
+	}
+	if payload, _, err := gw.decapsulateMulticastData(amtData(ipv4UDP(t, 1, nil)[:24])); err == nil {
+		t.Errorf("half a UDP header was delivered as %q", payload)
+	}
+}
+
+// ReadPacket ignores what is not for this gateway, without an error, and takes
+// Multicast Data only from the relay that answered its Request. That is not
+// RelayAddr when discovery is anycast and the relay is the Linux one. A
+// transport that does not know the sender reports none and still works.
+func TestReadPacketChecksTheSender(t *testing.T) {
+	send := js.FuncOf(func(js.Value, []js.Value) any { return 0 })
+	defer send.Release()
+	js.Global().Set("_goUDPSend", send)
+	defer js.Global().Delete("_goUDPSend")
+
+	data := func(payload string) []byte { return amtData(ipv4UDP(t, 1, []byte(payload))) }
+	relayAddr := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: m.DefaultPort}
+	other := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 9), Port: m.DefaultPort}
+
+	for name, relay := range map[string]*net.UDPAddr{
+		"RelayAddr":                   relayAddr,
+		"Linux relay under anycast":   {IP: net.IPv4(198, 51, 100, 7), Port: m.DefaultPort},
+		"sender without an address":   {},
+		"IPv6 relay under anycast":    {IP: net.ParseIP("2001:db8::7"), Port: m.DefaultPort},
+		"relay in its IPv4 long form": {IP: net.ParseIP("::ffff:192.0.2.1"), Port: m.DefaultPort},
+	} {
+		t.Run(name, func(t *testing.T) {
+			conn := NewChromeUDPConn()
+			gw := NewGatewayWASM(conn, relayAddr, fragSource.AsSlice(), fragGroup.AsSlice())
+			read := func(from *net.UDPAddr, msg []byte) string {
+				t.Helper()
+				conn.readChan <- &udpPacket{data: msg, addr: from}
+				payload, _, err := gw.ReadPacket(make([]byte, 1500))
+				if err != nil {
+					t.Errorf("ReadPacket(%x from %v): %v", msg, from, err)
+				}
+				return string(payload)
+			}
+			if err := gw.SendDiscovery(); err != nil {
+				t.Fatal(err)
+			}
+			unrelated := [][]byte{{0x09}, {0x04}, mustAdvertisement(t, other.IP), (&fakeRelay{t: t}).buildQuery([]byte{1, 2, 3, 4})}
+			for _, msg := range append(unrelated, data("other")) {
+				if got := read(other, msg); got != "" {
+					t.Errorf("payload %q from another sender before the join", got)
+				}
+			}
+
+			read(relay, append([]byte{0x02, 0, 0, 0}, append(bytes.Clone(gw.nonce), 198, 51, 100, 7)...))
+			if err := gw.SendRequest(); err != nil {
+				t.Fatal(err)
+			}
+			read(relay, (&fakeRelay{t: t}).buildQuery(gw.requestNonce))
+			for _, msg := range unrelated {
+				read(other, msg)
+			}
+			if knownUDPAddr(relay) != nil {
+				if got := read(other, data("other")); got != "" {
+					t.Errorf("payload %q from another sender", got)
+				}
+			}
+			if got := read(&net.UDPAddr{IP: net.IPv4zero, Port: m.DefaultPort}, data("other")); got != "" {
+				t.Errorf("payload %q from the sender 0.0.0.0", got)
+			}
+			if got := read(relay, data("relay")); got != "relay" {
+				t.Errorf("payload = %q, want the relay's", got)
+			}
+		})
 	}
 }

@@ -22,6 +22,7 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"net"
+	"net/netip"
 	"os"
 	"sync"
 	"syscall"
@@ -86,6 +87,9 @@ type Gateway struct {
 	// writes it from handleRelayAdvertisement, while the keepalive goroutine
 	// (sendRequest) and Close (sendRequest and sendTeardown) read it.
 	relayDest atomic.Pointer[net.UDPAddr]
+	// relayNamed is the address in the last accepted Relay Advertisement, whether
+	// or not relayDest took it; see fromRelay. Atomic as relayDest is.
+	relayNamed atomic.Pointer[net.UDPAddr]
 	// keepaliveStop wakes the keepalive goroutine out of its sleep;
 	// keepaliveDone is closed when it has returned. Both are nil until
 	// startKeepalive runs. stopKeepalive joins on keepaliveDone so the Rust
@@ -124,10 +128,16 @@ func (g *Gateway) dest() net.Addr {
 // address has to survive to be taken is documented there; the same test runs
 // on the RelayManager path.
 func (g *Gateway) adoptAdvertisedRelay(data []byte) {
+	g.relayNamed.Store(namedRelay(data, g.RelayAddr))
 	discovered, _ := g.RelayAddr.(*net.UDPAddr)
 	if dest := advertisedRelayDest(data, discovered); dest != nil {
 		g.relayDest.Store(dest)
 	}
+}
+
+// fromRelay reports whether msg may have come from this gateway's relay.
+func (g *Gateway) fromRelay(msg []byte, from net.Addr) bool {
+	return fromRelay(msg, from, g.RelayAddr, g.dest(), g.relayNamed.Load())
 }
 
 // Version returns the Rust library version.
@@ -253,7 +263,11 @@ func (g *Gateway) sendMembershipUpdate(membershipQuery m.MembershipQueryMessage)
 	if err != nil {
 		return fmt.Errorf("failed to create IGMP report: %w", err)
 	}
+	return g.sendReport(igmpReport)
+}
 
+// sendReport sends igmpReport in an AMT Membership Update message.
+func (g *Gateway) sendReport(igmpReport []byte) error {
 	// Send update using Rust library
 	var outMsg C.amt_buffer_t
 	result := C.amt_gateway_send_update(
@@ -268,16 +282,20 @@ func (g *Gateway) sendMembershipUpdate(membershipQuery m.MembershipQueryMessage)
 	defer C.amt_buffer_free(outMsg)
 
 	data := C.GoBytes(unsafe.Pointer(outMsg.data), C.int(outMsg.len))
-	_, err = g.conn.WriteTo(data, g.cm, g.dest())
+	_, err := g.conn.WriteTo(data, g.cm, g.dest())
 	return err
 }
 
-// sendMembershipLeave sends a leave report (CHANGE_TO_INCLUDE with empty sources).
-func (g *Gateway) sendMembershipLeave(membershipQuery m.MembershipQueryMessage) error {
-	// For leave, we send CHANGE_TO_INCLUDE_MODE with no sources
-	// This is handled by the existing sendMembershipUpdate logic in Rust
-	// For now, we just don't send anything as teardown handles the leave
-	return nil
+// sendMembershipLeave leaves the group at a relay that does not support
+// Teardown (RFC 7450 section 5.2.3.8).
+func (g *Gateway) sendMembershipLeave() error {
+	source, _ := netip.AddrFromSlice(g.SourceAddr.To4())
+	group, _ := netip.AddrFromSlice(g.GroupAddr.To4())
+	igmpReport, err := buildIGMPSourceLeaveReport(source, group, AMTStateQuerying)
+	if err != nil {
+		return fmt.Errorf("failed to create IGMP report: %w", err)
+	}
+	return g.sendReport(igmpReport)
 }
 
 // sendTeardown sends AMT Teardown message.
@@ -392,7 +410,8 @@ func (g *Gateway) Open() (err error) {
 		// two halves of this file disagreed with each other; this makes Open
 		// match the half that was right.
 		var n int
-		n, _, _, err = g.conn.ReadFrom(buffer)
+		var from net.Addr
+		n, _, from, err = g.conn.ReadFrom(buffer)
 		if err != nil {
 			if errors.Is(err, os.ErrDeadlineExceeded) && time.Now().Before(deadline) {
 				// The outstanding message is a Discovery until an advertisement is
@@ -417,12 +436,12 @@ func (g *Gateway) Open() (err error) {
 			}
 			return fmt.Errorf("error reading from connection after %d retransmissions: %w", retransmitted, err)
 		}
+		msg := buffer[:n]
 		// A zero-length UDP datagram is legal and carries no type byte;
 		// determineAMTmessageType would index past the end of it.
-		if n == 0 {
+		if n == 0 || !g.fromRelay(msg, from) {
 			continue
 		}
-		msg := buffer[:n]
 		amtMessageType := determineAMTmessageType(msg)
 		switch amtMessageType {
 		case m.RelayAdvertisementType:
@@ -456,7 +475,11 @@ func (g *Gateway) Open() (err error) {
 			if deadlineErr := g.conn.SetReadDeadline(time.Time{}); deadlineErr != nil {
 				return fmt.Errorf("error clearing handshake deadline: %w", deadlineErr)
 			}
-			if queryErr := g.handleMembershipQuery(msg); queryErr != nil {
+			if queryErr := g.handleMembershipQuery(msg); rejected(queryErr) {
+				slog.Warn("amt: membership query rejected",
+					"relay", relay, "bytes", n, "error", queryErr)
+				continue
+			} else if queryErr != nil {
 				return queryErr
 			}
 			// Only now. handleMembershipQuery has also had its chance to adopt
@@ -466,9 +489,8 @@ func (g *Gateway) Open() (err error) {
 			slog.Info("amt: relay handshake complete",
 				"relay", relay, "elapsed", time.Since(started))
 			return nil
-		default:
-			return fmt.Errorf("invalid response: %d", amtMessageType)
 		}
+		// Any other message is ignored, not a failure (RFC 7450 section 5.2.3.2).
 	}
 }
 
@@ -618,6 +640,10 @@ func (g *Gateway) stopKeepalive() {
 var beforeHandleFree func(*Gateway)
 
 func (g *Gateway) freeHandle() {
+	// A caller's read can still be about to use the handle: Close waits only for
+	// its own goroutines. After this the library refuses the nil handle.
+	g.handleMu.Lock()
+	defer g.handleMu.Unlock()
 	if g.handle == nil {
 		return
 	}
@@ -652,7 +678,7 @@ func (g *Gateway) handleRelayAdvertisement(data []byte) error {
 		C.size_t(len(data)),
 	)
 	if result != C.AMT_RESULT_OK {
-		return fmt.Errorf("failed to handle advertisement: %d", result)
+		return rejectedError(fmt.Sprintf("failed to handle advertisement: %d", result))
 	}
 
 	// Only after the Rust side has validated the nonce, so an off-path packet
@@ -681,7 +707,7 @@ func (g *Gateway) handleMembershipQuery(data []byte) error {
 		&outQueryData,
 	)
 	if result != C.AMT_RESULT_OK {
-		return fmt.Errorf("failed to handle query: %d", result)
+		return rejectedError(fmt.Sprintf("failed to handle query: %d", result))
 	}
 	defer C.amt_buffer_free(outQueryData)
 	if betweenQueryAndUpdate != nil {
@@ -708,8 +734,11 @@ func (g *Gateway) handleMembershipQuery(data []byte) error {
 	}
 
 	if g.leave.Load() {
-		// No G flag: the relay does not support Teardown, so neither it nor the Update that precedes it is useful.
+		// No G flag: the relay does not support Teardown, so it gets a leave.
 		if !membershipQuery.HasGatewayAddress {
+			if err = g.sendMembershipLeave(); err != nil {
+				return fmt.Errorf("error in sendMembershipLeave: %w", err)
+			}
 			return g.conn.Close()
 		}
 		// The crate only builds a Teardown from Active, which takes a send_update after this Query.
@@ -718,9 +747,6 @@ func (g *Gateway) handleMembershipQuery(data []byte) error {
 		}
 		if err = g.sendTeardown(*membershipQuery); err != nil {
 			return fmt.Errorf("error in sendTeardown: %w", err)
-		}
-		if err = g.sendMembershipLeave(*membershipQuery); err != nil {
-			return fmt.Errorf("error in sendMembershipLeave: %w", err)
 		}
 		return g.conn.Close()
 	}
@@ -744,45 +770,52 @@ func (g *Gateway) Close() error {
 	go func() {
 		defer close(errc)
 		for {
-			g.handleMu.Lock()
-			err := g.sendRequest()
-			g.handleMu.Unlock()
-			if err != nil {
-				errc <- fmt.Errorf("failed to send request: %w", err)
-				return
+			n, _, from, err := g.conn.ReadFrom(buffer)
+			// A deadline the caller set, before or during this Close.
+			if errors.Is(err, os.ErrDeadlineExceeded) && g.conn.SetReadDeadline(time.Time{}) == nil {
+				continue
 			}
-			n, _, _, err := g.conn.ReadFrom(buffer)
 			if err != nil {
 				errc <- fmt.Errorf("error reading from connection: %w", err)
 				return
 			}
-			amtMessageType := determineAMTmessageType(buffer[:])
-			if amtMessageType == m.MembershipQueryType {
-				errc <- g.handleMembershipQuery(buffer[:n])
+			msg := buffer[:n]
+			if n == 0 || !g.fromRelay(msg, from) || determineAMTmessageType(msg) != m.MembershipQueryType {
+				continue
+			}
+			if err := g.handleMembershipQuery(msg); !rejected(err) {
+				errc <- err
 				return
 			}
 		}
 	}()
 
-	var err error
-	select {
-	case <-time.After(5 * time.Second):
-		// The goroutine above is still blocked in ReadFrom and will call into
-		// the handle when it returns. Close the socket to unblock it, and wait
-		// for it to finish before freeing.
-		err = g.conn.Close()
-		<-errc
-		g.freeHandle()
-		return err
-	case err = <-errc:
+	// One Request, resent with back-off until a Query answers it. The timer is
+	// not a read deadline, which would also end a read the caller has in progress.
+	timeout := time.After(5 * time.Second)
+	err := g.refreshMembership()
+	for wait := handshakeRetransmit; err == nil; wait *= 2 {
+		select {
+		case <-time.After(wait):
+			err = g.refreshMembership()
+			continue
+		case err = <-errc:
+		case <-timeout:
+		}
+		break
 	}
 
+	// The goroutine above may still be blocked in ReadFrom and will call into the
+	// handle when it returns. Close the socket to unblock it, and wait for it to
+	// finish before freeing.
+	errClose := g.conn.Close()
+	<-errc
 	g.freeHandle()
 
-	// handleMembershipQuery already closed the conn on the leave path.
-	errClose := g.conn.Close()
+	// Answering the Query closed the conn already, here or in a caller's read
+	// that took it. A read or Request that failed because of that is no failure.
 	if errors.Is(errClose, net.ErrClosed) {
-		errClose = nil
+		return nil
 	}
 	if err == nil {
 		err = errClose

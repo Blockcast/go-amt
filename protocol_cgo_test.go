@@ -34,3 +34,20 @@ func TestCGOProtocolJoinBuildersRejectNonIPv4WithoutPanicking(t *testing.T) {
 		})
 	}
 }
+
+func TestCGOProtocolRefusesEmptyMessages(t *testing.T) {
+	p, err := NewCGOProtocol()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	if err := p.Initialize("192.0.2.1", 2268); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.HandleAdvertisement(nil); err == nil {
+		t.Error("an empty Advertisement was accepted")
+	}
+	if _, _, err := p.HandleQuery([]byte{}); err == nil {
+		t.Error("an empty Query was accepted")
+	}
+}

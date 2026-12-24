@@ -30,8 +30,10 @@ func newNativeModeConn(t *testing.T, fr *fakeRelay) *ManagedConn {
 	return mc
 }
 
-// feedRelay sends tunnelled datagrams until stop. Sends are repeated because the
-// relay drops them until the subscription is Active (see waitTunnelReady).
+// feedRelay sends tunnelled datagrams until stop. It waits for a Membership
+// Update, since data arriving before the Query fails the handshake. Sends are
+// repeated because the gateway drops them until the subscription is Active (see
+// waitTunnelReady).
 func feedRelay(fr *fakeRelay, stop <-chan struct{}) {
 	for seq := 0; ; seq++ {
 		select {
@@ -40,7 +42,7 @@ func feedRelay(fr *fakeRelay, stop <-chan struct{}) {
 		case <-time.After(10 * time.Millisecond):
 		}
 		fr.mu.Lock()
-		ready := fr.gateway != nil
+		ready := len(fr.updates) > 0
 		fr.mu.Unlock()
 		if ready {
 			fr.SendData(testHarnessSource, testHarnessGroup, testHarnessPort, testHarnessPort, tunnelPayload(seq))
@@ -78,9 +80,16 @@ func TestMoveToTunnelInPlaceNoGap(t *testing.T) {
 	go collect(mc, &mu, &got, &stopRead)
 	defer stopRead.Store(true)
 
-	stop := make(chan struct{})
-	defer close(stop)
-	go feedRelay(fr, stop)
+	stop, fed := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(fed)
+		feedRelay(fr, stop)
+	}()
+	// SendData reports through t, so the feeder must be gone before the test ends.
+	defer func() {
+		close(stop)
+		<-fed
+	}()
 	time.Sleep(100 * time.Millisecond)
 
 	start := time.Now()

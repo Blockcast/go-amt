@@ -468,7 +468,8 @@ func (mc *MulticastConn) openTunnel() (err error) {
 	mc.pathMu.Lock()
 	if mc.closed {
 		mc.pathMu.Unlock()
-		gw.abortOpen()
+		// Not abortOpen: the handshake is done, so the relay has the join.
+		_ = gw.Close()
 		return net.ErrClosed
 	}
 	mc.amtGw = gw
@@ -624,21 +625,27 @@ func (mc *MulticastConn) ReadBatch(ms []ipv4.Message, flags int) (int, error) {
 	return mc.processAMTBatch(gw, ms, N)
 }
 
-// processAMTBatch dispatches and compacts the messages returned by an AMT
-// socket read. The active portion of ms is [i, N-bad): control and unwanted
-// messages are moved to the tail, while the replacement at i is examined on
-// the next iteration. Keeping this separate from the socket read makes the
-// compaction invariant directly testable without depending on platform-specific
-// ReadBatch batching behavior.
+// processAMTBatch dispatches the messages returned by an AMT socket read, and
+// moves those for the caller to the front of ms in the order they arrived.
+// Keeping this separate from the socket read makes the compaction invariant
+// directly testable without depending on platform-specific ReadBatch batching
+// behavior.
 func (mc *MulticastConn) processAMTBatch(gw *Gateway, ms []ipv4.Message, N int) (int, error) {
-	var i, bad int
+	var kept int
 	var err error
-	// The live portion is [i, N-bad). A dropped message is replaced from the
-	// tail and the same index is examined again; shrinking the loop bound with
-	// bad is what prevents re-dispatching a message that was already at that
-	// tail.
-	for i = 0; i < N-bad; i++ {
-		cur := ms[i]
+	for i := range ms[:N] {
+		cur := &ms[kept]
+		// After a dropped message the later ones move down. They are copied, not
+		// assigned: each slot keeps its own buffers. A caller may still hold those
+		// of one message when it reads into the other slots again.
+		if src := &ms[i]; kept < i {
+			cur.N = 0
+			if src.N > 0 && len(cur.Buffers) > 0 {
+				cur.N = copy(cur.Buffers[0], src.Buffers[0][:src.N])
+			}
+			cur.NN = copy(cur.OOB, src.OOB[:src.NN])
+			cur.Flags, cur.Addr = src.Flags, src.Addr
+		}
 		n := cur.N
 		// Drop a zero-length datagram before dispatch, and read the type from
 		// the bytes actually received rather than from the buffer's stale tail.
@@ -665,10 +672,7 @@ func (mc *MulticastConn) processAMTBatch(gw *Gateway, ms []ipv4.Message, N int) 
 		// The MulticastDataType arm is covered too: [m.DataMsgHdrLen:n] at n == 0
 		// is an invalid slice (low > high) and panics as well. That one predates
 		// this change; the same guard closes it.
-		if n == 0 {
-			bad++
-			ms[i] = ms[N-bad]
-			i--
+		if n == 0 || !gw.fromRelay(cur.Buffers[0][:n], cur.Addr) {
 			continue
 		}
 		amtMessageType := determineAMTmessageType(cur.Buffers[0][:n])
@@ -681,24 +685,15 @@ func (mc *MulticastConn) processAMTBatch(gw *Gateway, ms []ipv4.Message, N int) 
 			// is enough. RelayManager.routeDataToSubscription already drops
 			// these (relay_manager.go:848); this path never did.
 			if n < m.DataMsgHdrLen {
-				bad++
-				ms[i] = ms[N-bad]
-				i--
-				break
+				continue
 			}
 			gw.lastData.Store(time.Now())
 			p := gopacket.NewPacket(cur.Buffers[0][m.DataMsgHdrLen:n], layers.LayerTypeIPv4, gopacket.NoCopy)
 			ipHdr := p.NetworkLayer().(*layers.IPv4)
 			udpHdr, ok := p.TransportLayer().(*layers.UDP)
-			if p.ErrorLayer() != nil {
-				remainLayer := p.ErrorLayer()
-				return i, remainLayer.Error()
-			}
-			if !ok || !ipHdr.DstIP.Equal(mc.GroupAddr.AsSlice()) {
-				bad++
-				ms[i] = ms[N-bad]
-				i--
-				break
+			// Payload is empty for a datagram without data, nil without a whole header.
+			if !ok || udpHdr.Payload == nil || !ipHdr.DstIP.Equal(mc.GroupAddr.AsSlice()) {
+				continue
 			}
 			var srcAddr []byte
 			if n+4 < cap(cur.Buffers[0]) {
@@ -708,10 +703,10 @@ func (mc *MulticastConn) processAMTBatch(gw *Gateway, ms []ipv4.Message, N int) 
 				srcAddr = make([]byte, 4)
 				copy(srcAddr, ipHdr.SrcIP)
 			}
-			stream := p.ApplicationLayer()
-			ms[i].Addr = &net.UDPAddr{IP: srcAddr, Port: int(udpHdr.DstPort)}
-			ms[i].N = len(stream.Payload())
-			ms[i].Buffers[0] = stream.Payload()
+			cur.Addr = &net.UDPAddr{IP: srcAddr, Port: int(udpHdr.DstPort)}
+			cur.N = len(udpHdr.Payload)
+			cur.Buffers[0] = udpHdr.Payload
+			kept++
 		case m.MembershipQueryType:
 			// [:n], not the whole buffer — see the slicing note in Gateway.Open.
 			// The Rust Relay Advertisement decoder matches on EXACT length (12
@@ -721,24 +716,17 @@ func (mc *MulticastConn) processAMTBatch(gw *Gateway, ms []ipv4.Message, N int) 
 			// here too so the "decode what you received" invariant holds
 			// uniformly and nobody has to re-derive which decoders forgive
 			// padding.
-			err = mc.amtGw.handleMembershipQuery(cur.Buffers[0][:n])
-			bad++
-			ms[i] = ms[N-bad]
-			i--
+			if qerr := gw.handleMembershipQuery(cur.Buffers[0][:n]); !rejected(qerr) {
+				err = qerr
+			}
 		case m.RelayAdvertisementType:
-			err = mc.amtGw.handleRelayAdvertisement(cur.Buffers[0][:n])
-			bad++
-			ms[i] = ms[N-bad]
-			i--
-		default:
-			bad++
-			ms[i] = ms[N-bad]
-			i--
-			err = fmt.Errorf("unknown data type: %d", amtMessageType) // TODO: see how to handle
-			break
+			if aerr := gw.handleRelayAdvertisement(cur.Buffers[0][:n]); !rejected(aerr) {
+				err = aerr
+			}
 		}
+		// Any other message is ignored, not a failure (RFC 7450 section 5.2.3.2).
 	}
-	return N - bad, err
+	return kept, err
 }
 
 func (mc *MulticastConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
@@ -791,10 +779,15 @@ func (mc *MulticastConn) ReadFromWithControlMessage(buf []byte) (n int, cm *ipv4
 	}
 	for {
 		n, cm, src, err = gw.conn.ReadFrom(buf)
-		if n == 0 || err != nil {
+		if err != nil || len(buf) == 0 {
 			return
 		}
-		// n >= 1 is guaranteed by the return above, and determineAMTmessageType
+		// An empty datagram is not an AMT message, and returning n == 0 would
+		// report an empty multicast datagram. The batch path drops it too.
+		if n == 0 || !gw.fromRelay(buf[:n], src) {
+			continue
+		}
+		// n >= 1 is guaranteed by the check above, and determineAMTmessageType
 		// reads only index 0, so this slice does NOT change today's
 		// classification — buf[:] and buf[:n] are identical here for every
 		// n >= 1. It is passed anyway so the call site stops depending on that
@@ -812,7 +805,7 @@ func (mc *MulticastConn) ReadFromWithControlMessage(buf []byte) (n int, cm *ipv4
 			n = 0
 		case m.MulticastDataType:
 			// Same received-length invariant as the batch path above. The
-			// n == 0 return at the top of this loop does not cover n == 1:
+			// n == 0 check at the top of this loop does not cover n == 1:
 			// data[m.DataMsgHdrLen:] is then a low > high slice and panics.
 			// Drop the runt and read the next datagram, as the mismatched-group
 			// case below does.
@@ -823,10 +816,10 @@ func (mc *MulticastConn) ReadFromWithControlMessage(buf []byte) (n int, cm *ipv4
 			p := gopacket.NewPacket(data[m.DataMsgHdrLen:], layers.LayerTypeIPv4, gopacket.NoCopy)
 			ipHdr := p.NetworkLayer().(*layers.IPv4)
 			udpHdr, ok := p.TransportLayer().(*layers.UDP)
-			if !ok || !ipHdr.DstIP.Equal(mc.GroupAddr.AsSlice()) {
+			// As in the batch path above.
+			if !ok || udpHdr.Payload == nil || !ipHdr.DstIP.Equal(mc.GroupAddr.AsSlice()) {
 				break
 			}
-			stream := p.ApplicationLayer()
 			var srcAddr []byte
 			if n+4 < cap(data) {
 				copy(data[n:n+4], ipHdr.SrcIP)
@@ -836,11 +829,10 @@ func (mc *MulticastConn) ReadFromWithControlMessage(buf []byte) (n int, cm *ipv4
 				copy(srcAddr, ipHdr.SrcIP)
 			}
 			src = &net.UDPAddr{IP: srcAddr, Port: int(udpHdr.DstPort)}
-			n = copy(buf, stream.Payload())
+			n = copy(buf, udpHdr.Payload)
 			return
-		default:
-			return 0, cm, nil, fmt.Errorf("unknown data type %d", n)
 		}
+		// Any other message is ignored, not a failure (RFC 7450 section 5.2.3.2).
 	}
 }
 
