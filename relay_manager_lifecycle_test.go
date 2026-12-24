@@ -515,6 +515,91 @@ func TestCloseWaitsForAnUpdateBeingSent(t *testing.T) {
 	}
 }
 
+// TestUnsubscribeDuringTheTeardownLeaves: a relay without the G flag gets a leave
+// for each subscription instead of the Teardown. One that is removed meanwhile
+// still needs its leave, or the relay streams on to the old port.
+func TestUnsubscribeDuringTheTeardownLeaves(t *testing.T) {
+	for name, giveUp := range map[string]func(rm *RelayManager){
+		"Close":     func(rm *RelayManager) { _ = rm.Close() },
+		"reconnect": (*RelayManager).reconnectWithBackoff,
+	} {
+		for step, lock := range map[string]func(rm *RelayManager) *sync.Mutex{
+			"before it": func(rm *RelayManager) *sync.Mutex { return &rm.queryMu },
+			"inside it": func(rm *RelayManager) *sync.Mutex { return &rm.joinMu },
+		} {
+			t.Run(name+", "+step, func(t *testing.T) {
+				fr := newFakeRelay(t, withQueryIntervalCode(0x7f))
+				rm := newTestManager(t, fr)
+				rm.reportRetransmitDelay = func() time.Duration { return time.Hour }
+				mustOpen(t, rm)
+				subscribeActive(t, rm, lifecycleKey(0))
+
+				lock(rm).Lock() // stops the Teardown
+				gaveUp := inBackground(func() { giveUp(rm) })
+				waitFor(t, 2*time.Second, func() bool { return rm.State() != RelayStateActive }, "the tunnel to be given up")
+				left := inBackground(func() { _ = rm.Unsubscribe(lifecycleKey(0)) })
+				time.Sleep(50 * time.Millisecond) // let it remove the subscription
+				lock(rm).Unlock()
+				within(t, 2*time.Second, "Unsubscribe", left)
+				within(t, 5*time.Second, name, gaveUp)
+
+				if _, err := fr.WaitForLeaveRecord(time.Second); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+	}
+}
+
+// TestTeardownLeavesWhatWaitsForItsBatch: Unsubscribe sends no leave while a
+// waiting subscription wants the same (S,G). If the tunnel goes before the batch,
+// the relay is still sending that (S,G) to it.
+func TestTeardownLeavesWhatWaitsForItsBatch(t *testing.T) {
+	fr := newFakeRelay(t, withQueryIntervalCode(0x7f))
+	rm := newTestManager(t, fr)
+	rm.reportRetransmitDelay = func() time.Duration { return time.Hour }
+	mustOpen(t, rm)
+	key := lifecycleKey(0)
+	subscribeActive(t, rm, key)
+	rm.joinPending.Store(true) // keep the next one waiting
+	other := key
+	other.Port++
+	if _, err := rm.Subscribe(other, SubscriptionCallbacks{}); err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	if err := rm.Unsubscribe(key); err != nil {
+		t.Fatalf("Unsubscribe: %v", err)
+	}
+
+	_ = rm.Close()
+	if _, err := fr.WaitForLeaveRecord(time.Second); err != nil {
+		t.Error(err)
+	}
+}
+
+// TestNoLeaveFollowsTheTeardown: neither a leave nor the retransmission of an
+// earlier one, which would fail or ask the relay for the tunnel again.
+func TestNoLeaveFollowsTheTeardown(t *testing.T) {
+	fr, rm := newHookedManager(t, &hookTransport{})
+	rm.reportRetransmitDelay = func() time.Duration { return 100 * time.Millisecond }
+	mustOpen(t, rm)
+	subscribeActive(t, rm, lifecycleKey(0))
+	subscribeActive(t, rm, lifecycleKey(1))
+	if err := rm.Unsubscribe(lifecycleKey(0)); err != nil {
+		t.Fatalf("Unsubscribe: %v", err)
+	}
+
+	rm.sendTeardown()
+	fr.waitTeardowns(1)
+	fr.DrainUpdates()
+	if err := rm.Unsubscribe(lifecycleKey(1)); err != nil {
+		t.Errorf("Unsubscribe after the Teardown: %v", err)
+	}
+	if u, err := fr.WaitForUpdate(300 * time.Millisecond); err == nil {
+		t.Errorf("an Update was sent after the Teardown: %x", u)
+	}
+}
+
 // TestCloseClosesWhatIsNotJoinedYet: a subscription waits for its batch, for the
 // whole of a reconnect if one is running. Close must end it too, or a reader of
 // its DataChan waits for ever.

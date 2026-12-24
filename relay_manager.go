@@ -402,6 +402,7 @@ type RelayManager struct {
 	receiveMu       sync.Mutex
 	queryMu         sync.Mutex // keeps a Teardown out of a Query's answer
 	joinMu          sync.Mutex // keeps a Teardown out of a join or leave being sent
+	tunnelUp        bool       // guarded by joinMu: the relay has our Update and no Teardown
 	loopsMu         sync.Mutex
 	loopsCancel     context.CancelFunc
 	loopsWG         sync.WaitGroup
@@ -654,8 +655,7 @@ func (rm *RelayManager) sendTeardown() {
 	defer rm.queryMu.Unlock()
 	rm.joinMu.Lock()
 	defer rm.joinMu.Unlock()
-	// A reconnect whose join failed retries from Querying, where sendJoins sends.
-	rm.state.CompareAndSwap(RelayStateQuerying, RelayStateReconnecting)
+	rm.tunnelUp = false
 	teardown, err := rm.protocol.CreateTeardownMessage()
 	if err == nil {
 		_ = rm.transport.Send(teardown)
@@ -663,10 +663,13 @@ func (rm *RelayManager) sendTeardown() {
 	if !errors.Is(err, ErrTeardownUnsupported) {
 		return
 	}
-	rm.subscriptions.Range(func(key SubscriptionKey, _ *Subscription) bool {
+	leave := func(key SubscriptionKey, _ *Subscription) bool {
 		_, _ = rm.sendLeave(key)
 		return true
-	})
+	}
+	// One that waits for its batch may have kept Unsubscribe from leaving its (S,G).
+	rm.pendingJoins.Range(leave)
+	rm.subscriptions.Range(leave)
 }
 
 // sendLeave sends a leave for key's (S,G) and returns its report.
@@ -796,6 +799,11 @@ func (rm *RelayManager) UnsubscribeHolder(key SubscriptionKey, id uint64) error 
 	// v4-mapped form it subscribed with would miss the stored entry.
 	key = canonicalSubscriptionKey(key)
 
+	// Before the removal, or a Teardown that comes in between loses the leave. No
+	// callback can run under it: they went with the last holder.
+	rm.joinMu.Lock()
+	defer rm.joinMu.Unlock()
+
 	// Another holder of the key keeps reception alive: hand it the delivery
 	// target and send no leave until the last holder closes (BLO-58854, E11).
 	rm.subMu.Lock()
@@ -829,8 +837,7 @@ func (rm *RelayManager) UnsubscribeHolder(key SubscriptionKey, id uint64) error 
 	// A relay keeps the previous membership until it receives a leave report.
 	// Preserve other sources in the same group with a source-specific leave.
 	var leaveErr error
-	rm.joinMu.Lock()
-	if rm.State() == RelayStateActive || rm.State() == RelayStateQuerying {
+	if rm.tunnelUp {
 		if !rm.sourceGroupSubscribed(key) {
 			// Do not swallow this. A leave that is never sent leaves the relay
 			// forwarding the stream for the life of the session while the caller
@@ -843,7 +850,6 @@ func (rm *RelayManager) UnsubscribeHolder(key SubscriptionKey, id uint64) error 
 			}
 		}
 	}
-	rm.joinMu.Unlock()
 
 	// Re-send batched membership update without this subscription
 	rm.scheduleBatchedJoin()
@@ -915,10 +921,7 @@ func (rm *RelayManager) retransmitLeave(key SubscriptionKey, report []byte) {
 		}
 		rm.joinMu.Lock()
 		defer rm.joinMu.Unlock()
-		if state := rm.State(); state != RelayStateActive && state != RelayStateQuerying {
-			return
-		}
-		if rm.sourceGroupSubscribed(key) {
+		if !rm.tunnelUp || rm.sourceGroupSubscribed(key) {
 			return
 		}
 		// Wrapped again rather than resent as-is: a keepalive may have renewed
@@ -1118,6 +1121,9 @@ func (rm *RelayManager) performHandshake() error {
 			if err := rm.sendCurrentState(); err != nil {
 				return err
 			}
+			rm.joinMu.Lock()
+			rm.tunnelUp = true
+			rm.joinMu.Unlock()
 
 			// Clear deadline for normal operation
 			_ = rm.transport.SetReadDeadline(time.Time{})
@@ -1214,7 +1220,7 @@ func (rm *RelayManager) sendBatchedMembershipUpdate() error {
 func (rm *RelayManager) sendJoins() ([]*Subscription, error) {
 	rm.joinMu.Lock()
 	defer rm.joinMu.Unlock()
-	if state := rm.State(); state != RelayStateActive && state != RelayStateQuerying {
+	if !rm.tunnelUp {
 		return nil, errTunnelClosed
 	}
 
