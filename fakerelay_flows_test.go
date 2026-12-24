@@ -366,6 +366,86 @@ func TestQueryAfterTheTeardownIsNotAnswered(t *testing.T) {
 	}
 }
 
+// joinHookTransport runs onJoin before each join it sends.
+type joinHookTransport struct {
+	Transport
+	onJoin func()
+}
+
+func (t *joinHookTransport) Send(b []byte) error {
+	if isJoinRecord(b) {
+		t.onJoin()
+	}
+	return t.Transport.Send(b)
+}
+
+// TestNoJoinFollowsTheTeardown: a join there would ask the relay for the tunnel
+// again. A timer sends the batched join, so a Close can land anywhere in it.
+func TestNoJoinFollowsTheTeardown(t *testing.T) {
+	key := SubscriptionKey{Source: testHarnessSource, Group: testHarnessGroup, Port: testHarnessPort}
+
+	t.Run("Teardown before the send", func(t *testing.T) {
+		fr := newFakeRelay(t, withGatewayAddress(), withQueryIntervalCode(0x7f))
+		rm := newTestManager(t, fr)
+		if err := rm.Open(context.Background()); err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		if _, err := fr.WaitForUpdate(2 * time.Second); err != nil {
+			t.Fatalf("the handshake's Update: %v", err)
+		}
+		// Joining comes after the batch's state check. Close's two steps without
+		// the transport.Close that follows them, which can come too late.
+		if _, err := rm.Subscribe(key, SubscriptionCallbacks{OnStateChange: func(_, state SubscriptionState) {
+			if state == SubscriptionStateJoining {
+				rm.state.Store(RelayStateClosed)
+				rm.sendTeardown()
+			}
+		}}); err != nil {
+			t.Fatalf("Subscribe: %v", err)
+		}
+		fr.waitTeardowns(1)
+		if u, err := fr.WaitForUpdate(200 * time.Millisecond); err == nil {
+			t.Errorf("a join was sent after the Teardown: %x", u)
+		}
+	})
+
+	t.Run("Close during the send", func(t *testing.T) {
+		fr := newFakeRelay(t, withGatewayAddress(), withQueryIntervalCode(0x7f))
+		rm := newTestManager(t, fr)
+		joining, resume := make(chan struct{}), make(chan struct{})
+		sending := sync.OnceFunc(func() { close(joining) })
+		release := sync.OnceFunc(func() { close(resume) })
+		defer release()
+		rm.config.TransportFactory = func(tc TransportConfig) (Transport, error) {
+			inner, err := CreatePlatformTransport(tc)
+			return &joinHookTransport{inner, func() { sending(); <-resume }}, err
+		}
+		if err := rm.Open(context.Background()); err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		if _, err := rm.Subscribe(key, SubscriptionCallbacks{}); err != nil {
+			t.Fatalf("Subscribe: %v", err)
+		}
+		select {
+		case <-joining:
+		case <-time.After(2 * time.Second):
+			t.Fatal("no join was sent")
+		}
+
+		closed := make(chan error, 1)
+		go func() { closed <- rm.Close() }()
+		time.Sleep(100 * time.Millisecond) // let Close reach the Teardown
+		if got, _ := fr.waitTeardowns(0); len(got) != 0 {
+			t.Errorf("a Teardown was sent before the join: %x", got)
+		}
+		release()
+		if err := <-closed; err != nil {
+			t.Errorf("Close: %v", err)
+		}
+		fr.waitTeardowns(1)
+	})
+}
+
 // TestReconnectTearsTheOldTunnelDown: a reconnect joins from a new port, so the
 // tunnel it gives up must be torn down, or a source that was only paused is sent
 // to both.

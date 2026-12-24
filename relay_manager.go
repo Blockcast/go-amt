@@ -390,6 +390,7 @@ type RelayManager struct {
 	handshakeMu     sync.Mutex
 	receiveMu       sync.Mutex
 	queryMu         sync.Mutex // keeps a Teardown out of answerQuery
+	joinMu          sync.Mutex // keeps a Teardown out of sendJoin
 	loopsMu         sync.Mutex
 	loopsCancel     context.CancelFunc
 	loopsWG         sync.WaitGroup
@@ -610,6 +611,8 @@ func (rm *RelayManager) Close() error {
 func (rm *RelayManager) sendTeardown() {
 	rm.queryMu.Lock()
 	defer rm.queryMu.Unlock()
+	rm.joinMu.Lock()
+	defer rm.joinMu.Unlock()
 	teardown, err := rm.protocol.CreateTeardownMessage()
 	if err == nil {
 		_ = rm.transport.Send(teardown)
@@ -1167,13 +1170,8 @@ func (rm *RelayManager) sendBatchedMembershipUpdate() error {
 			return fmt.Errorf("failed to create membership report: %w", err)
 		}
 
-		update, err := rm.protocol.CreateMembershipUpdate(report)
-		if err != nil {
-			return fmt.Errorf("failed to create membership update: %w", err)
-		}
-
-		if err := rm.transport.Send(update); err != nil {
-			return fmt.Errorf("failed to send membership update: %w", err)
+		if err := rm.sendJoin(report); err != nil {
+			return err
 		}
 	}
 
@@ -1185,6 +1183,26 @@ func (rm *RelayManager) sendBatchedMembershipUpdate() error {
 		return true
 	})
 
+	return nil
+}
+
+// sendJoin sends a join report, or drops it when the tunnel has been given up
+// since the batch was collected: after the Teardown it would ask the relay for
+// the tunnel again. The lock does not cover the whole batch, whose
+// OnStateChange callbacks may call Close.
+func (rm *RelayManager) sendJoin(report []byte) error {
+	rm.joinMu.Lock()
+	defer rm.joinMu.Unlock()
+	if state := rm.State(); state != RelayStateActive && state != RelayStateQuerying {
+		return rm.ctx.Err() // nil in a reconnect, which joins on the new tunnel
+	}
+	update, err := rm.protocol.CreateMembershipUpdate(report)
+	if err != nil {
+		return fmt.Errorf("failed to create membership update: %w", err)
+	}
+	if err := rm.transport.Send(update); err != nil {
+		return fmt.Errorf("failed to send membership update: %w", err)
+	}
 	return nil
 }
 
