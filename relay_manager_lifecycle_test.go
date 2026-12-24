@@ -600,6 +600,76 @@ func TestNoLeaveFollowsTheTeardown(t *testing.T) {
 	}
 }
 
+// TestCallbackMaySubscribeDuringClose: Close waits for the read loop and runs
+// callbacks itself, so it must not keep a lock that Subscribe needs.
+func TestCallbackMaySubscribeDuringClose(t *testing.T) {
+	for _, onPacket := range []bool{false, true} {
+		t.Run(fmt.Sprintf("onPacket=%v", onPacket), func(t *testing.T) {
+			fr := newFakeRelay(t, withGatewayAddress(), withQueryIntervalCode(0x7f))
+			rm := NewRelayManager(DefaultRelayManagerConfig(fr.Addr()))
+			mustOpen(t, rm)
+			result := make(chan error, 1)
+			subscribe := func() {
+				_, err := rm.Subscribe(lifecycleKey(1), SubscriptionCallbacks{})
+				result <- err
+			}
+			inPacket, closing := make(chan struct{}), make(chan struct{})
+			sub, err := rm.Subscribe(lifecycleKey(0), SubscriptionCallbacks{
+				OnPacket: func([]byte, net.Addr) error {
+					close(inPacket)
+					<-closing
+					subscribe()
+					return nil
+				},
+				OnStateChange: func(_, s SubscriptionState) {
+					if s == SubscriptionStateClosed && !onPacket {
+						subscribe()
+					}
+				},
+			})
+			if err != nil {
+				t.Fatalf("Subscribe: %v", err)
+			}
+			waitFor(t, 2*time.Second, func() bool { return sub.State() == SubscriptionStateActive }, "the subscription to be Active")
+			if onPacket {
+				fr.SendData(testHarnessSource, lifecycleKey(0).Group, 4321, testHarnessPort, []byte("data"))
+				within(t, 2*time.Second, "the packet", inPacket)
+			}
+
+			closed := inBackground(func() { _ = rm.Close() })
+			waitFor(t, 2*time.Second, func() bool { return sub.State() == SubscriptionStateClosed }, "Close to start")
+			close(closing)
+			within(t, 2*time.Second, "Close", closed)
+			if err := <-result; err == nil {
+				t.Error("Subscribe succeeded on a closed manager")
+			}
+		})
+	}
+}
+
+// TestCloseWaitsForTheTransportToOpen: a socket that a reconnect opens while Close
+// runs must not stay open.
+func TestCloseWaitsForTheTransportToOpen(t *testing.T) {
+	var rm *RelayManager
+	var closed <-chan struct{}
+	var opens atomic.Int32
+	h := &hookTransport{onOpen: func(context.Context) error {
+		if opens.Add(1) == 2 {
+			closed = inBackground(func() { _ = rm.Close() })
+			time.Sleep(100 * time.Millisecond) // let it finish, if it does not wait
+		}
+		return nil
+	}}
+	_, rm = newHookedManager(t, h)
+	mustOpen(t, rm)
+
+	rm.reconnectWithBackoff()
+	within(t, 2*time.Second, "Close", closed)
+	if err := h.SetReadDeadline(time.Time{}); err == nil {
+		t.Error("the reconnect left its new socket open")
+	}
+}
+
 // TestCloseClosesWhatIsNotJoinedYet: a subscription waits for its batch, for the
 // whole of a reconnect if one is running. Close must end it too, or a reader of
 // its DataChan waits for ever.

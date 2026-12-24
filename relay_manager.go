@@ -108,7 +108,9 @@ type DataPacket struct {
 	ECNOK bool
 }
 
-// SubscriptionCallbacks defines callbacks for subscription events
+// SubscriptionCallbacks defines callbacks for subscription events. They may run on
+// the read loop, which RelayManager.Close waits for, so none of them may call Close
+// directly.
 type SubscriptionCallbacks struct {
 	// OnPacket is called when data is received for this subscription
 	OnPacket func(data []byte, src net.Addr) error
@@ -607,9 +609,11 @@ func (rm *RelayManager) Close() error {
 		(*cancel)()
 	}
 
+	// Nothing opens or starts loops once this has been taken. Released before the
+	// rest, which runs callbacks and waits for the read loop's: they may Subscribe.
 	rm.mu.Lock()
-	defer rm.mu.Unlock()
 	rm.stopLoops()
+	rm.mu.Unlock()
 
 	// Send teardown if connected, while the subscriptions it may have to leave
 	// are still listed
