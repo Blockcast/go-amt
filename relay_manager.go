@@ -416,7 +416,6 @@ type RelayManager struct {
 
 	// For batched IGMP
 	joinPending atomic.Bool
-	joinTimer   *time.Timer
 
 	// leavesPending counts the leave retransmissions Unsubscribe scheduled
 	// and has not yet sent or abandoned. leavesIdle is closed whenever it
@@ -1175,7 +1174,7 @@ func earliest(a, b time.Time) time.Time {
 func (rm *RelayManager) scheduleBatchedJoin() {
 	if rm.joinPending.CompareAndSwap(false, true) {
 		// Debounce joins by 50ms to batch multiple subscriptions
-		rm.joinTimer = time.AfterFunc(50*time.Millisecond, func() {
+		time.AfterFunc(50*time.Millisecond, func() {
 			rm.joinPending.Store(false)
 			joining := rm.pendingJoins.Size() > 0
 			_ = rm.sendBatchedMembershipUpdate()
