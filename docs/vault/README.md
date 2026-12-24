@@ -208,7 +208,7 @@ a pass. Read the whole diff first. Then test it on a machine that holds no crede
 look at this one and all others yourself.
 
 **Pull requests.** Fill in the template and paste what you ran. `REVIEW.md` has the rules that a reviewer checks. Files such as
-`CLAUDE.md`, `REVIEW.md` and `CODEOWNERS` need an approval from `ci-policy-reviewers`.
+`CLAUDE.md`, `REVIEW.md` and `CODEOWNERS` need an approval from a maintainer at Blockcast.
 
 ## 5. Deployment
 
