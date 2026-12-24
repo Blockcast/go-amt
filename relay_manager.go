@@ -613,6 +613,8 @@ func (rm *RelayManager) sendTeardown() {
 	defer rm.queryMu.Unlock()
 	rm.joinMu.Lock()
 	defer rm.joinMu.Unlock()
+	// A reconnect whose join failed retries from Querying, where sendJoin sends.
+	rm.state.CompareAndSwap(RelayStateQuerying, RelayStateReconnecting)
 	teardown, err := rm.protocol.CreateTeardownMessage()
 	if err == nil {
 		_ = rm.transport.Send(teardown)

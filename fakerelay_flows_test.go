@@ -384,29 +384,67 @@ func (t *joinHookTransport) Send(b []byte) error {
 func TestNoJoinFollowsTheTeardown(t *testing.T) {
 	key := SubscriptionKey{Source: testHarnessSource, Group: testHarnessGroup, Port: testHarnessPort}
 
-	t.Run("Teardown before the send", func(t *testing.T) {
-		fr := newFakeRelay(t, withGatewayAddress(), withQueryIntervalCode(0x7f))
+	// Close's two steps without the transport.Close that follows them, which can
+	// come too late. A reconnect whose join failed retries from Querying.
+	for _, state := range []RelayState{RelayStateClosed, RelayStateQuerying} {
+		t.Run("Teardown before the send in "+state.String(), func(t *testing.T) {
+			fr := newFakeRelay(t, withGatewayAddress(), withQueryIntervalCode(0x7f))
+			rm := newTestManager(t, fr)
+			if err := rm.Open(context.Background()); err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			if _, err := fr.WaitForUpdate(2 * time.Second); err != nil {
+				t.Fatalf("the handshake's Update: %v", err)
+			}
+			// Joining comes after the batch's state check.
+			if _, err := rm.Subscribe(key, SubscriptionCallbacks{OnStateChange: func(_, s SubscriptionState) {
+				if s == SubscriptionStateJoining {
+					rm.state.Store(state)
+					rm.sendTeardown()
+				}
+			}}); err != nil {
+				t.Fatalf("Subscribe: %v", err)
+			}
+			fr.waitTeardowns(1)
+			if u, err := fr.WaitForUpdate(200 * time.Millisecond); err == nil {
+				t.Errorf("a join was sent after the Teardown: %x", u)
+			}
+		})
+	}
+
+	// The dropped join must not be lost: the reconnect sends it.
+	t.Run("reconnect before the send", func(t *testing.T) {
+		fr := newFakeRelay(t, withGatewayAddress(), withQueryIntervalCode(0x7f),
+			withAdvertisementDelays(0, 200*time.Millisecond))
 		rm := newTestManager(t, fr)
+		rm.reportRetransmitDelay = func() time.Duration { return time.Hour }
 		if err := rm.Open(context.Background()); err != nil {
 			t.Fatalf("Open: %v", err)
 		}
-		if _, err := fr.WaitForUpdate(2 * time.Second); err != nil {
-			t.Fatalf("the handshake's Update: %v", err)
-		}
-		// Joining comes after the batch's state check. Close's two steps without
-		// the transport.Close that follows them, which can come too late.
-		if _, err := rm.Subscribe(key, SubscriptionCallbacks{OnStateChange: func(_, state SubscriptionState) {
-			if state == SubscriptionStateJoining {
-				rm.state.Store(RelayStateClosed)
-				rm.sendTeardown()
+		reconnected := make(chan struct{})
+		if _, err := rm.Subscribe(key, SubscriptionCallbacks{OnStateChange: func(_, s SubscriptionState) {
+			if s == SubscriptionStateJoining {
+				go func() {
+					rm.reconnectWithBackoff()
+					close(reconnected)
+				}()
+				for rm.State() != RelayStateDiscovering {
+					time.Sleep(time.Millisecond)
+				}
 			}
 		}}); err != nil {
 			t.Fatalf("Subscribe: %v", err)
 		}
-		fr.waitTeardowns(1)
-		if u, err := fr.WaitForUpdate(200 * time.Millisecond); err == nil {
-			t.Errorf("a join was sent after the Teardown: %x", u)
+		for {
+			u, err := fr.WaitForUpdate(2 * time.Second)
+			if err != nil {
+				t.Fatalf("no join on the new tunnel: %v", err)
+			}
+			if isJoinRecord(u) {
+				break
+			}
 		}
+		<-reconnected
 	})
 
 	t.Run("Close during the send", func(t *testing.T) {
