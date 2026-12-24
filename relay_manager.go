@@ -389,6 +389,7 @@ type RelayManager struct {
 	mu              sync.RWMutex
 	handshakeMu     sync.Mutex
 	receiveMu       sync.Mutex
+	queryMu         sync.Mutex // keeps a Teardown out of answerQuery
 	loopsMu         sync.Mutex
 	loopsCancel     context.CancelFunc
 	loopsWG         sync.WaitGroup
@@ -607,6 +608,8 @@ func (rm *RelayManager) Close() error {
 // not support Teardown gets a leave for each subscription instead (RFC 7450
 // section 5.2.3.8).
 func (rm *RelayManager) sendTeardown() {
+	rm.queryMu.Lock()
+	defer rm.queryMu.Unlock()
 	teardown, err := rm.protocol.CreateTeardownMessage()
 	if err == nil {
 		_ = rm.transport.Send(teardown)
@@ -1259,16 +1262,7 @@ func (rm *RelayManager) readLoop(ctx context.Context, generation uint64) {
 			rm.routeDataToSubscription(buffer[:n])
 
 		case m.MembershipQueryType:
-			if _, _, err := rm.protocol.HandleQuery(buffer[:n]); err != nil {
-				continue
-			}
-			// Re-send membership update. With nothing subscribed that sends none,
-			// and a Query left unanswered blocks the next Request and the Teardown:
-			// see performHandshake.
-			_ = rm.sendBatchedMembershipUpdate()
-			if rm.protocol.State() == AMTStateQuerying {
-				_ = rm.sendCurrentState()
-			}
+			rm.answerQuery(generation, buffer[:n])
 
 		case m.RelayAdvertisementType:
 			// During active state, advertisement means we need to re-request
@@ -1282,6 +1276,26 @@ func (rm *RelayManager) readLoop(ctx context.Context, generation uint64) {
 			}
 			_ = rm.transport.Send(request)
 		}
+	}
+}
+
+// answerQuery takes a keepalive's Query and re-sends the membership. The Rust
+// library refuses a Teardown between the two, so sendTeardown waits for both;
+// once the loops are stopped for it, a Query is left alone.
+func (rm *RelayManager) answerQuery(generation uint64, query []byte) {
+	rm.queryMu.Lock()
+	defer rm.queryMu.Unlock()
+	if !rm.generationActive(generation) {
+		return
+	}
+	if _, _, err := rm.protocol.HandleQuery(query); err != nil {
+		return
+	}
+	// With nothing subscribed this sends no Update, and a Query left unanswered
+	// blocks the next Request and the Teardown: see performHandshake.
+	_ = rm.sendBatchedMembershipUpdate()
+	if rm.protocol.State() == AMTStateQuerying {
+		_ = rm.sendCurrentState()
 	}
 }
 
