@@ -868,7 +868,7 @@ jobs:
           rc=0
           # Anchored selection; see the prove-it-ran note above `jobs:`.
           go test -v -count=1 -race \
-            -run '^(TestGatewayOpenTimesOutAgainstSilentRelay|TestGatewayOpenZeroTimeoutUsesDefault|TestGatewayOpenLogsTheRelayItIsAttempting|TestGatewayOpenLogsWithoutARelayAddress|TestStopKeepaliveIsObservedByTheKeepaliveGoroutine|TestMulticastConnOpenOntoAClosedConnDoesNotLeakTheNativeSocket|TestMulticastConnCloseDuringOpenDoesNotRaceOnTheNativeConns|TestMulticastConnOpenOntoAClosedConnDoesNotLeakTheNativeSocketV6|TestMulticastConnCloseDuringOpenDoesNotRaceOnTheNativeConnsV6|TestMulticastConnOpenPublishesTheNativeV4Socket|TestMulticastConnOpenPublishesTheNativeV6Socket)$' \
+            -run '^(TestGatewayOpenTimesOutAgainstSilentRelay|TestGatewayOpenZeroTimeoutUsesDefault|TestGatewayOpenLogsTheRelayItIsAttempting|TestGatewayOpenLogsWithoutARelayAddress|TestStopKeepaliveIsObservedByTheKeepaliveGoroutine|TestMulticastConnOpenOntoAClosedConnDoesNotLeakTheNativeSocket|TestMulticastConnCloseDuringOpenDoesNotRaceOnTheNativeConns|TestMulticastConnOpenOntoAClosedConnDoesNotLeakTheNativeSocketV6|TestMulticastConnCloseDuringOpenDoesNotRaceOnTheNativeConnsV6|TestMulticastConnOpenPublishesTheNativeV4Socket|TestMulticastConnOpenPublishesTheNativeV6Socket|TestCloseDuringAnUnansweredRediscoveryEndsTheTunnel|TestRediscoveryEndsTheTunnelAtAReplacedRelay)$' \
             . 2>&1 | tee /tmp/cgo-test.log || rc=$?
           for t in TestGatewayOpenTimesOutAgainstSilentRelay TestGatewayOpenZeroTimeoutUsesDefault \
                    TestGatewayOpenLogsTheRelayItIsAttempting TestGatewayOpenLogsWithoutARelayAddress \
@@ -878,7 +878,9 @@ jobs:
                    TestMulticastConnOpenOntoAClosedConnDoesNotLeakTheNativeSocketV6 \
                    TestMulticastConnCloseDuringOpenDoesNotRaceOnTheNativeConnsV6 \
                    TestMulticastConnOpenPublishesTheNativeV4Socket \
-                   TestMulticastConnOpenPublishesTheNativeV6Socket; do
+                   TestMulticastConnOpenPublishesTheNativeV6Socket \
+                   TestCloseDuringAnUnansweredRediscoveryEndsTheTunnel \
+                   TestRediscoveryEndsTheTunnelAtAReplacedRelay; do
             # Trailing-space anchored; see the prove-it-ran note above `jobs:`.
             grep -qF -- "--- PASS: $t " /tmp/cgo-test.log || {
               echo "::error::$t did not report a PASS line; it was skipped, deselected or failed"
