@@ -102,9 +102,18 @@ type Gateway struct {
 	// (Active to Querying) through send_update (back to Active), so a
 	// keepalive Request can no longer land in between and fail with
 	// InvalidState ("failed to request membership: 2", BLO-47396).
-	handleMu     sync.Mutex
+	handleMu sync.Mutex
+	// owed ends the tunnel the last rediscovery reset, nil once sent. It is
+	// left unused if the same relay takes the tunnel back. Guarded by handleMu.
+	owed         *goodbye
 	responseMac  [6]byte
 	requestNonce uint32
+}
+
+// goodbye is a built Teardown or leave, and the relay that holds the tunnel it ends.
+type goodbye struct {
+	msg []byte
+	to  net.Addr
 }
 
 // dest returns the destination for every message sent after the Relay
@@ -268,7 +277,17 @@ func (g *Gateway) sendMembershipUpdate(membershipQuery m.MembershipQueryMessage)
 
 // sendReport sends igmpReport in an AMT Membership Update message.
 func (g *Gateway) sendReport(igmpReport []byte) error {
-	// Send update using Rust library
+	data, err := g.updateMessage(igmpReport)
+	if err != nil {
+		return err
+	}
+	_, err = g.conn.WriteTo(data, g.cm, g.dest())
+	return err
+}
+
+// updateMessage builds an AMT Membership Update carrying igmpReport.
+func (g *Gateway) updateMessage(igmpReport []byte) ([]byte, error) {
+	// Build the update using Rust library
 	var outMsg C.amt_buffer_t
 	result := C.amt_gateway_send_update(
 		g.handle,
@@ -277,42 +296,90 @@ func (g *Gateway) sendReport(igmpReport []byte) error {
 		&outMsg,
 	)
 	if result != C.AMT_RESULT_OK {
-		return fmt.Errorf("failed to send update: %d", result)
+		return nil, fmt.Errorf("failed to send update: %d", result)
 	}
 	defer C.amt_buffer_free(outMsg)
 
-	data := C.GoBytes(unsafe.Pointer(outMsg.data), C.int(outMsg.len))
-	_, err := g.conn.WriteTo(data, g.cm, g.dest())
-	return err
+	return C.GoBytes(unsafe.Pointer(outMsg.data), C.int(outMsg.len)), nil
 }
 
 // sendMembershipLeave leaves the group at a relay that does not support
 // Teardown (RFC 7450 section 5.2.3.8).
 func (g *Gateway) sendMembershipLeave() error {
-	source, _ := netip.AddrFromSlice(g.SourceAddr.To4())
-	group, _ := netip.AddrFromSlice(g.GroupAddr.To4())
-	igmpReport, err := buildIGMPSourceLeaveReport(source, group, AMTStateQuerying)
+	igmpReport, err := g.createLeaveReport()
 	if err != nil {
-		return fmt.Errorf("failed to create IGMP report: %w", err)
+		return err
 	}
 	return g.sendReport(igmpReport)
 }
 
+// createLeaveReport creates an IGMPv3 report that leaves the group.
+func (g *Gateway) createLeaveReport() ([]byte, error) {
+	source, _ := netip.AddrFromSlice(g.SourceAddr.To4())
+	group, _ := netip.AddrFromSlice(g.GroupAddr.To4())
+	igmpReport, err := buildIGMPSourceLeaveReport(source, group, AMTStateQuerying)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create IGMP report: %w", err)
+	}
+	return igmpReport, nil
+}
+
 // sendTeardown sends AMT Teardown message.
 func (g *Gateway) sendTeardown(membershipQuery m.MembershipQueryMessage) error {
+	data, err := g.teardownMessage()
+	if data == nil {
+		return err
+	}
+	_, err = g.conn.WriteTo(data, g.cm, g.dest())
+	return err
+}
+
+// teardownMessage builds an AMT Teardown, or nil when the relay does not support it.
+func (g *Gateway) teardownMessage() ([]byte, error) {
 	var outMsg C.amt_buffer_t
 	result := C.amt_gateway_send_teardown(g.handle, &outMsg)
 	// The relay's Query lacked the G flag: it does not support Teardown, so there is nothing to send.
 	if result == C.AMT_RESULT_NO_GATEWAY_ADDRESS {
-		return nil
+		return nil, nil
 	}
 	if result != C.AMT_RESULT_OK {
-		return fmt.Errorf("failed to send teardown: %d", result)
+		return nil, fmt.Errorf("failed to send teardown: %d", result)
 	}
 	defer C.amt_buffer_free(outMsg)
 
-	data := C.GoBytes(unsafe.Pointer(outMsg.data), C.int(outMsg.len))
-	_, err := g.conn.WriteTo(data, g.cm, g.dest())
+	return C.GoBytes(unsafe.Pointer(outMsg.data), C.int(outMsg.len)), nil
+}
+
+// saveGoodbye keeps the message that ends the current tunnel: only Active can
+// build it, and a reset discards what it is built from. It is not sent here,
+// because a rediscovery that reaches the same relay reuses the tunnel, and
+// ending it would lose packets on a stream slower than the keepalive interval.
+// The caller holds handleMu.
+func (g *Gateway) saveGoodbye() {
+	if C.amt_gateway_state(g.handle) != C.AMT_STATE_ACTIVE {
+		return // no newer tunnel: whatever is owed still is
+	}
+	msg, err := g.teardownMessage()
+	if msg == nil && err == nil {
+		var report []byte
+		if report, err = g.createLeaveReport(); err == nil {
+			msg, err = g.updateMessage(report)
+		}
+	}
+	if err != nil {
+		slog.Warn("amt: cannot build the message that ends the tunnel", "relay", g.dest(), "error", err)
+		return
+	}
+	g.owed = &goodbye{msg: msg, to: g.dest()}
+}
+
+// sendOwed sends the saved goodbye, if there is one. The caller holds handleMu.
+func (g *Gateway) sendOwed() error {
+	if g.owed == nil {
+		return nil
+	}
+	_, err := g.conn.WriteTo(g.owed.msg, g.cm, g.owed.to)
+	g.owed = nil
 	return err
 }
 
@@ -586,6 +653,7 @@ func (g *Gateway) startKeepalive(relay string) {
 				}
 				// Reset and rediscover
 				g.handleMu.Lock()
+				g.saveGoodbye()
 				C.amt_gateway_reset(g.handle)
 				loopErr = g.sendDiscovery()
 				g.handleMu.Unlock()
@@ -685,6 +753,13 @@ func (g *Gateway) handleRelayAdvertisement(data []byte) error {
 	// cannot steer us at an attacker's relay.
 	g.adoptAdvertisedRelay(data)
 
+	// Another relay answered a rediscovery: the one it replaces is still sending.
+	if g.owed != nil && g.owed.to.String() != g.dest().String() {
+		if err := g.sendOwed(); err != nil {
+			slog.Warn("amt: could not end the tunnel at the previous relay", "error", err)
+		}
+	}
+
 	// Send request after advertisement
 	return g.sendRequest()
 }
@@ -774,6 +849,9 @@ func (g *Gateway) Close() error {
 	// Join the keepalive before this goroutine and the one below start calling
 	// into the handle alongside it.
 	g.stopKeepalive()
+	if closed, err := g.closeIfNotActive(); closed {
+		return err
+	}
 	buffer := make([]byte, g.MTU)
 	errc := make(chan error, 1)
 
@@ -831,6 +909,30 @@ func (g *Gateway) Close() error {
 		err = errClose
 	}
 	return err
+}
+
+// closeIfNotActive closes a gateway that a rediscovery reset. It cannot ask for
+// the Query a new goodbye is built from, so the saved one is all there is to send.
+func (g *Gateway) closeIfNotActive() (closed bool, err error) {
+	g.handleMu.Lock()
+	active := C.amt_gateway_state(g.handle) == C.AMT_STATE_ACTIVE
+	if !active {
+		err = g.sendOwed()
+	}
+	g.handleMu.Unlock() // freeHandle takes it
+	if active {
+		return false, nil
+	}
+	errClose := g.conn.Close()
+	g.freeHandle()
+	// A second Close, or a caller's read took the Query and closed the conn.
+	if errors.Is(errClose, net.ErrClosed) {
+		return true, nil
+	}
+	if err == nil {
+		err = errClose
+	}
+	return true, err
 }
 
 // determineAMTmessageType extracts AMT message type from data.

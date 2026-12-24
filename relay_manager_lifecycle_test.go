@@ -792,3 +792,146 @@ func TestSubscriptionChangesInsideABatch(t *testing.T) {
 		waitFor(t, 2*time.Second, func() bool { return rm.subscriptions.Size() == n }, "every subscription to be joined")
 	})
 }
+
+// failReconnect runs a reconnect that gives up, which only an ended Open context
+// makes it do.
+func failReconnect(rm *RelayManager) {
+	rm.state.Store(RelayStateActive)
+	rm.reconnectWithBackoff()
+}
+
+// cancelledManager is a manager whose Open context has ended, with no tunnel.
+func cancelledManager() *RelayManager {
+	rm := NewRelayManager(DefaultRelayManagerConfig(net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: m.DefaultPort}))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	rm.ctx = ctx
+	rm.state.Store(RelayStateActive)
+	return rm
+}
+
+// TestFailedReconnectSurvivesTheLastUnsubscribe: the last holder may go while the
+// failure is being reported.
+func TestFailedReconnectSurvivesTheLastUnsubscribe(t *testing.T) {
+	rm := cancelledManager()
+	rm.joinPending.Store(true) // no batch timer: it is moved by hand
+	sub, err := rm.Subscribe(lifecycleKey(0), SubscriptionCallbacks{})
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	rm.pendingJoins.Delete(sub.Key()) // joined, as far as the reconnect can tell
+	rm.subscriptions.Store(sub.Key(), sub)
+	callbacks := SubscriptionCallbacks{OnError: func(error) {}}
+	var stop atomic.Bool
+	churned := inBackground(func() {
+		for !stop.Load() {
+			sub.addHolder(callbacks)
+			for sub.dropHolder(0) {
+			}
+		}
+	})
+	for range 20_000 {
+		failReconnect(rm)
+	}
+	stop.Store(true)
+	<-churned
+}
+
+// TestFailedReconnectEndsEverySubscription: one that waits for its batch is told
+// too, and a reader of either DataChan is released.
+func TestFailedReconnectEndsEverySubscription(t *testing.T) {
+	_, rm := newHookedManager(t, &hookTransport{})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := rm.Open(ctx); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	var told [2]atomic.Int32
+	subscribe := func(i int) *Subscription {
+		sub, err := rm.Subscribe(lifecycleKey(i), SubscriptionCallbacks{OnError: func(err error) {
+			if errors.Is(err, context.Canceled) {
+				told[i].Add(1)
+			}
+		}})
+		if err != nil {
+			t.Fatalf("Subscribe: %v", err)
+		}
+		return sub
+	}
+	joined := subscribe(0)
+	for deadline := time.Now().Add(2 * time.Second); joined.State() != SubscriptionStateActive; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("state = %v, want Active", joined.State())
+		}
+	}
+	rm.joinPending.Store(true) // keep the second one pending
+	waiting := subscribe(1)
+
+	cancel()
+	rm.reconnectWithBackoff()
+
+	for i, sub := range []*Subscription{joined, waiting} {
+		if n := told[i].Load(); n != 1 {
+			t.Errorf("subscription %d: OnError ran %d times, want 1", i, n)
+		}
+		if state := sub.State(); state != SubscriptionStateError {
+			t.Errorf("subscription %d: state = %v, want Error", i, state)
+		}
+		within(t, time.Second, "reading DataChan", inBackground(func() { <-sub.DataChan() }))
+	}
+}
+
+// TestSubscribeDuringAFailedReconnectIsNotStranded: a Subscribe the failure
+// overtakes either fails or is told with the rest.
+func TestSubscribeDuringAFailedReconnectIsNotStranded(t *testing.T) {
+	rm := cancelledManager()
+	// Waits on mu rather than sleeping, which a loaded host would outlast.
+	waitFor := func(what string, done func() bool) {
+		for deadline := time.Now().Add(2 * time.Second); !done(); time.Sleep(time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("%s never got there", what)
+			}
+		}
+	}
+
+	rm.subMu.Lock() // stops Subscribe behind its state check
+	var sub *Subscription
+	var err error
+	subscribed := inBackground(func() { sub, err = rm.Subscribe(lifecycleKey(0), SubscriptionCallbacks{}) })
+	waitFor("Subscribe", func() bool {
+		if !rm.mu.TryLock() {
+			return true
+		}
+		rm.mu.Unlock()
+		return false
+	})
+	failed := inBackground(rm.reconnectWithBackoff)
+	waitFor("the reconnect", func() bool {
+		// A pending Lock refuses readers.
+		if rm.State() == RelayStateError || !rm.mu.TryRLock() {
+			return true
+		}
+		rm.mu.RUnlock()
+		return false
+	})
+	// Listing before that Subscribe stores would leave it behind for good.
+	if state := rm.State(); state == RelayStateError {
+		t.Errorf("failed while a Subscribe was past its state check")
+	}
+	rm.subMu.Unlock()
+	within(t, 2*time.Second, "Subscribe", subscribed)
+	within(t, 2*time.Second, "reconnect", failed)
+
+	if err == nil && sub.State() != SubscriptionStateError {
+		t.Errorf("subscribed to a failed manager, state %v", sub.State())
+	}
+}
+
+// TestSubscribeBeforeOpenFails: there is no context to subscribe under yet.
+func TestSubscribeBeforeOpenFails(t *testing.T) {
+	rm := NewRelayManager(DefaultRelayManagerConfig(net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: m.DefaultPort}))
+	if _, err := rm.Subscribe(lifecycleKey(0), SubscriptionCallbacks{}); err == nil {
+		t.Fatal("Subscribe on a manager that was never opened succeeded")
+	}
+}

@@ -359,3 +359,139 @@ func TestCloseDuringTheHandshakeTearsTheTunnelDown(t *testing.T) {
 		t.Errorf("Teardowns = %x\nwant one of %x", got, spec)
 	}
 }
+
+func openTestGateway(t *testing.T, fr *fakeRelay) *Gateway {
+	t.Helper()
+	addr := fr.Addr()
+	gw := &Gateway{
+		RelayAddr:  &addr,
+		GroupAddr:  net.ParseIP("232.0.0.1"),
+		SourceAddr: net.ParseIP("192.0.2.1"),
+		MTU:        1500,
+		Timeout:    5 * time.Second,
+	}
+	if err := gw.Open(); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	return gw
+}
+
+// A silent tunnel is rediscovered, which resets the state a Teardown is built
+// from. Closing before the rediscovery finishes must still end the tunnel.
+func TestCloseDuringAnUnansweredRediscoveryEndsTheTunnel(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts []fakeRelayOption
+	}{
+		{"Teardown", []fakeRelayOption{withGatewayAddress()}},
+		{"leave without Teardown support", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// QQIC 0x01: a 100ms keepalive. Nothing reads the socket, so the
+			// rediscovery is never answered.
+			fr := newFakeRelay(t, append(tc.opts, withQueryIntervalCode(0x01))...)
+			gw := openTestGateway(t, fr)
+			if _, err := fr.WaitForUpdate(2 * time.Second); err != nil {
+				t.Fatalf("Open's join Update never reached the relay: %v", err)
+			}
+			// Two rediscoveries: the second must not lose what the first saved.
+			waitFor(t, 2*time.Second, func() bool { return fr.discoveries.Load() >= 3 }, "two rediscoveries")
+			// Nothing that ends the tunnel may be sent before Close: the relay
+			// has had Open's join Update and nothing since.
+			fr.mu.Lock()
+			updates := len(fr.updates)
+			fr.mu.Unlock()
+			if got, _ := fr.waitTeardowns(0); len(got) != 0 || updates != 1 {
+				t.Fatalf("before Close: Teardowns = %x, %d Updates; want none and the join", got, updates)
+			}
+
+			if err := gw.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			if tc.opts != nil {
+				if got, spec := fr.waitTeardowns(1); len(got) != 1 || !bytes.Equal(got[0], spec) {
+					t.Errorf("Teardowns = %x\nwant one of %x", got, spec)
+				}
+			} else {
+				u, err := fr.WaitForUpdate(2 * time.Second)
+				if err != nil {
+					t.Fatalf("Close sent no leave: %v", err)
+				}
+				if rt, _, _ := firstRecord(u); rt != m.IGMPv3BlockOldSources {
+					t.Errorf("Close sent record type %d, want BLOCK_OLD_SOURCES", rt)
+				}
+			}
+			if err := gw.Close(); err != nil {
+				t.Errorf("second Close: %v", err)
+			}
+		})
+	}
+}
+
+// The relay that answers a rediscovery may be another one, as an anycast
+// address allows: the first is then told at once. The same relay keeps its
+// tunnel until Close.
+func TestRediscoveryEndsTheTunnelAtAReplacedRelay(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		moved bool
+	}{
+		{"another relay", true},
+		{"same relay", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// QQIC 0x05: a 500ms keepalive.
+			first := newFakeRelay(t, withGatewayAddress(), withQueryIntervalCode(0x05))
+			next := first
+			if tc.moved {
+				// The advertisement carries no port, so the second relay
+				// shares the first one's on another loopback address.
+				next = newFakeRelay(t, withGatewayAddress(), func(fr *fakeRelay) {
+					fr.listenAddr = &net.UDPAddr{IP: net.IPv4(127, 0, 0, 2), Port: first.Addr().Port}
+				})
+			}
+			gw := openTestGateway(t, first)
+			if tc.moved {
+				first.advertise(net.IPv4(127, 0, 0, 2))
+			}
+			requests := next.requests.Load()
+			// Taken now: a Request after the rediscovery changes what it is.
+			_, spec := first.waitTeardowns(0)
+
+			// The next datagram is the answer to the rediscovery.
+			if err := gw.conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+				t.Fatalf("SetReadDeadline: %v", err)
+			}
+			buf := make([]byte, gw.MTU)
+			n, _, _, err := gw.conn.ReadFrom(buf)
+			if err != nil || determineAMTmessageType(buf[:n]) != m.RelayAdvertisementType {
+				t.Fatalf("read %x, %v; want a Relay Advertisement", buf[:n], err)
+			}
+			if err := gw.handleRelayAdvertisement(buf[:n]); err != nil {
+				t.Fatalf("handleRelayAdvertisement: %v", err)
+			}
+			// A Teardown would have been sent before this Request.
+			waitFor(t, 2*time.Second, func() bool { return next.requests.Load() > requests }, "the Request")
+			want := 0
+			if tc.moved {
+				want = 1
+				first.waitTeardowns(want)
+			}
+			if got, _ := first.waitTeardowns(0); len(got) != want {
+				t.Fatalf("%d Teardowns before Close, want %d", len(got), want)
+			}
+
+			if err := gw.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			if got, _ := first.waitTeardowns(1); len(got) != 1 || !bytes.Equal(got[0], spec) {
+				t.Errorf("Teardowns = %x\nwant one of %x", got, spec)
+			}
+			if tc.moved {
+				if got, _ := next.waitTeardowns(0); len(got) != 0 {
+					t.Errorf("the second relay, which holds no tunnel yet, got Teardowns %x", got)
+				}
+			}
+		})
+	}
+}
