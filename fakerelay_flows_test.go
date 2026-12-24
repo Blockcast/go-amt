@@ -249,6 +249,23 @@ func TestCloseLeavesAtARelayWithoutTeardownSupport(t *testing.T) {
 	})
 }
 
+// TestReconnectLeavesAtARelayWithoutTeardownSupport: a reconnect gives up the old
+// port's tunnel, so it leaves there too.
+func TestReconnectLeavesAtARelayWithoutTeardownSupport(t *testing.T) {
+	fr := newFakeRelay(t)
+	rm := newTestManager(t, fr)
+	if err := rm.Open(context.Background()); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	subscribeActive(t, rm, SubscriptionKey{Source: testHarnessSource, Group: testHarnessGroup, Port: testHarnessPort})
+
+	rm.reconnectWithBackoff()
+
+	if rt, err := fr.WaitForLeaveRecord(2 * time.Second); err != nil || rt != m.IGMPv3BlockOldSources {
+		t.Errorf("leave record = %d, %v, want BLOCK_OLD_SOURCES", rt, err)
+	}
+}
+
 // TestKeepaliveQueryWithNothingSubscribedIsAnswered: an unanswered Query parks
 // the Rust gateway in Querying, where it refuses the next Request and the
 // Teardown.

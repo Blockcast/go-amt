@@ -162,6 +162,37 @@ func TestCloseResendsALostRequest(t *testing.T) {
 	}
 }
 
+// A caller blocked in a read takes the Query that Close asked for, and tears the
+// tunnel down with it. Close must not report the socket that closed as a failure.
+func TestCloseSucceedsWhenAReaderTakesTheQuery(t *testing.T) {
+	fr := newFakeRelay(t, withGatewayAddress())
+	mc := &MulticastConn{
+		SrcAddr:   netip.MustParseAddr("192.0.2.1"),
+		GroupAddr: netip.MustParseAddr("232.0.0.1"),
+		GroupPort: 5005,
+		IFace:     &net.Interface{Name: "gonotexist0", MTU: 1500},
+		RelayAddr: fr.Addr(),
+		Mode:      AMTModeTunnel,
+	}
+	if err := mc.Open(); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	read := make(chan error, 1)
+	go func() {
+		_, _, err := mc.ReadFrom(make([]byte, 1500))
+		read <- err
+	}()
+	time.Sleep(100 * time.Millisecond) // let the read block
+
+	if err := mc.Close(); err != nil {
+		t.Errorf("Close: %v", err)
+	}
+	if err := <-read; !errors.Is(err, net.ErrClosed) {
+		t.Errorf("ReadFrom = %v, want net.ErrClosed", err)
+	}
+	fr.waitTeardowns(1)
+}
+
 // Close must read the G flag linux-amt sets (0x01) and leave with a Teardown;
 // reading it as absent, it closed the socket and the relay streamed on to it.
 func TestCloseTearsTheTunnelDownAtARelayWithTheGatewayFlag(t *testing.T) {

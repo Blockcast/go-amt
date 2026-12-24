@@ -809,7 +809,8 @@ func (g *Gateway) Close() error {
 	if errors.Is(errClose, net.ErrClosed) {
 		errClose = nil
 	}
-	if err == nil {
+	// A caller blocked in a read may have taken the Query, and closed the conn under the read above.
+	if err == nil || errors.Is(err, net.ErrClosed) {
 		err = errClose
 	}
 	return err
