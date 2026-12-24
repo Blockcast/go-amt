@@ -1060,6 +1060,7 @@ func TestCallerEndsTheBackoffSleep(t *testing.T) {
 	}()
 	// The caller's wake starts one more attempt, so it is waiting by then.
 	waitFor(t, 2*time.Second, func() bool { return rm.reconnectCount.Load() > attempts }, "the waiting caller")
+	down.Store(false) // a replacement could be dialled
 	if err := CloseRelayManager(fr.Addr()); err != nil {
 		t.Logf("CloseRelayManager: %v", err)
 	}
