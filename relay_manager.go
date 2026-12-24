@@ -600,7 +600,9 @@ func (rm *RelayManager) openRelay(relayAddr net.UDPAddr) error {
 	return nil
 }
 
-// Close shuts down the relay manager
+// Close shuts down the relay manager. While another Close runs, a second one,
+// also one from a callback that the first one calls, may return before the first
+// has finished its callbacks.
 func (rm *RelayManager) Close() error {
 	// Before mu, which is locked while the transport opens and during the first
 	// handshake: ctx ends both.
