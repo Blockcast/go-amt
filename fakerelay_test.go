@@ -83,6 +83,8 @@ type fakeRelay struct {
 	// gFlag sets the G flag of the Membership Query and appends the gateway's
 	// endpoint, as a relay that supports Teardown does; see withGatewayAddress.
 	gFlag bool
+	// rebinds changes the port and MAC from the second Query on; see withRebinding.
+	rebinds bool
 	// teardowns is every Teardown that arrived, and gatewayFields the 18 bytes
 	// of the last Query's gateway endpoint. Guarded by mu.
 	teardowns     [][]byte
@@ -136,6 +138,12 @@ func withIPv6() fakeRelayOption {
 // withGatewayAddress makes the relay support Teardown (RFC 7450 section 5.1.4.5).
 func withGatewayAddress() fakeRelayOption {
 	return func(fr *fakeRelay) { fr.gFlag = true }
+}
+
+// withRebinding makes every Query after the first report another gateway port,
+// under another MAC, as after a NAT rebinding.
+func withRebinding() fakeRelayOption {
+	return func(fr *fakeRelay) { fr.rebinds = true }
 }
 
 // withLostDiscoveries makes the relay ignore the first n Relay Discoveries.
@@ -376,11 +384,16 @@ func (fr *fakeRelay) handleRequest(msg []byte, addr *net.UDPAddr) {
 	// client-side effect of the Query -- e.g. that it refreshed lastAnyMessage
 	// -- is relying on the send that follows, which over loopback UDP is
 	// effectively immediate but is not what the count itself proves.
-	fr.queried.Add(1)
+	nth := fr.queried.Add(1)
 	query := fr.buildQuery(nonce)
 	if fr.gFlag {
 		query[1] |= 0x01
-		query = binary.BigEndian.AppendUint16(query, uint16(addr.Port))
+		port := uint16(addr.Port)
+		if fr.rebinds && nth > 1 {
+			port++
+			query[2] ^= 0xff // the MAC covers the endpoint
+		}
+		query = binary.BigEndian.AppendUint16(query, port)
 		// An IPv4 address goes in the IPv4-compatible form, ::a.b.c.d (section 5.1.4.9.2).
 		if ip4 := addr.IP.To4(); ip4 != nil {
 			query = append(append(query, make([]byte, 12)...), ip4...)

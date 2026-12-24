@@ -183,6 +183,43 @@ func TestCreateTeardownMessage(t *testing.T) {
 	}
 }
 
+// A Query reporting a new gateway endpoint owes a Teardown for the old one,
+// ahead of the Update (RFC 7450 section 5.2.3.7.1).
+func TestWASMQueryReportingANewEndpointTearsTheOldTunnelDown(t *testing.T) {
+	var sent [][]byte
+	send := js.FuncOf(func(_ js.Value, args []js.Value) any {
+		b := make([]byte, args[1].Get("length").Int())
+		js.CopyBytesToGo(b, args[1])
+		sent = append(sent, b)
+		return len(b)
+	})
+	defer send.Release()
+	js.Global().Set("_goUDPSend", send)
+	defer js.Global().Delete("_goUDPSend")
+
+	gw := NewGatewayWASM(NewChromeUDPConn(), &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: m.DefaultPort},
+		net.ParseIP("192.0.2.2"), net.ParseIP("232.1.2.3"))
+	nonce := []byte{10, 11, 12, 13}
+	old := append(append([]byte{1, 2, 3, 4, 5, 6}, nonce...), append([]byte{0xc3, 0x50}, net.ParseIP("2001:db8::7")...)...)
+	moved := append(append([]byte{6, 5, 4, 3, 2, 1}, nonce...), append([]byte{0xc3, 0x51}, net.ParseIP("2001:db8::7")...)...)
+	for i, tc := range []struct {
+		fields   []byte
+		teardown bool
+	}{{old, false}, {moved, true}, {moved, false}} {
+		sent = nil
+		if err := gw.handleMembershipQuery(append([]byte{0x04, 0x01}, tc.fields...)); err != nil {
+			t.Fatalf("Query %d: %v", i, err)
+		}
+		if tc.teardown {
+			if want := append([]byte{0x07, 0x00}, old...); len(sent) != 2 || !bytes.Equal(sent[0], want) {
+				t.Fatalf("Query %d sent %x\nwant the Teardown %x, then the Update", i, sent, want)
+			}
+		} else if len(sent) != 1 || sent[0][0] != byte(m.MembershipUpdateType) {
+			t.Fatalf("Query %d sent %x, want only the Update", i, sent)
+		}
+	}
+}
+
 // The Teardown echoes the 18 bytes of the latest Query's gateway endpoint. When
 // that Query has no G flag there is no Teardown, whatever an earlier one
 // carried, and Close leaves the group instead.

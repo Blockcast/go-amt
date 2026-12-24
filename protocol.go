@@ -87,6 +87,15 @@ type SourceSpecificLeaveReporter interface {
 	CreateIGMPSourceLeaveReport(source, group netip.Addr) ([]byte, error)
 }
 
+// RebindTeardownReporter builds the Teardown RFC 7450 section 5.2.3.7.1
+// requires when the relay reports a new gateway endpoint.
+type RebindTeardownReporter interface {
+	// CreateRebindTeardownMessage returns the Teardown for the old endpoint,
+	// or nil when none is owed. Call it after HandleQuery and before the
+	// CreateMembershipUpdate that answers the Query.
+	CreateRebindTeardownMessage() ([]byte, error)
+}
+
 // AMTState represents the AMT gateway state machine states
 type AMTState int
 

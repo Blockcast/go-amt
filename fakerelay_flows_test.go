@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -549,6 +550,105 @@ func TestReconnectTearsTheOldTunnelDown(t *testing.T) {
 	}
 	if bytes.Equal(old, current) {
 		t.Error("the reconnect kept the old tunnel's endpoint and nonce")
+	}
+}
+
+// TestKeepaliveQueryReportingANewEndpointTearsTheOldTunnelDown: the relay still
+// sends to the old endpoint, so one Teardown naming it goes out ahead of the
+// Update (RFC 7450 section 5.2.3.7.1), and none while the endpoint stays put.
+func TestKeepaliveQueryReportingANewEndpointTearsTheOldTunnelDown(t *testing.T) {
+	for name, opts := range map[string][]fakeRelayOption{"ipv4": nil, "ipv6": {withIPv6()}} {
+		t.Run(name, func(t *testing.T) {
+			fr := newFakeRelay(t, append(opts, withGatewayAddress(), withRebinding(), withQueryIntervalCode(0x7f))...)
+			rm := newTestManager(t, fr)
+			if err := rm.Open(context.Background()); err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			if _, err := fr.WaitForUpdate(2 * time.Second); err != nil {
+				t.Fatalf("the handshake's Update: %v", err)
+			}
+			_, first := fr.waitTeardowns(0)
+
+			for i := range 2 {
+				request, err := rm.createRequest()
+				if err == nil {
+					err = rm.transport.Send(request)
+				}
+				if err != nil {
+					t.Fatalf("keepalive Request: %v", err)
+				}
+				if _, err := fr.WaitForUpdate(2 * time.Second); err != nil {
+					t.Fatalf("keepalive %d's Update: %v", i, err)
+				}
+				// No waiting: a Teardown sent ahead of the Update is already here.
+				if got, _ := fr.waitTeardowns(0); len(got) != 1 || !bytes.Equal(got[0], first) {
+					t.Fatalf("after keepalive %d, Teardowns = %x\nwant one of %x", i, got, first)
+				}
+			}
+		})
+	}
+}
+
+// queryHookProtocol runs after once HandleQuery has returned.
+type queryHookProtocol struct {
+	AMTProtocol
+	RebindTeardownReporter
+	after func()
+}
+
+func (p queryHookProtocol) HandleQuery(data []byte) ([]byte, time.Duration, error) {
+	igmp, interval, err := p.AMTProtocol.HandleQuery(data)
+	p.after()
+	return igmp, interval, err
+}
+
+// TestLeaveDuringAQueryKeepsTheRebindTeardown: the Rust library names the tunnel
+// of the last Update built, so a leave built before the Teardown is asked for
+// would answer the new Query and lose it.
+func TestLeaveDuringAQueryKeepsTheRebindTeardown(t *testing.T) {
+	typ := ProtocolTypePureGo
+	if IsCGOAvailable() {
+		typ = ProtocolTypeCGO
+	}
+	factory := protocolRegistry[typ]
+	t.Cleanup(func() { protocolRegistry[typ] = factory })
+	var after atomic.Pointer[func()]
+	RegisterProtocol(typ, func() (AMTProtocol, error) {
+		p, err := factory()
+		if err != nil {
+			return nil, err
+		}
+		return queryHookProtocol{p, p.(RebindTeardownReporter), func() {
+			if f := after.Swap(nil); f != nil {
+				(*f)()
+			}
+		}}, nil
+	})
+
+	fr := newFakeRelay(t, withGatewayAddress(), withRebinding(), withQueryIntervalCode(0x7f))
+	rm := newTestManager(t, fr)
+	if err := rm.Open(context.Background()); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	key := SubscriptionKey{Source: testHarnessSource, Group: testHarnessGroup, Port: testHarnessPort}
+	subscribeActive(t, rm, key)
+
+	left := make(chan error, 1)
+	leave := func() {
+		go func() { left <- rm.Unsubscribe(key) }()
+		time.Sleep(100 * time.Millisecond) // let it build its Update, were it not held off
+	}
+	after.Store(&leave)
+	request, err := rm.createRequest()
+	if err == nil {
+		err = rm.transport.Send(request)
+	}
+	if err != nil {
+		t.Fatalf("keepalive Request: %v", err)
+	}
+	fr.waitTeardowns(1)
+	if err := <-left; err != nil {
+		t.Errorf("Unsubscribe: %v", err)
 	}
 }
 
