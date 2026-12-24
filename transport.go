@@ -12,7 +12,9 @@ import (
 // Transport abstracts the underlying network transport for AMT relay communication.
 // UDPTransport is the primary implementation for all platforms.
 type Transport interface {
-	// Open initializes the transport connection
+	// Open initializes the transport connection. It must return once ctx is done:
+	// RelayManager calls it under a lock that Subscribe and Close wait for, and
+	// Close cancels ctx first.
 	Open(ctx context.Context) error
 
 	// Close shuts down the transport

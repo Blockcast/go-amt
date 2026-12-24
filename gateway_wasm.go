@@ -5,6 +5,7 @@ package amt
 import (
 	"crypto/rand"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
 	"time"
@@ -116,6 +117,9 @@ func (g *GatewayWASM) SendTeardown() error {
 	if g.requestNonce == nil || g.responseMac == nil {
 		return fmt.Errorf("cannot send teardown without prior Query")
 	}
+	if g.gatewayIP == nil {
+		return ErrTeardownUnsupported
+	}
 
 	msg := createTeardownMessage(g.requestNonce, g.responseMac, g.gatewayIP, g.gatewayPort)
 	data, err := msg.Body.MarshalBinary()
@@ -199,12 +203,10 @@ func (g *GatewayWASM) handleMembershipQuery(data []byte) error {
 	g.responseMac = membershipQuery.ResponseMAC[:]
 	g.requestNonce = membershipQuery.Nonce[:]
 
-	// Save gateway address if provided (for teardown)
-	if membershipQuery.HasGatewayAddress {
-		g.gatewayPort = membershipQuery.GatewayPortNumber
-		// Gateway IP is in last 16 bytes, extract IPv4 from last 4 bytes
-		g.gatewayIP = net.IP(membershipQuery.GatewayIPAddress[12:16])
-	}
+	// Save this Query's gateway address for a Teardown: the 16 bytes as sent, which the
+	// relay's MAC covers, or nil when it has no G flag.
+	g.gatewayPort = membershipQuery.GatewayPortNumber
+	g.gatewayIP = membershipQuery.GatewayIPAddress
 
 	// Extract IGMP query interval if present
 	if len(membershipQuery.EncapsulatedQuery) > 0 && membershipQuery.EncapsulatedQuery[0]>>4 == 4 {
@@ -272,9 +274,12 @@ func (g *GatewayWASM) decapsulateMulticastData(data []byte) (payload []byte, sou
 func (g *GatewayWASM) Close() error {
 	g.leave = true
 
-	// Send teardown if we have the necessary state
+	// Send teardown if we have the necessary state, or a leave to a relay that does not
+	// support Teardown (RFC 7450 section 5.2.3.8). Best effort.
 	if g.requestNonce != nil && g.responseMac != nil {
-		_ = g.SendTeardown() // Best effort
+		if errors.Is(g.SendTeardown(), ErrTeardownUnsupported) {
+			_ = g.SendMembershipUpdate(false)
+		}
 	}
 
 	return g.conn.Close()
@@ -316,10 +321,14 @@ func createMembershipUpdate(groupIP, sourceIP net.IP, join bool, nonce, mac []by
 			src := sourceIP.To4()
 			sources = [][4]byte{{src[0], src[1], src[2], src[3]}}
 		}
-	} else {
-		// Leave: CHANGE_TO_INCLUDE_MODE with empty sources
+	} else if sourceIP.IsUnspecified() {
+		// ASM leave: CHANGE_TO_INCLUDE_MODE with empty sources
 		recordType = m.IGMPv3ChangeToIncludeMode
 		sources = [][4]byte{}
+	} else {
+		// SSM leave: BLOCK_OLD_SOURCES with source; a relay that keys on (S,G) discards a record with none
+		recordType = m.IGMPv3BlockOldSources
+		sources = [][4]byte{[4]byte(sourceIP.To4())}
 	}
 
 	groupRecord := m.IGMPv3GroupRecord{
@@ -368,11 +377,6 @@ func createMembershipUpdate(groupIP, sourceIP net.IP, join bool, nonce, mac []by
 }
 
 func createTeardownMessage(nonce, mac []byte, gatewayIP net.IP, gatewayPort uint16) m.Message {
-	var ipv6 = make([]byte, 16)
-	if len(gatewayIP) >= 4 {
-		copy(ipv6[12:], gatewayIP.To4())
-	}
-
 	// ResponseMAC in teardown is []byte
 	return m.Message{
 		Version: m.Version,
@@ -381,7 +385,7 @@ func createTeardownMessage(nonce, mac []byte, gatewayIP net.IP, gatewayPort uint
 			ResponseMAC: mac[:6],
 			Nonce:       [4]byte(nonce),
 			GWPortNum:   gatewayPort,
-			GWIPAddr:    ipv6,
+			GWIPAddr:    gatewayIP,
 		},
 	}
 }

@@ -3,7 +3,10 @@
 package amt
 
 import (
+	"bytes"
+	"errors"
 	"net"
+	"syscall/js"
 	"testing"
 
 	m "github.com/blockcast/go-amt/messages"
@@ -143,7 +146,7 @@ func TestCreateMembershipUpdateLeave(t *testing.T) {
 		t.Errorf("Expected type %d, got %d", m.MembershipUpdateType, msg.Type)
 	}
 
-	// Verify it's a leave message (CHANGE_TO_INCLUDE_MODE with empty sources)
+	// Verify it's a leave message (BLOCK_OLD_SOURCES with the source)
 	updateBody, ok := msg.Body.(*m.MembershipUpdateMessage)
 	if !ok {
 		t.Fatal("Message body should be *MembershipUpdateMessage")
@@ -177,6 +180,53 @@ func TestCreateTeardownMessage(t *testing.T) {
 
 	if teardownBody.GWPortNum != gatewayPort {
 		t.Errorf("Gateway port mismatch: expected %d, got %d", gatewayPort, teardownBody.GWPortNum)
+	}
+}
+
+// The Teardown echoes the 18 bytes of the latest Query's gateway endpoint. When
+// that Query has no G flag there is no Teardown, whatever an earlier one
+// carried, and Close leaves the group instead.
+func TestTeardownFollowsTheLatestQuery(t *testing.T) {
+	var sent [][]byte
+	send := js.FuncOf(func(_ js.Value, args []js.Value) any {
+		b := make([]byte, args[1].Get("length").Int())
+		js.CopyBytesToGo(b, args[1])
+		sent = append(sent, b)
+		return len(b)
+	})
+	defer send.Release()
+	js.Global().Set("_goUDPSend", send)
+	defer js.Global().Delete("_goUDPSend")
+
+	gw := NewGatewayWASM(NewChromeUDPConn(), &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: m.DefaultPort},
+		net.ParseIP("192.0.2.2"), net.ParseIP("232.1.2.3"))
+	macAndNonce := []byte{1, 2, 3, 4, 5, 6, 10, 11, 12, 13}
+	endpoint := append([]byte{0xc3, 0x50}, net.ParseIP("2001:db8::7")...)
+
+	if err := gw.handleMembershipQuery(append(append([]byte{0x04, 0x01}, macAndNonce...), endpoint...)); err != nil {
+		t.Fatalf("Query with the G flag: %v", err)
+	}
+	if err := gw.SendTeardown(); err != nil {
+		t.Fatalf("SendTeardown: %v", err)
+	}
+	if want := append(append([]byte{0x07, 0x00}, macAndNonce...), endpoint...); !bytes.Equal(sent[len(sent)-1], want) {
+		t.Errorf("Teardown = %x\nwant       %x", sent[len(sent)-1], want)
+	}
+
+	if err := gw.handleMembershipQuery(append([]byte{0x04, 0x00}, macAndNonce...)); err != nil {
+		t.Fatalf("Query without the G flag: %v", err)
+	}
+	if err := gw.SendTeardown(); !errors.Is(err, ErrTeardownUnsupported) {
+		t.Errorf("SendTeardown = %v, want ErrTeardownUnsupported", err)
+	}
+
+	sent = nil
+	if err := gw.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	// 12 bytes of AMT header, 24 of IPv4 and 8 of IGMPv3 precede the record type.
+	if len(sent) != 1 || sent[0][0] != byte(m.MembershipUpdateType) || sent[0][44] != m.IGMPv3BlockOldSources {
+		t.Errorf("Close sent %x, want one BLOCK_OLD_SOURCES leave", sent)
 	}
 }
 

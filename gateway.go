@@ -22,6 +22,7 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"net"
+	"net/netip"
 	"os"
 	"sync"
 	"syscall"
@@ -253,7 +254,11 @@ func (g *Gateway) sendMembershipUpdate(membershipQuery m.MembershipQueryMessage)
 	if err != nil {
 		return fmt.Errorf("failed to create IGMP report: %w", err)
 	}
+	return g.sendReport(igmpReport)
+}
 
+// sendReport sends igmpReport in an AMT Membership Update message.
+func (g *Gateway) sendReport(igmpReport []byte) error {
 	// Send update using Rust library
 	var outMsg C.amt_buffer_t
 	result := C.amt_gateway_send_update(
@@ -268,16 +273,20 @@ func (g *Gateway) sendMembershipUpdate(membershipQuery m.MembershipQueryMessage)
 	defer C.amt_buffer_free(outMsg)
 
 	data := C.GoBytes(unsafe.Pointer(outMsg.data), C.int(outMsg.len))
-	_, err = g.conn.WriteTo(data, g.cm, g.dest())
+	_, err := g.conn.WriteTo(data, g.cm, g.dest())
 	return err
 }
 
-// sendMembershipLeave sends a leave report (CHANGE_TO_INCLUDE with empty sources).
-func (g *Gateway) sendMembershipLeave(membershipQuery m.MembershipQueryMessage) error {
-	// For leave, we send CHANGE_TO_INCLUDE_MODE with no sources
-	// This is handled by the existing sendMembershipUpdate logic in Rust
-	// For now, we just don't send anything as teardown handles the leave
-	return nil
+// sendMembershipLeave leaves the group at a relay that does not support
+// Teardown (RFC 7450 section 5.2.3.8).
+func (g *Gateway) sendMembershipLeave() error {
+	source, _ := netip.AddrFromSlice(g.SourceAddr.To4())
+	group, _ := netip.AddrFromSlice(g.GroupAddr.To4())
+	igmpReport, err := buildIGMPSourceLeaveReport(source, group, AMTStateQuerying)
+	if err != nil {
+		return fmt.Errorf("failed to create IGMP report: %w", err)
+	}
+	return g.sendReport(igmpReport)
 }
 
 // sendTeardown sends AMT Teardown message.
@@ -708,8 +717,11 @@ func (g *Gateway) handleMembershipQuery(data []byte) error {
 	}
 
 	if g.leave.Load() {
-		// No G flag: the relay does not support Teardown, so neither it nor the Update that precedes it is useful.
+		// No G flag: the relay does not support Teardown, so it gets a leave.
 		if !membershipQuery.HasGatewayAddress {
+			if err = g.sendMembershipLeave(); err != nil {
+				return fmt.Errorf("error in sendMembershipLeave: %w", err)
+			}
 			return g.conn.Close()
 		}
 		// The crate only builds a Teardown from Active, which takes a send_update after this Query.
@@ -718,9 +730,6 @@ func (g *Gateway) handleMembershipQuery(data []byte) error {
 		}
 		if err = g.sendTeardown(*membershipQuery); err != nil {
 			return fmt.Errorf("error in sendTeardown: %w", err)
-		}
-		if err = g.sendMembershipLeave(*membershipQuery); err != nil {
-			return fmt.Errorf("error in sendMembershipLeave: %w", err)
 		}
 		return g.conn.Close()
 	}
@@ -744,14 +753,11 @@ func (g *Gateway) Close() error {
 	go func() {
 		defer close(errc)
 		for {
-			g.handleMu.Lock()
-			err := g.sendRequest()
-			g.handleMu.Unlock()
-			if err != nil {
-				errc <- fmt.Errorf("failed to send request: %w", err)
-				return
-			}
 			n, _, _, err := g.conn.ReadFrom(buffer)
+			// A deadline the caller set, before or during this Close.
+			if errors.Is(err, os.ErrDeadlineExceeded) && g.conn.SetReadDeadline(time.Time{}) == nil {
+				continue
+			}
 			if err != nil {
 				errc <- fmt.Errorf("error reading from connection: %w", err)
 				return
@@ -764,25 +770,32 @@ func (g *Gateway) Close() error {
 		}
 	}()
 
-	var err error
-	select {
-	case <-time.After(5 * time.Second):
-		// The goroutine above is still blocked in ReadFrom and will call into
-		// the handle when it returns. Close the socket to unblock it, and wait
-		// for it to finish before freeing.
-		err = g.conn.Close()
-		<-errc
-		g.freeHandle()
-		return err
-	case err = <-errc:
+	// One Request, resent with back-off until a Query answers it. The timer is
+	// not a read deadline, which would also end a read the caller has in progress.
+	timeout := time.After(5 * time.Second)
+	err := g.refreshMembership()
+	for wait := handshakeRetransmit; err == nil; wait *= 2 {
+		select {
+		case <-time.After(wait):
+			err = g.refreshMembership()
+			continue
+		case err = <-errc:
+		case <-timeout:
+		}
+		break
 	}
 
+	// The goroutine above may still be blocked in ReadFrom and will call into the
+	// handle when it returns. Close the socket to unblock it, and wait for it to
+	// finish before freeing.
+	errClose := g.conn.Close()
+	<-errc
 	g.freeHandle()
 
-	// handleMembershipQuery already closed the conn on the leave path.
-	errClose := g.conn.Close()
+	// Answering the Query closed the conn already, here or in a caller's read
+	// that took it. A read or Request that failed because of that is no failure.
 	if errors.Is(errClose, net.ErrClosed) {
-		errClose = nil
+		return nil
 	}
 	if err == nil {
 		err = errClose

@@ -3,9 +3,14 @@
 package amt
 
 import (
+	"bytes"
+	"errors"
 	"net"
+	"net/netip"
 	"testing"
 	"time"
+
+	m "github.com/blockcast/go-amt/messages"
 )
 
 // BLO-44822: the Rust handle must not be freed while the keepalive goroutine
@@ -98,8 +103,166 @@ func TestCloseSucceedsWhenRelayQueryLacksGatewayFlag(t *testing.T) {
 	if err := gw.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	// Nothing to tear down, so Close must not refresh the relay's membership timer with a join Update.
-	if _, err := fr.WaitForUpdate(500 * time.Millisecond); err == nil {
-		t.Error("Close sent a Membership Update to a relay without Teardown support")
+	// The relay takes no Teardown, so Close must leave, and not refresh the membership timer with a join first.
+	u, err := fr.WaitForUpdate(2 * time.Second)
+	if err != nil {
+		t.Fatalf("Close sent no leave to a relay without Teardown support: %v", err)
+	}
+	if rt, _, _ := firstRecord(u); rt != m.IGMPv3BlockOldSources {
+		t.Errorf("Close sent record type %d, want BLOCK_OLD_SOURCES", rt)
+	}
+}
+
+// Close's Teardown needs a fresh Query. Its one Request is resent when lost, is
+// not repeated for every data message still unread, and does not inherit a read
+// deadline the caller left expired.
+func TestCloseResendsALostRequest(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		unread  int
+		lost    int64
+		expired bool
+	}{
+		{name: "quiet stream", lost: 1},
+		{name: "busy stream", unread: 20, lost: 1},
+		{name: "expired deadline", expired: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fr := newFakeRelay(t, withGatewayAddress())
+			addr := fr.Addr()
+			gw := &Gateway{
+				RelayAddr:  &addr,
+				GroupAddr:  testHarnessGroup.AsSlice(),
+				SourceAddr: testHarnessSource.AsSlice(),
+				MTU:        1500,
+				Timeout:    5 * time.Second,
+			}
+			if err := gw.Open(); err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			for range tc.unread {
+				fr.SendData(testHarnessSource, testHarnessGroup, 4321, testHarnessPort, []byte("data"))
+			}
+			if tc.expired {
+				if err := gw.conn.SetReadDeadline(time.Now()); err != nil {
+					t.Fatalf("SetReadDeadline: %v", err)
+				}
+			}
+			before := fr.requests.Load()
+			fr.dropRequests.Store(tc.lost)
+
+			if err := gw.Close(); err != nil {
+				t.Errorf("Close: %v", err)
+			}
+			fr.waitTeardowns(1)
+			if n := fr.requests.Load() - before; n != tc.lost+1 {
+				t.Errorf("Close sent %d Requests, want %d", n, tc.lost+1)
+			}
+		})
+	}
+}
+
+// A caller blocked in a read takes the Query that Close asked for, and tears the
+// tunnel down with it. Close must not report the socket that closed as a
+// failure, nor a resend the library then refuses, nor end the read with a
+// timeout when its first Request is lost.
+func TestCloseSucceedsWhenAReaderTakesTheQuery(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		lost   int64
+		answer time.Duration // how long the reader takes to answer the Query
+	}{
+		{name: "prompt Query"},
+		{name: "lost Request", lost: 1},
+		{name: "refused resend", answer: handshakeRetransmit + 200*time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			betweenQueryAndUpdate = func(g *Gateway) {
+				if g.leave.Load() {
+					time.Sleep(tc.answer)
+				}
+			}
+			t.Cleanup(func() { betweenQueryAndUpdate = nil })
+			fr := newFakeRelay(t, withGatewayAddress())
+			mc := &MulticastConn{
+				SrcAddr:   netip.MustParseAddr("192.0.2.1"),
+				GroupAddr: netip.MustParseAddr("232.0.0.1"),
+				GroupPort: 5005,
+				IFace:     &net.Interface{Name: "gonotexist0", MTU: 1500},
+				RelayAddr: fr.Addr(),
+				Mode:      AMTModeTunnel,
+			}
+			if err := mc.Open(); err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			read := make(chan error, 1)
+			go func() {
+				_, _, err := mc.ReadFrom(make([]byte, 1500))
+				read <- err
+			}()
+			time.Sleep(100 * time.Millisecond) // let the read block
+			fr.dropRequests.Store(tc.lost)
+
+			if err := mc.Close(); err != nil {
+				t.Errorf("Close: %v", err)
+			}
+			if err := <-read; !errors.Is(err, net.ErrClosed) {
+				t.Errorf("ReadFrom = %v, want net.ErrClosed", err)
+			}
+			fr.waitTeardowns(1)
+			if err := mc.Close(); err != nil {
+				t.Errorf("second Close: %v", err)
+			}
+		})
+	}
+}
+
+// Close must read the G flag linux-amt sets (0x01) and leave with a Teardown;
+// reading it as absent, it closed the socket and the relay streamed on to it.
+func TestCloseTearsTheTunnelDownAtARelayWithTheGatewayFlag(t *testing.T) {
+	fr := newFakeRelay(t, withGatewayAddress())
+	addr := fr.Addr()
+	gw := &Gateway{
+		RelayAddr:  &addr,
+		GroupAddr:  net.ParseIP("232.0.0.1"),
+		SourceAddr: net.ParseIP("192.0.2.1"),
+		MTU:        1500,
+		Timeout:    5 * time.Second,
+	}
+	if err := gw.Open(); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	got, spec := fr.waitTeardowns(1)
+	if len(got) != 1 || len(spec) != 30 || !bytes.Equal(got[0], spec) {
+		t.Errorf("Teardowns = %x\nwant one of %x", got, spec)
+	}
+}
+
+// A connection closed while its handshake is in flight has joined by the time
+// Open sees it, so it must still leave.
+func TestCloseDuringTheHandshakeTearsTheTunnelDown(t *testing.T) {
+	fr := newFakeRelay(t, withGatewayAddress(), withQueryDelay(200*time.Millisecond))
+	mc := &MulticastConn{
+		SrcAddr:   netip.MustParseAddr("192.0.2.1"),
+		GroupAddr: netip.MustParseAddr("232.0.0.1"),
+		GroupPort: 5005,
+		IFace:     &net.Interface{Name: "gonotexist0", MTU: 1500},
+		RelayAddr: fr.Addr(),
+		Mode:      AMTModeTunnel,
+	}
+	opened := make(chan error, 1)
+	go func() { opened <- mc.Open() }()
+	waitFor(t, 5*time.Second, func() bool { return fr.requests.Load() > 0 }, "the Request")
+	if err := mc.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := <-opened; !errors.Is(err, net.ErrClosed) {
+		t.Errorf("Open = %v, want net.ErrClosed", err)
+	}
+	if got, spec := fr.waitTeardowns(1); len(got) != 1 || !bytes.Equal(got[0], spec) {
+		t.Errorf("Teardowns = %x\nwant one of %x", got, spec)
 	}
 }

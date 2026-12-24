@@ -80,6 +80,14 @@ type fakeRelay struct {
 	// ipv6 serves the relay on [::1] rather than 127.0.0.1; see withIPv6.
 	ipv6 bool
 
+	// gFlag sets the G flag of the Membership Query and appends the gateway's
+	// endpoint, as a relay that supports Teardown does; see withGatewayAddress.
+	gFlag bool
+	// teardowns is every Teardown that arrived, and gatewayFields the 18 bytes
+	// of the last Query's gateway endpoint. Guarded by mu.
+	teardowns     [][]byte
+	gatewayFields []byte
+
 	updateCh chan []byte
 	done     chan struct{}
 	wg       sync.WaitGroup
@@ -123,6 +131,11 @@ func withIPv6() fakeRelayOption {
 		fr.ipv6 = true
 		fr.advertisedAddr = net.IPv6loopback
 	}
+}
+
+// withGatewayAddress makes the relay support Teardown (RFC 7450 section 5.1.4.5).
+func withGatewayAddress() fakeRelayOption {
+	return func(fr *fakeRelay) { fr.gFlag = true }
 }
 
 // withLostDiscoveries makes the relay ignore the first n Relay Discoveries.
@@ -286,6 +299,29 @@ func (fr *fakeRelay) serve() {
 			fr.handleRequest(msg, addr)
 		case m.MembershipUpdateType:
 			fr.handleUpdate(msg)
+		case m.TeardownType:
+			fr.mu.Lock()
+			fr.teardowns = append(fr.teardowns, msg)
+			fr.mu.Unlock()
+		}
+	}
+}
+
+// waitTeardowns returns the Teardowns that have arrived, once there are want of
+// them, and the one RFC 7450 section 5.1.7 specifies for the last Query: type 7,
+// Reserved, then its MAC and nonce, port and address.
+func (fr *fakeRelay) waitTeardowns(want int) (got [][]byte, spec []byte) {
+	fr.t.Helper()
+	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(time.Millisecond) {
+		fr.mu.Lock()
+		got = append([][]byte(nil), fr.teardowns...)
+		spec = append([]byte{0x07, 0x00}, fr.gatewayFields...)
+		fr.mu.Unlock()
+		if len(got) >= want {
+			return got, spec
+		}
+		if time.Now().After(deadline) {
+			fr.t.Fatalf("%d Teardowns arrived, want %d", len(got), want)
 		}
 	}
 }
@@ -341,7 +377,21 @@ func (fr *fakeRelay) handleRequest(msg []byte, addr *net.UDPAddr) {
 	// -- is relying on the send that follows, which over loopback UDP is
 	// effectively immediate but is not what the count itself proves.
 	fr.queried.Add(1)
-	fr.sendAfter(fr.queryDelay, fr.buildQuery(nonce), addr)
+	query := fr.buildQuery(nonce)
+	if fr.gFlag {
+		query[1] |= 0x01
+		query = binary.BigEndian.AppendUint16(query, uint16(addr.Port))
+		// An IPv4 address goes in the IPv4-compatible form, ::a.b.c.d (section 5.1.4.9.2).
+		if ip4 := addr.IP.To4(); ip4 != nil {
+			query = append(append(query, make([]byte, 12)...), ip4...)
+		} else {
+			query = append(query, addr.IP.To16()...)
+		}
+		fr.mu.Lock()
+		fr.gatewayFields = append(append([]byte(nil), query[2:12]...), query[len(query)-18:]...)
+		fr.mu.Unlock()
+	}
+	fr.sendAfter(fr.queryDelay, query, addr)
 }
 
 func (fr *fakeRelay) handleUpdate(msg []byte) {
@@ -355,13 +405,10 @@ func (fr *fakeRelay) handleUpdate(msg []byte) {
 	}
 }
 
-// buildQuery lays out a Membership Query the way DecodeMembershipQueryMessage
-// reads it: a 2-byte field it treats as flags (and which carries the header),
+// buildQuery lays out a Membership Query without the G flag: the 2-byte header,
 // a 6-byte response MAC, a 4-byte nonce, then the encapsulated IGMPv3 query.
-// Bit 0x2 of the flags word must stay clear or the decoder reserves 18 trailing
-// bytes for a gateway address that is not there.
 func (fr *fakeRelay) buildQuery(nonce []byte) []byte {
-	out := []byte{0x04, 0x00}                             // header, doubles as flags
+	out := []byte{0x04, 0x00}                             // header, no flags
 	out = append(out, 0x02, 0x00, 0x5e, 0x01, 0x02, 0x03) // response MAC
 	out = append(out, nonce...)
 	out = append(out, fr.encapsulatedIGMPQuery()...)
