@@ -54,7 +54,7 @@ func TestWASMTestsPassUnderNode(t *testing.T) {
 		t.Fatalf("go test -c for js/wasm: %v\n%s", err, out)
 	}
 	run := exec.Command("node", "--stack-size=8192", runner, binary,
-		"-test.v", "-test.run=^("+strings.Join(names, "|")+")$")
+		"-test.v", "-test.timeout=5m", "-test.run=^("+strings.Join(names, "|")+")$")
 	// wasm_exec.js refuses arguments plus environment above 8 KB, and the js/wasm
 	// runtime dies on a GOMAXPROCS above 1, so pass on only what node needs.
 	// os/exec adds SYSTEMROOT on Windows.
