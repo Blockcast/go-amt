@@ -41,7 +41,7 @@ build from source. Pick one.
 
 ```sh
 # Pick a release from https://github.com/Blockcast/go-amt/releases
-TAG=v0.3.0                      # the release tag, with its leading v
+TAG=v0.5.0                      # the release tag, with its leading v
 VERSION="${TAG#v}"              # the artifact filenames carry it WITHOUT the v
 BASE="https://github.com/Blockcast/go-amt/releases/download/${TAG}"
 curl -fsSLO "${BASE}/blockcast-shreds_${VERSION}_linux_amd64.tar.gz"
@@ -52,7 +52,7 @@ sha256sum --check --ignore-missing checksums.txt
 ```
 
 The tag carries a leading `v` and the filenames do not — that asymmetry is
-goreleaser's `{{ .Version }}` in the archive name, and a single `VERSION=v0.3.0` gets you a 404 on
+goreleaser's `{{ .Version }}` in the archive name, and a single `VERSION=v0.5.0` gets you a 404 on
 the tarball while the release URL itself resolves.
 
 ### Verify the download is ours, not just intact
@@ -159,7 +159,7 @@ receiver with default arguments that silently forward nowhere.
 ```sh
 docker run --rm \
   -p 20000:20000/udp -p 8080:8080 \
-  registry.blockcast.net/blockcast/go-amt/blockcast-shreds:v0.3.0 \
+  registry.blockcast.net/blockcast/go-amt/blockcast-shreds:v0.5.0 \
   --listen 0.0.0.0:20000 --dest-ip-ports 10.0.0.5:<TVU_PORT> --http-addr 0.0.0.0:8080
 ```
 
@@ -172,16 +172,16 @@ you. `:main` tracks the default branch and is not a release.
 and `:<tag>` can be moved; a digest cannot:
 
 ```sh
-docker pull registry.blockcast.net/blockcast/go-amt/blockcast-shreds:v0.3.0
+docker pull registry.blockcast.net/blockcast/go-amt/blockcast-shreds:v0.5.0
 docker inspect --format='{{index .RepoDigests 0}}' \
-  registry.blockcast.net/blockcast/go-amt/blockcast-shreds:v0.3.0
+  registry.blockcast.net/blockcast/go-amt/blockcast-shreds:v0.5.0
 ```
 
 Confirm you got what you meant to — the image reports the release tag it was
 built from, and a source or hand build reports `dev-unstamped`:
 
 ```sh
-docker run --rm registry.blockcast.net/blockcast/go-amt/blockcast-shreds:v0.3.0 --version
+docker run --rm registry.blockcast.net/blockcast/go-amt/blockcast-shreds:v0.5.0 --version
 ```
 
 Build it locally instead if you would rather not pull a binary:

@@ -153,9 +153,16 @@ func (p *PureGoProtocol) HandleQuery(data []byte) ([]byte, time.Duration, error)
 		}
 	}
 
-	// Store response MAC and nonce for later use
+	// RFC 7450 section 5.2.3.5.4: only the answer to this gateway's Request counts.
+	if p.state < AMTStateRequesting || mqm.Nonce != p.nonce {
+		return nil, 0, &ProtocolError{
+			State:   p.state,
+			Message: "query does not answer the last request",
+		}
+	}
+
+	// Store response MAC for later use
 	p.responseMAC = mqm.ResponseMAC
-	p.nonce = mqm.Nonce
 	p.gatewayPort = mqm.GatewayPortNumber
 	p.gatewayIP = mqm.GatewayIPAddress
 

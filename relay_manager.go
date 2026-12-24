@@ -414,6 +414,11 @@ type RelayManager struct {
 	lastDataMessage atomic.Time
 	reconnectCount  atomic.Uint64
 
+	// relayAddrs is where the relay may answer from: the address the Discovery
+	// went to and the one its Advertisement named; see fromRelay. Only
+	// performHandshake writes it, before the read loop of its generation starts.
+	relayAddrs []net.Addr
+
 	// For batched IGMP
 	joinPending atomic.Bool
 
@@ -1012,6 +1017,7 @@ func (rm *RelayManager) performHandshake() error {
 	if !rm.setState(RelayStateDiscovering) {
 		return errTunnelClosed
 	}
+	rm.relayAddrs = []net.Addr{rm.transport.RelayAddr()}
 
 	// Send discovery
 	discovery, err := rm.protocol.CreateDiscoveryMessage()
@@ -1036,6 +1042,8 @@ func (rm *RelayManager) performHandshake() error {
 	deadline := time.Now().Add(budget)
 	resendAt := time.Now().Add(handshakeRetransmit)
 	advertised := false
+	// lastRejected is why the last answer in this leg was not accepted, for the error.
+	var lastRejected error
 
 	transport := rm.transport // openRelay clears rm's when this returns an error
 	defer context.AfterFunc(rm.ctx, func() { _ = transport.SetReadDeadline(time.Now()) })()
@@ -1051,7 +1059,7 @@ func (rm *RelayManager) performHandshake() error {
 			return err
 		}
 		rm.receiveMu.Lock()
-		n, _, err := rm.transport.Receive(buffer)
+		n, from, err := rm.transport.Receive(buffer)
 		rm.receiveMu.Unlock()
 		if err != nil {
 			if errors.Is(err, os.ErrDeadlineExceeded) && time.Now().Before(deadline) {
@@ -1063,7 +1071,14 @@ func (rm *RelayManager) performHandshake() error {
 				resendAt = time.Now().Add(handshakeRetransmit + rand.N(handshakeRetransmit<<retries-handshakeRetransmit+1))
 				continue
 			}
+			if lastRejected != nil {
+				err = fmt.Errorf("%w (last answer rejected: %v)", err, lastRejected)
+			}
 			return fmt.Errorf("failed to receive response in %v after %d retransmissions: %w", rm.State(), retransmitted, err)
+		}
+		// Without data there is no type byte: buffer[0] is an earlier message's.
+		if n == 0 || !fromRelay(buffer[:n], from, rm.relayAddrs...) {
+			continue
 		}
 
 		msgType := m.MessageType(buffer[0] & 0x0F)
@@ -1074,17 +1089,19 @@ func (rm *RelayManager) performHandshake() error {
 				// was only late. The handshake has already moved on.
 				continue
 			}
-			advertised = true
+			if err := rm.protocol.HandleAdvertisement(buffer[:n]); err != nil {
+				lastRejected = err
+				continue
+			}
+			advertised, lastRejected = true, nil
 			if !rm.setState(RelayStateRequesting) {
 				return errTunnelClosed
-			}
-			if err := rm.protocol.HandleAdvertisement(buffer[:n]); err != nil {
-				return fmt.Errorf("failed to handle advertisement: %w", err)
 			}
 			// Only after the protocol has validated the nonce: the
 			// advertisement names the relay that answered, and the Request
 			// below must reach that relay and not the anycast address the
 			// Discovery went to. See advertisedRelayDest.
+			rm.relayAddrs = append(rm.relayAddrs, namedRelay(buffer[:n], rm.transport.RelayAddr()))
 			rm.transport.AdoptAdvertisedRelay(buffer[:n])
 
 			// Send request
@@ -1101,13 +1118,15 @@ func (rm *RelayManager) performHandshake() error {
 		case m.MembershipQueryType:
 			// A Teardown waits for the Update, as in answerQuery.
 			rm.queryMu.Lock()
+			_, interval, err := rm.protocol.HandleQuery(buffer[:n])
+			if err != nil {
+				rm.queryMu.Unlock()
+				lastRejected = err
+				continue
+			}
 			defer rm.queryMu.Unlock()
 			if !rm.setState(RelayStateQuerying) {
 				return errTunnelClosed
-			}
-			_, interval, err := rm.protocol.HandleQuery(buffer[:n])
-			if err != nil {
-				return fmt.Errorf("failed to handle query: %w", err)
 			}
 			rm.intervalTime = interval
 
@@ -1141,10 +1160,8 @@ func (rm *RelayManager) performHandshake() error {
 			// Clear deadline for normal operation
 			_ = rm.transport.SetReadDeadline(time.Time{})
 			return nil
-
-		default:
-			return fmt.Errorf("unexpected message type during handshake: %d", msgType)
 		}
+		// Any other message is ignored, not a failure (RFC 7450 section 5.2.3.2).
 	}
 }
 
@@ -1327,7 +1344,7 @@ func (rm *RelayManager) readLoop(ctx context.Context, generation uint64) {
 		}
 
 		rm.receiveMu.Lock()
-		n, _, err := rm.transport.Receive(buffer)
+		n, from, err := rm.transport.Receive(buffer)
 		rm.receiveMu.Unlock()
 		if err != nil {
 			if ctx.Err() != nil || rm.ctx.Err() != nil {
@@ -1336,6 +1353,11 @@ func (rm *RelayManager) readLoop(ctx context.Context, generation uint64) {
 			// Trigger reconnection
 			go rm.reconnectWithBackoff()
 			return
+		}
+
+		// Without data there is no type byte: buffer[0] is an earlier message's.
+		if n == 0 || !fromRelay(buffer[:n], from, rm.relayAddrs...) {
+			continue
 		}
 
 		rm.lastAnyMessage.Store(time.Now())
@@ -1350,17 +1372,8 @@ func (rm *RelayManager) readLoop(ctx context.Context, generation uint64) {
 		case m.MembershipQueryType:
 			rm.answerQuery(generation, buffer[:n])
 
-		case m.RelayAdvertisementType:
-			// During active state, advertisement means we need to re-request
-			if err := rm.protocol.HandleAdvertisement(buffer[:n]); err != nil {
-				continue
-			}
-			rm.transport.AdoptAdvertisedRelay(buffer[:n])
-			request, err := rm.createRequest()
-			if err != nil {
-				continue
-			}
-			_ = rm.transport.Send(request)
+			// A Relay Advertisement is ignored: no Discovery is outstanding here
+			// (RFC 7450 section 5.2.3.4.4).
 		}
 	}
 }

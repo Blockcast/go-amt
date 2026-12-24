@@ -136,6 +136,33 @@ func TestHandshakeIgnoresLateDuplicateAdvertisement(t *testing.T) {
 	}
 }
 
+// An empty datagram is legal and has no type byte. RelayManager skips one, in
+// the handshake and on a live tunnel, whatever message the read buffer last
+// held.
+func TestEmptyDatagramsAreSkipped(t *testing.T) {
+	fr := newFakeRelay(t, withBeforeAnswer(func(fr *fakeRelay, gateway *net.UDPAddr, _ []byte) {
+		_, _ = fr.conn.WriteToUDP(nil, gateway)
+	}))
+	rm := newTestManager(t, fr)
+	if err := rm.Open(t.Context()); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	key := SubscriptionKey{Source: testHarnessSource, Group: testHarnessGroup, Port: testHarnessPort}
+	sub := subscribeActive(t, rm, key)
+	fr.sendRaw(fr.buildQuery([]byte{1, 2, 3, 4}))
+	fr.sendRaw(nil)
+	fr.SendData(key.Source, key.Group, key.Port, key.Port, []byte("data"))
+	select {
+	case p := <-sub.DataChan():
+		if string(p.Data) != "data" {
+			t.Errorf("payload = %q, want %q", p.Data, "data")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no data after an empty datagram")
+	}
+}
+
 // TestHandshakeHonoursTransportTimeout: TransportConfig.Timeout bounds the
 // handshake, retransmissions included. MulticastConn.RelayHandshakeTimeout
 // reaches the RelayManager only through it, and before BLO-43016 the hard-coded
