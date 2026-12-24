@@ -135,7 +135,7 @@ self.addEventListener('message', async (event) => {
             client.postMessage({
               type: 'UDP_PACKET',
               data: clientPacket.buffer,
-              remoteAddress: remoteAddress || '0.0.0.0',
+              remoteAddress: remoteAddress || '',
               remotePort: remotePort || 0,
               size: packet.length,
               relayId

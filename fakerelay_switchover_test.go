@@ -290,13 +290,8 @@ func TestMulticastConnHandsOverToTheRelayWhenNativeIsSilent(t *testing.T) {
 	//     message describes an invariant it does not enforce.
 	//
 	// So the burst used to race Gateway.Open's read loop, which is still parked
-	// waiting for the Membership Query. That loop's `default:` arm (gateway.go)
-	// fails the whole Open on the first unexpected type, and a Multicast Data
-	// message is type 6 — "invalid response: 6". openTunnel then calls
-	// abortOpen, which closes the socket, so mc.amtGw is never published,
-	// waitTunnel returns nil, and SetReadDeadline answers the first read with a
-	// bare net.ErrClosed: "tunnel read 1/8: use of closed network connection".
-	// Measured at 4 failures in 12 runs on main at 241ecdb.
+	// waiting for the Membership Query. That loop ignores Multicast Data, so a
+	// datagram sent before the handshake completes is lost.
 	//
 	// mc.Open cannot catch this and neither can the err check above. Open
 	// returns nil as soon as the probe goroutine is launched — ten seconds

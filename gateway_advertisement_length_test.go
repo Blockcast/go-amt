@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -179,7 +181,7 @@ func TestProcessAMTBatchCompactsControlMessages(t *testing.T) {
 			want := []byte("batched-data")
 			data := multicastDataPacket(t, want)
 			data[0] = byte(m.MulticastDataType)
-			controlMessage := ipv4.Message{Buffers: [][]byte{append([]byte(nil), advertisement...)}, N: len(advertisement)}
+			controlMessage := ipv4.Message{Buffers: [][]byte{append(bytes.Clone(advertisement), make([]byte, 1500)...)}, N: len(advertisement)}
 			if tt.first == "zero" {
 				// Leave the stale advertisement type in the caller-owned buffer,
 				// but report a legal zero-length datagram. The guard must compact
@@ -196,15 +198,11 @@ func TestProcessAMTBatchCompactsControlMessages(t *testing.T) {
 			if n != 1 {
 				t.Fatalf("processAMTBatch returned %d messages, want 1", n)
 			}
-			// The Idle Rust handle deliberately rejects the advertisement with
-			// InvalidState. That is expected and proves the data delivery result
-			// comes from compaction rather than a control handler succeeding.
-			if tt.first == "zero" {
-				if err != nil {
-					t.Fatalf("processAMTBatch error = %v, want nil for dropped zero-length datagram", err)
-				}
-			} else if err == nil || err.Error() != fmt.Sprintf("failed to handle advertisement: %d", resultInvalidState) {
-				t.Fatalf("processAMTBatch error = %v, want rejected advertisement", err)
+			// The Idle Rust handle rejects the advertisement. A gateway ignores
+			// such a message (RFC 7450 section 5.2.3.4.4), so it is dropped as the
+			// zero-length datagram is, without an error to the caller.
+			if err != nil {
+				t.Fatalf("processAMTBatch error = %v, want nil for a dropped message", err)
 			}
 			if !bytes.Equal(messages[0].Buffers[0], want) {
 				t.Fatalf("returned payload = %q, want %q", messages[0].Buffers[0], want)
@@ -213,6 +211,87 @@ func TestProcessAMTBatchCompactsControlMessages(t *testing.T) {
 				t.Fatalf("returned length = %d, want %d", messages[0].N, len(want))
 			}
 		})
+	}
+}
+
+// A caller may hold the buffers of the messages it got while it reads into the
+// other slots again. So whatever is dropped, the relay's message must arrive in
+// the buffers of the slot it is returned in.
+func TestProcessAMTBatchKeepsEachSlotsBuffers(t *testing.T) {
+	gw := newIdleRustGateway(t)
+	mc := &MulticastConn{amtGw: gw, GroupAddr: fragGroup}
+	other := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 2), Port: 2268}
+	good := amtData(ipv4UDP(t, 1, []byte("relay")))
+	for _, tc := range []struct {
+		name string
+		msg  []byte
+		from net.Addr
+	}{
+		{"from another sender", good, other},
+		{"empty", nil, gw.RelayAddr},
+		{"Relay Advertisement", mustAdvertisement(t, other.IP), gw.RelayAddr},
+		{"Membership Query", (&fakeRelay{t: t}).buildQuery([]byte{1, 2, 3, 4}), gw.RelayAddr},
+		{"Multicast Data without a header", good[:1], gw.RelayAddr},
+		{"Multicast Data without a whole inner packet", good[:20], gw.RelayAddr},
+		{"unknown type", []byte{0x09}, gw.RelayAddr},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var bufs, oobs [2][]byte
+			ms := make([]ipv4.Message, len(bufs))
+			for i := range ms {
+				bufs[i], oobs[i] = make([]byte, 1500), make([]byte, 16)
+				ms[i] = ipv4.Message{Buffers: [][]byte{bufs[i]}, OOB: oobs[i], Addr: tc.from}
+			}
+			ms[0].N = copy(bufs[0], tc.msg)
+			ms[1].N, ms[1].NN = copy(bufs[1], good), copy(oobs[1], "control")
+			ms[1].Addr = gw.RelayAddr
+
+			n, err := mc.processAMTBatch(gw, ms, len(ms))
+			if n != 1 || err != nil {
+				t.Fatalf("processAMTBatch = %d, %v; want one message", n, err)
+			}
+			clear(bufs[1]) // the next read
+			clear(oobs[1])
+			if got := string(ms[0].Buffers[0][:ms[0].N]); got != "relay" {
+				t.Errorf("payload = %q after a read into the other slot, want %q", got, "relay")
+			}
+			if got := string(ms[0].OOB[:ms[0].NN]); got != "control" {
+				t.Errorf("control data = %q after a read into the other slot, want %q", got, "control")
+			}
+		})
+	}
+}
+
+// Whatever is dropped, the other messages of a batch come back in the order they
+// arrived, each in the buffers of the slot it is returned in.
+func TestProcessAMTBatchKeepsTheOrder(t *testing.T) {
+	gw := newIdleRustGateway(t)
+	mc := &MulticastConn{amtGw: gw, GroupAddr: fragGroup}
+	const slots = 5
+	for drop := range 1 << slots {
+		var bufs [slots][]byte
+		var want []string
+		ms := make([]ipv4.Message, slots)
+		for i := range ms {
+			msg, payload := []byte{0x09}, strings.Repeat(strconv.Itoa(i), i+1)
+			if drop>>i&1 == 0 {
+				msg, want = amtData(ipv4UDP(t, 1, []byte(payload))), append(want, payload)
+			}
+			bufs[i] = make([]byte, 1500)
+			ms[i] = ipv4.Message{Buffers: [][]byte{bufs[i]}, N: copy(bufs[i], msg), Addr: gw.RelayAddr}
+		}
+		n, err := mc.processAMTBatch(gw, ms, slots)
+		if n != len(want) || err != nil {
+			t.Fatalf("drop %05b: processAMTBatch = %d, %v; want %d messages", drop, n, err, len(want))
+		}
+		for i := n - 1; i >= 0; i-- {
+			for _, b := range bufs[i+1:] { // the next read
+				clear(b)
+			}
+			if got := string(ms[i].Buffers[0][:ms[i].N]); got != want[i] {
+				t.Errorf("drop %05b: message %d = %q, want %q", drop, i, got, want[i])
+			}
+		}
 	}
 }
 
@@ -304,6 +383,7 @@ func TestRuntMulticastDataIsDroppedNotPanicked(t *testing.T) {
 			t.Fatalf("Dial: %v", err)
 		}
 		defer sender.Close()
+		gw.RelayAddr = sender.LocalAddr() // or the runt is dropped for its sender
 		if _, err := sender.Write([]byte{byte(m.MulticastDataType)}); err != nil {
 			t.Fatalf("Write: %v", err)
 		}
@@ -325,4 +405,84 @@ func TestRuntMulticastDataIsDroppedNotPanicked(t *testing.T) {
 			t.Fatalf("err = %v, want a read timeout after the runt was dropped", err)
 		}
 	})
+}
+
+// Both read paths return a UDP datagram without payload as an empty datagram,
+// as a native socket does, and drop an inner packet that is not a whole IPv4
+// UDP header. Neither may cost the caller the datagram that follows it.
+func TestShortInnerPacketsDoNotStopTheReader(t *testing.T) {
+	good := amtData(ipv4UDP(t, 2, []byte("good")))
+	for _, tc := range []struct {
+		name      string
+		inner     []byte
+		delivered bool
+	}{
+		{"UDP without payload", ipv4UDP(t, 1, nil), true},
+		{"no inner packet", nil, false},
+		{"short IPv4 header", []byte{0x45, 0}, false},
+		{"IPv6 header", ipv6UDP(t, v6Groups[0], []byte("v6")), false},
+		{"short UDP header", ipv4UDP(t, 1, nil)[:24], false},
+	} {
+		var want []string
+		if tc.delivered {
+			want = append(want, "")
+		}
+		want = append(want, "good")
+
+		t.Run("ReadBatch/"+tc.name, func(t *testing.T) {
+			gw := newIdleRustGateway(t)
+			mc := &MulticastConn{amtGw: gw, GroupAddr: fragGroup}
+			ms := []ipv4.Message{
+				{Buffers: [][]byte{append(amtData(tc.inner), make([]byte, 100)...)}, N: len(amtData(tc.inner))},
+				{Buffers: [][]byte{append([]byte(nil), good...)}, N: len(good)},
+			}
+			n, err := mc.processAMTBatch(gw, ms, len(ms))
+			if err != nil || n != len(want) {
+				t.Fatalf("processAMTBatch = %d, %v; want %d messages", n, err, len(want))
+			}
+			for i, w := range want {
+				if got := string(ms[i].Buffers[0][:ms[i].N]); got != w {
+					t.Errorf("message %d = %q, want %q", i, got, w)
+				}
+				if from := ms[i].Addr.(*net.UDPAddr); !from.IP.Equal(fragSource.AsSlice()) {
+					t.Errorf("message %d is from %s, want %s", i, from.IP, fragSource)
+				}
+			}
+		})
+
+		t.Run("ReadFrom/"+tc.name, func(t *testing.T) {
+			pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer pc.Close()
+			relay, err := net.Dial("udp4", pc.LocalAddr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer relay.Close()
+			gw := newIdleRustGateway(t)
+			gw.RelayAddr = relay.LocalAddr()
+			gw.conn = ipv4.NewPacketConn(pc)
+			mc := &MulticastConn{amtGw: gw, GroupAddr: fragGroup}
+			for _, b := range [][]byte{amtData(tc.inner), good} {
+				if _, err := relay.Write(b); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := gw.conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			buf := make([]byte, 1500)
+			for i, w := range want {
+				n, from, err := mc.ReadFrom(buf)
+				if err != nil || string(buf[:n]) != w {
+					t.Fatalf("read %d = %q, %v; want %q", i, buf[:n], err, w)
+				}
+				if ip := from.(*net.UDPAddr).IP; !ip.Equal(fragSource.AsSlice()) {
+					t.Errorf("read %d is from %s, want %s", i, ip, fragSource)
+				}
+			}
+		})
+	}
 }
