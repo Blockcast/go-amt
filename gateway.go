@@ -752,29 +752,10 @@ func (g *Gateway) Close() error {
 
 	go func() {
 		defer close(errc)
-		// One Request, resent with back-off until a Query answers it, not one
-		// per data message read meanwhile.
-		var resendAt time.Time
-		wait := handshakeRetransmit
 		for {
-			if !time.Now().Before(resendAt) {
-				g.handleMu.Lock()
-				err := g.sendRequest()
-				g.handleMu.Unlock()
-				if err != nil {
-					errc <- fmt.Errorf("failed to send request: %w", err)
-					return
-				}
-				resendAt = time.Now().Add(wait)
-				wait *= 2
-			}
-			// Also replaces a deadline the caller's last read left expired.
-			if err := g.conn.SetReadDeadline(resendAt); err != nil {
-				errc <- fmt.Errorf("error setting close deadline: %w", err)
-				return
-			}
 			n, _, _, err := g.conn.ReadFrom(buffer)
-			if errors.Is(err, os.ErrDeadlineExceeded) {
+			// A deadline the caller set, before or during this Close.
+			if errors.Is(err, os.ErrDeadlineExceeded) && g.conn.SetReadDeadline(time.Time{}) == nil {
 				continue
 			}
 			if err != nil {
@@ -789,28 +770,34 @@ func (g *Gateway) Close() error {
 		}
 	}()
 
-	var err error
-	select {
-	case <-time.After(5 * time.Second):
-		// The goroutine above is still blocked in ReadFrom and will call into
-		// the handle when it returns. Close the socket to unblock it, and wait
-		// for it to finish before freeing.
-		err = g.conn.Close()
-		<-errc
-		g.freeHandle()
-		return err
-	case err = <-errc:
+	// One Request, resent with back-off until a Query answers it. The timer is
+	// not a read deadline, which would also end a read the caller has in progress.
+	timeout := time.After(5 * time.Second)
+	err := g.refreshMembership()
+	for wait := handshakeRetransmit; err == nil; wait *= 2 {
+		select {
+		case <-time.After(wait):
+			err = g.refreshMembership()
+			continue
+		case err = <-errc:
+		case <-timeout:
+		}
+		break
 	}
 
+	// The goroutine above may still be blocked in ReadFrom and will call into the
+	// handle when it returns. Close the socket to unblock it, and wait for it to
+	// finish before freeing.
+	errClose := g.conn.Close()
+	<-errc
 	g.freeHandle()
 
-	// handleMembershipQuery already closed the conn on the leave path.
-	errClose := g.conn.Close()
+	// Answering the Query closed the conn already, here or in a caller's read
+	// that took it. A read or Request that failed because of that is no failure.
 	if errors.Is(errClose, net.ErrClosed) {
-		errClose = nil
+		return nil
 	}
-	// A caller blocked in a read may have taken the Query, and closed the conn under the read above.
-	if err == nil || errors.Is(err, net.ErrClosed) {
+	if err == nil {
 		err = errClose
 	}
 	return err

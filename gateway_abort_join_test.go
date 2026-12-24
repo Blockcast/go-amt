@@ -163,34 +163,46 @@ func TestCloseResendsALostRequest(t *testing.T) {
 }
 
 // A caller blocked in a read takes the Query that Close asked for, and tears the
-// tunnel down with it. Close must not report the socket that closed as a failure.
+// tunnel down with it. Close must not report the socket that closed as a
+// failure, nor end the read with a timeout when its first Request is lost.
 func TestCloseSucceedsWhenAReaderTakesTheQuery(t *testing.T) {
-	fr := newFakeRelay(t, withGatewayAddress())
-	mc := &MulticastConn{
-		SrcAddr:   netip.MustParseAddr("192.0.2.1"),
-		GroupAddr: netip.MustParseAddr("232.0.0.1"),
-		GroupPort: 5005,
-		IFace:     &net.Interface{Name: "gonotexist0", MTU: 1500},
-		RelayAddr: fr.Addr(),
-		Mode:      AMTModeTunnel,
-	}
-	if err := mc.Open(); err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	read := make(chan error, 1)
-	go func() {
-		_, _, err := mc.ReadFrom(make([]byte, 1500))
-		read <- err
-	}()
-	time.Sleep(100 * time.Millisecond) // let the read block
+	for _, tc := range []struct {
+		name string
+		lost int64
+	}{
+		{name: "prompt Query"},
+		{name: "lost Request", lost: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fr := newFakeRelay(t, withGatewayAddress())
+			mc := &MulticastConn{
+				SrcAddr:   netip.MustParseAddr("192.0.2.1"),
+				GroupAddr: netip.MustParseAddr("232.0.0.1"),
+				GroupPort: 5005,
+				IFace:     &net.Interface{Name: "gonotexist0", MTU: 1500},
+				RelayAddr: fr.Addr(),
+				Mode:      AMTModeTunnel,
+			}
+			if err := mc.Open(); err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			read := make(chan error, 1)
+			go func() {
+				_, _, err := mc.ReadFrom(make([]byte, 1500))
+				read <- err
+			}()
+			time.Sleep(100 * time.Millisecond) // let the read block
+			fr.dropRequests.Store(tc.lost)
 
-	if err := mc.Close(); err != nil {
-		t.Errorf("Close: %v", err)
+			if err := mc.Close(); err != nil {
+				t.Errorf("Close: %v", err)
+			}
+			if err := <-read; !errors.Is(err, net.ErrClosed) {
+				t.Errorf("ReadFrom = %v, want net.ErrClosed", err)
+			}
+			fr.waitTeardowns(1)
+		})
 	}
-	if err := <-read; !errors.Is(err, net.ErrClosed) {
-		t.Errorf("ReadFrom = %v, want net.ErrClosed", err)
-	}
-	fr.waitTeardowns(1)
 }
 
 // Close must read the G flag linux-amt sets (0x01) and leave with a Teardown;
