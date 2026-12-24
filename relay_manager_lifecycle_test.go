@@ -245,12 +245,14 @@ func TestReconnectReportsNoSubscriptionActive(t *testing.T) {
 		}
 	})
 
-	t.Run("a join was sent between two attempts", func(t *testing.T) {
+	t.Run("a join was due between two attempts", func(t *testing.T) {
 		failed := make(chan struct{})
 		fail := sync.OnceFunc(func() { close(failed) })
 		var sent atomic.Int32
+		var early *Subscription
 		h := &hookTransport{onSend: func(b []byte) error {
 			if isJoinRecord(b) && sent.Add(1) == 1 {
+				early.setState(SubscriptionStateActive) // as a batch beside the attempt would
 				fail()
 				return errors.New("send failed")
 			}
@@ -260,14 +262,27 @@ func TestReconnectReportsNoSubscriptionActive(t *testing.T) {
 		rm.config.InitialBackoff = 500 * time.Millisecond
 		mustOpen(t, rm)
 		rm.joinPending.Store(true) // keep the join for the reconnect
-		if _, err := rm.Subscribe(lifecycleKey(0), SubscriptionCallbacks{}); err != nil {
+		var err error
+		early, _, err = rm.SubscribeHolder(lifecycleKey(0), SubscriptionCallbacks{})
+		if err != nil {
 			t.Fatalf("Subscribe: %v", err)
 		}
 
 		done := inBackground(rm.reconnectWithBackoff)
 		within(t, 2*time.Second, "the failed join", failed)
+		waitFor(t, 2*time.Second, func() bool { return rm.reconnectCount.Load() == 1 }, "the backoff")
+		if state := early.State(); state == SubscriptionStateActive {
+			t.Errorf("subscription is still Active after the attempt failed, manager %v", rm.State())
+		}
+		late, err := rm.Subscribe(lifecycleKey(1), SubscriptionCallbacks{})
+		if err != nil {
+			t.Fatalf("Subscribe between the attempts: %v", err)
+		}
 		if err := rm.sendBatchedMembershipUpdate(); err != nil {
 			t.Fatalf("the join between the attempts: %v", err)
+		}
+		if state := late.State(); state == SubscriptionStateActive {
+			t.Errorf("subscription is Active with no read loop, manager %v", rm.State())
 		}
 		assertNoneActive(t, fr, rm, 3)
 		within(t, 5*time.Second, "the reconnect", done)
@@ -934,4 +949,62 @@ func TestSubscribeBeforeOpenFails(t *testing.T) {
 	if _, err := rm.Subscribe(lifecycleKey(0), SubscriptionCallbacks{}); err == nil {
 		t.Fatal("Subscribe on a manager that was never opened succeeded")
 	}
+}
+
+// TestCallerDuringAReconnectGetsNoSecondManager: a caller that arrives while the
+// registered manager reconnects waits for it, or gets an error. A second manager
+// would leave the first running where CloseRelayManager cannot reach it.
+func TestCallerDuringAReconnectGetsNoSecondManager(t *testing.T) {
+	// The second Advertisement is late, so the first reconnect is seen mid-handshake.
+	fr := newFakeRelay(t, withQueryIntervalCode(0x7f), withAdvertisementDelays(0, 300*time.Millisecond, 0))
+	var down atomic.Bool
+	h := &hookTransport{onOpen: func(context.Context) error {
+		if down.Load() {
+			return errors.New("relay down")
+		}
+		return nil
+	}}
+	cfg := DefaultRelayManagerConfig(fr.Addr())
+	cfg.InitialBackoff, cfg.MaxBackoff = 10*time.Millisecond, 10*time.Millisecond
+	cfg.TransportConfig.Timeout = 2 * time.Second
+	cfg.TransportFactory = func(tc TransportConfig) (Transport, error) {
+		var err error
+		h.Transport, err = CreatePlatformTransport(tc)
+		return h, err
+	}
+	rm, err := GetOrCreateRelayManager(fr.Addr(), &cfg)
+	if err != nil {
+		t.Fatalf("GetOrCreateRelayManager: %v", err)
+	}
+	t.Cleanup(func() { _ = CloseRelayManager(fr.Addr()); _ = rm.Close() })
+	getSame := func(when string) {
+		t.Helper()
+		got, err := GetOrCreateRelayManager(fr.Addr(), &cfg)
+		if err != nil || got != rm || got.State() != RelayStateActive {
+			t.Fatalf("%s: got %p (%v), want the Active %p", when, got, err, rm)
+		}
+	}
+
+	done := inBackground(rm.reconnectWithBackoff)
+	waitFor(t, 2*time.Second, func() bool { return rm.State() == RelayStateDiscovering }, "the handshake")
+	getSame("mid-handshake")
+	within(t, 5*time.Second, "the reconnect", done)
+
+	down.Store(true)
+	done = inBackground(rm.reconnectWithBackoff)
+	waitFor(t, 2*time.Second, func() bool { return rm.reconnectCount.Load() > 0 }, "a failed attempt")
+	mc := &ManagedConn{RelayAddr: fr.Addr(), SrcAddr: testHarnessSource, GroupAddr: testHarnessGroup,
+		GroupPort: testHarnessPort, Mode: AMTModeTunnel, RelayHandshakeTimeout: MinRelayHandshakeTimeout}
+	t.Cleanup(func() { _ = mc.Close() })
+	if err := mc.Open(); err == nil {
+		t.Error("ManagedConn.Open succeeded while the relay was down")
+	}
+	addr := fr.Addr()
+	if got, ok := relayManagerRegistry.Load(addr.String()); !ok || got != rm {
+		t.Fatalf("registry holds %p, want %p", got, rm)
+	}
+
+	down.Store(false)
+	within(t, 5*time.Second, "the recovery", done)
+	getSame("after the relay is back")
 }
