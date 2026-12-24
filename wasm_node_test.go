@@ -47,16 +47,27 @@ func TestWASMTestsPassUnderNode(t *testing.T) {
 		t.Fatalf("go env GOROOT: %v", err)
 	}
 	runner := filepath.Join(strings.TrimSpace(string(goroot)), "lib", "wasm", "wasm_exec_node.js")
-	cmd := exec.Command("go", "test", "-count=1", "-v",
-		"-run", "^("+strings.Join(names, "|")+")$", "-exec", "node --stack-size=8192 "+runner, ".")
-	// The js/wasm runtime has one thread, and dies on an inherited GOMAXPROCS
-	// above 1. Clear it: a 1 here would also build on one core.
-	cmd.Env = append(cmd.Environ(), "GOOS=js", "GOARCH=wasm", "GOMAXPROCS=")
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("go test for js/wasm: %v\n%s", err, out)
+	binary := filepath.Join(t.TempDir(), "amt.wasm")
+	build := exec.Command("go", "test", "-c", "-o", binary, ".")
+	build.Env = append(build.Environ(), "GOOS=js", "GOARCH=wasm")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("go test -c for js/wasm: %v\n%s", err, out)
 	}
-	// go test also exits 0 when it selected nothing.
+	run := exec.Command("node", "--stack-size=8192", runner, binary,
+		"-test.v", "-test.run=^("+strings.Join(names, "|")+")$")
+	// wasm_exec.js refuses arguments plus environment above 8 KB, and the js/wasm
+	// runtime dies on a GOMAXPROCS above 1, so pass on only what node needs.
+	// os/exec adds SYSTEMROOT on Windows.
+	for _, key := range []string{"PATH", "HOME", "TMPDIR"} {
+		if value, ok := os.LookupEnv(key); ok {
+			run.Env = append(run.Env, key+"="+value)
+		}
+	}
+	out, err := run.CombinedOutput()
+	if err != nil {
+		t.Fatalf("js/wasm tests: %v\n%s", err, out)
+	}
+	// The test binary also exits 0 when it selected nothing.
 	if passed := strings.Count("\n"+string(out), "\n--- PASS: "); passed == 0 || passed != len(names) {
 		t.Errorf("%d of the %d js/wasm tests passed:\n%s", passed, len(names), out)
 	}
