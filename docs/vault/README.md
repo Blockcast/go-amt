@@ -61,7 +61,7 @@ https://github.com/Blockcast/docs-vault/wiki/go-amt#2-where-it-sits
 |---|---|---|
 | `MulticastConn` | one group, as a `net.PacketConn`. Blockcast's multicast sender and receiver use this one | `type MulticastConn struct {` (`conn.go:35`) |
 | `ManagedConn` | the same, and it also works without cgo. `blockcast-shreds`, `txfeed-sub` and the phones use it | `type ManagedConn struct {` (`managed_conn.go:26`) |
-| `RelayManager` | one tunnel to one relay. All `ManagedConn` of a process that name the same relay share it | `one per relay address` (`relay_manager.go:1448`) |
+| `RelayManager` | one tunnel to one relay. All `ManagedConn` of a process that name the same relay share it | `one per relay address` (`relay_manager.go:1613`) |
 | `DiscoverRelays` | finds the relays of a multicast source in DNS (3.4) | `func DiscoverRelays(ctx context.Context, config DRIADConfig)` (`driad.go:144`) |
 | `SetForcedReceiveBuffer` | raises a socket's receive buffer, and says so if the kernel gave less | `func SetForcedReceiveBuffer(fd int, bytes int) error` (`sockbuf_linux.go:20`) |
 | `WriteSegments`, `EnableGRO` | many datagrams in one system call, to send and to receive. On `ErrSegmentsUnsupported` or `ErrGROUnsupported`, go on without. After `EnableGRO`, one read slot can hold several datagrams: split it with `SegmentSize` | `func SegmentSize(oob []byte) int` (`gro.go:67`) |
@@ -111,7 +111,7 @@ timeout are in use, look for `relay=` and `timeout=` in the log line `amt: start
   another address: `mid-session is retried by reconnectWithBackoff against the same address` (`driad.go:141`).
 - **From the tunnel back to native:** an IPv4 `MulticastConn` goes back at the first native packet,
   `mc.watchNativeV4()` (`conn.go:327`). IPv6 and `ManagedConn` do not go back.
-- **A tunnel cannot send:** `write not implemented for managed AMT tunnel` (`conn.go:861`).
+- **A tunnel cannot send:** `write not implemented for managed AMT tunnel` (`conn.go:853`).
 - **`ManagedConn` keeps 100 tunnel packets** for a slow reader and drops the rest without a word:
   `mc.readBuffer = make(chan *DataPacket, 100)` (`managed_conn.go:153`).
 
@@ -225,17 +225,17 @@ look at this one and all others yourself.
 **The library runs nowhere by itself.** A program gets a change only when its own repo moves go-amt:
 
 1. In that repo: `go get github.com/blockcast/go-amt@<full commit>`, then `go mod tidy`, and `go mod vendor` if it has a `vendor/`
-   folder. Not `@latest`: that is the last tag, `v0.4.0`, 32 commits behind `main` (read 2026-12-23).
+   folder. Not `@latest`: that is the last tag, and `main` can be far ahead of it.
 2. **If `git diff <old> <new> -- amt-protocol` prints anything here,** move that repo's `amt-protocol` to the same commit in the same
-   change. It does from `v0.4.0` to `main`. A wrong pair can build, and then no tunnel opens, IPv4 or IPv6.
+   change. It does from `v0.4.0` to `v0.5.0`. A wrong pair can build, and then no tunnel opens, IPv4 or IPv6.
 3. **Go back:** revert that whole change, `go.mod` and submodule together. If another module of the program asks for the newer
    go-amt, revert that one as well: `go mod tidy` never lowers a version.
 
-**Is your change in a program?** `go version -m <program> | grep go-amt` prints a version like `v0.4.1-0.<date>-<commit>`. Then, in
-this repo: `git merge-base --is-ancestor <your commit> <commit> && echo yes`.
+**Is your change in a program?** `go version -m <program> | grep go-amt` prints a version like `v0.5.1-0.<date>-<commit>`, or a tag. Then,
+in this repo: `git merge-base --is-ancestor <your commit> <that commit or tag> && echo yes`.
 
-**See a tunnel in the log:** `amt: starting relay handshake` (`gateway.go:339`), in auto mode after 10 seconds or more without a
-native packet, then `amt: relay handshake complete` (`gateway.go:466`) or `amt: relay handshake failed` (`gateway.go:313`). **An IPv6
+**See a tunnel in the log:** `amt: starting relay handshake` (`gateway.go:357`), in auto mode after 10 seconds or more without a
+native packet, then `amt: relay handshake complete` (`gateway.go:489`) or `amt: relay handshake failed` (`gateway.go:331`). **An IPv6
 tunnel and a `ManagedConn` log none of the three,** so there an empty log proves nothing. In code, ask
 `func (mc *ManagedConn) Stats()` (`managed_conn.go:901`), or on a `MulticastConn` `IsUsingTunnel()`: it has no `Stats`.
 
@@ -247,14 +247,14 @@ tunnel and a `ManagedConn` log none of the three,** so there an empty log proves
 
 | Path | Go files, with tests | What is there |
 |---|---|---|
-| root | 126 | package `amt`. Start at `amtmode.go`, which holds the whole decision between native and tunnel without a socket |
+| root | 130 | package `amt`. Start at `amtmode.go`, which holds the whole decision between native and tunnel without a socket |
 | `conn.go`, `gateway.go` | – | the real `MulticastConn`, and its IPv4 tunnel on the Rust library |
 | `managed_conn*.go`, `relay_manager.go`, `transport*.go`, `protocol_*.go`, `fragment.go` | – | the tunnel of `ManagedConn` and of IPv6. With cgo it uses Rust, `protocol_cgo.go`; without, `protocol_pure.go` |
 | `listen_*.go`, `probe.go`, `sockbuf*.go` | – | native joins per system, the wait for a first packet, socket buffers |
 | `gso*.go`, `gro*.go`, `ecn*.go`, `control_flags.go` | – | many datagrams per system call; congestion marks |
 | `driad.go` | – | relay discovery |
 | `fakerelay*_test.go`, `fakenative*_test.go` | – | a relay and a native source inside a test. Use them for each change of the path decision |
-| `messages/` | 9 | the AMT messages |
+| `messages/` | 10 | the AMT messages |
 | `cmd/` | 32 | the programs of 3.5 |
 | `shred/`, `erasure/`, `receiver/` | 54 | `blockcast-shreds`: parsing, scoring, delivery, metrics, billing records |
 | `broker/` | 10 | the contract with the session broker, and its client |
@@ -290,15 +290,14 @@ tunnel and a `ManagedConn` log none of the three,** so there an empty log proves
 7. **A socket gets packets of another group.** Linux gives a socket every group that the host joined on its port. The library turns that off,
    `unix.IP_MULTICAST_ALL, 0` (`listen_multicast_linux.go:53`), **and binds the group, not `0.0.0.0`.** In a socket you open yourself, do
    both: from Linux 6.9 on, the option alone can give all packets of a group to the wrong socket.
-8. **`install.md` is out of date.** It installs `v0.3.0`, which exits at start on three flags of its own table (`--erasure-union`,
-   `--erasure-grace-slots`, `--slot-time`): use `v0.4.0`. It says `Per-shred deduplication state is **never reclaimed**`
+8. **`install.md` is out of date in part.** It says `Per-shred deduplication state is **never reclaimed**`
    (`docs/operations/install.md:268`), that the health window is fixed, and that there is no AMT and no broker. See `--retain`,
    `--health-max-age`, `?relay=` and `--broker-url`. To update or go back: set `TAG` to another release, install the binary again, then
    `sudo systemctl restart blockcast-shreds`.
 9. **Three more texts are out of date.** `README.md` says that a build with cgo and without the library is `Pure Go`: it fails, section 4. The design
    text on native or tunnel says that both paths start together, and that IPv6 has no tunnel. `docs/architecture/BLOCKCAST.md` lists
    `AMT relay implementation` (`docs/architecture/BLOCKCAST.md:16`), a file that does not exist.
-10. **`@latest` is old.** See section 5.
+10. **`@latest` is the last tag, not `main`.** See section 5.
 
 ## 9. Owner and contact
 
