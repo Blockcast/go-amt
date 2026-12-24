@@ -156,6 +156,15 @@ func (p *PureGoProtocol) HandleQuery(data []byte) ([]byte, time.Duration, error)
 		}
 	}
 
+	// Only a Query answering our Request, as on the Rust path. Checked before
+	// any state changes, as the Query can now cause a Teardown.
+	if mqm.Nonce != p.nonce {
+		return nil, 0, &ProtocolError{
+			State:   p.state,
+			Message: "membership query nonce mismatch",
+		}
+	}
+
 	// A new endpoint owes a Teardown for the old one, from the fields replaced
 	// below. After Initialize or Reset there is no MAC, so none is built.
 	p.rebindTeardown = nil
@@ -163,9 +172,8 @@ func (p *PureGoProtocol) HandleQuery(data []byte) ([]byte, time.Duration, error)
 		p.rebindTeardown, _ = p.teardownLocked()
 	}
 
-	// Store response MAC and nonce for later use
+	// Store the response MAC for later use
 	p.responseMAC = mqm.ResponseMAC
-	p.nonce = mqm.Nonce
 	p.gatewayPort = mqm.GatewayPortNumber
 	p.gatewayIP = mqm.GatewayIPAddress
 

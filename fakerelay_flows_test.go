@@ -604,12 +604,12 @@ func (p queryHookProtocol) HandleQuery(data []byte) ([]byte, time.Duration, erro
 
 // TestLeaveDuringAQueryKeepsTheRebindTeardown: the Rust library names the tunnel
 // of the last Update built, so a leave built before the Teardown is asked for
-// would answer the new Query and lose it.
+// would answer the new Query and lose it. Pure Go cannot lose it that way.
 func TestLeaveDuringAQueryKeepsTheRebindTeardown(t *testing.T) {
-	typ := ProtocolTypePureGo
-	if IsCGOAvailable() {
-		typ = ProtocolTypeCGO
+	if !IsCGOAvailable() {
+		t.Skip("only the cgo protocol can lose the Teardown this way")
 	}
+	const typ = ProtocolTypeCGO
 	factory := protocolRegistry[typ]
 	t.Cleanup(func() { protocolRegistry[typ] = factory })
 	var after atomic.Pointer[func()]

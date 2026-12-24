@@ -6,6 +6,43 @@ import (
 	"testing"
 )
 
+// A Query for another nonce must change nothing: accepted, it would hand out a
+// Teardown for the live tunnel and replace the MAC the next Update carries.
+func TestPureGoRejectsAQueryForAnotherRequest(t *testing.T) {
+	p, err := NewPureGoProtocol()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.CreateDiscoveryMessage(); err != nil {
+		t.Fatal(err)
+	}
+	// Header with the G flag, MAC, nonce, then the gateway's port and address.
+	query := func(mac byte, nonce [4]byte, port uint16) []byte {
+		q := append([]byte{0x04, 0x01, mac, mac, mac, mac, mac, mac}, nonce[:]...)
+		return append(binary.BigEndian.AppendUint16(q, port), make([]byte, 16)...)
+	}
+	if _, _, err := p.HandleQuery(query(1, p.nonce, 1000)); err != nil {
+		t.Fatalf("HandleQuery: %v", err)
+	}
+	other := p.nonce
+	other[0] ^= 0xff
+	for range 2 { // twice: the first must not have adopted the nonce
+		if _, _, err := p.HandleQuery(query(2, other, 2000)); err == nil {
+			t.Fatal("HandleQuery accepted a Query with another nonce")
+		}
+	}
+	if teardown, err := p.CreateRebindTeardownMessage(); err != nil || teardown != nil {
+		t.Errorf("CreateRebindTeardownMessage = %x, %v, want none", teardown, err)
+	}
+	update, err := p.CreateMembershipUpdate([]byte{0x22})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if update[2] != 1 {
+		t.Errorf("Update carries MAC %x, want the accepted Query's", update[2:8])
+	}
+}
+
 // TestIGMPReportsIncludeRouterAlert pins the IPv4 envelope on every IGMPv3
 // report this package emits. RFC 3376 requires the Router Alert option on all of
 // them, and relays that enforce it silently drop reports that omit it -- a
