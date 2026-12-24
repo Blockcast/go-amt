@@ -377,6 +377,22 @@ func TestCloseReleasesABlockedOpen(t *testing.T) {
 	}
 }
 
+// TestCloseEndsTheFirstHandshake: Open has the manager's lock during it, so Close
+// would wait until a silent relay times out.
+func TestCloseEndsTheFirstHandshake(t *testing.T) {
+	fr := newFakeRelay(t, withLostDiscoveries(100))
+	rm := newTestManager(t, fr)
+	opened := inBackground(func() {
+		if err := rm.Open(context.Background()); err == nil {
+			t.Error("Open succeeded on a closed manager")
+		}
+	})
+	waitFor(t, 2*time.Second, func() bool { return fr.discoveries.Load() > 0 }, "the Discovery")
+	// Sooner than the next retransmission, which ends the wait anyway.
+	within(t, handshakeRetransmit*3/4, "Close", inBackground(func() { _ = rm.Close() }))
+	within(t, 2*time.Second, "Open", opened)
+}
+
 // TestClosedIsFinal: whatever a reconnect was doing when Close ran, it leaves the
 // manager Closed.
 func TestClosedIsFinal(t *testing.T) {

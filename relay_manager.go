@@ -603,7 +603,8 @@ func (rm *RelayManager) openRelay(relayAddr net.UDPAddr) error {
 
 // Close shuts down the relay manager
 func (rm *RelayManager) Close() error {
-	// Before mu, which is locked while the transport opens: ctx ends that Open.
+	// Before mu, which is locked while the transport opens and during the first
+	// handshake: ctx ends both.
 	rm.state.Store(RelayStateClosed)
 	if cancel := rm.cancel.Load(); cancel != nil {
 		(*cancel)()
@@ -1035,10 +1036,17 @@ func (rm *RelayManager) performHandshake() error {
 	resendAt := time.Now().Add(handshakeRetransmit)
 	advertised := false
 
+	transport := rm.transport // openRelay clears rm's when this returns an error
+	defer context.AfterFunc(rm.ctx, func() { _ = transport.SetReadDeadline(time.Now()) })()
+
 	// Wait for responses
 	buffer := make([]byte, rm.config.MTU)
 	for {
 		if err := rm.transport.SetReadDeadline(earliest(resendAt, deadline)); err != nil {
+			return err
+		}
+		// After the deadline, which may have replaced the one AfterFunc set.
+		if err := rm.ctx.Err(); err != nil {
 			return err
 		}
 		rm.receiveMu.Lock()
