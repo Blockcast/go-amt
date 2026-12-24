@@ -630,14 +630,8 @@ func (rm *RelayManager) Close() error {
 	}
 
 	// Close all subscriptions, those not joined yet too
-	var subs []*Subscription
-	collect := func(_ SubscriptionKey, sub *Subscription) bool {
-		subs = append(subs, sub)
-		return true
-	}
 	rm.subMu.Lock()
-	rm.pendingJoins.Range(collect)
-	rm.subscriptions.Range(collect)
+	subs := rm.allSubscriptions()
 	rm.pendingJoins.Clear()
 	rm.subscriptions.Clear()
 	rm.subMu.Unlock()
@@ -656,6 +650,18 @@ func (rm *RelayManager) Close() error {
 	}
 
 	return nil
+}
+
+// allSubscriptions lists every subscription, those still waiting for their batch
+// too. The caller holds subMu.
+func (rm *RelayManager) allSubscriptions() (subs []*Subscription) {
+	collect := func(_ SubscriptionKey, sub *Subscription) bool {
+		subs = append(subs, sub)
+		return true
+	}
+	rm.pendingJoins.Range(collect)
+	rm.subscriptions.Range(collect)
+	return subs
 }
 
 // sendTeardown ends the tunnel at the relay, if one is up. A relay that does
@@ -754,7 +760,8 @@ func (rm *RelayManager) SubscribeHolder(key SubscriptionKey, callbacks Subscript
 	defer rm.mu.RUnlock()
 	state := rm.State()
 
-	if state == RelayStateClosed || state == RelayStateError {
+	// Only Open sets ctx, which the subscription's derives from.
+	if rm.ctx == nil || state == RelayStateClosed || state == RelayStateError {
 		return nil, 0, fmt.Errorf("relay manager not active: %s", state)
 	}
 
@@ -1578,16 +1585,23 @@ func (rm *RelayManager) reconnectWithBackoff() {
 	}
 
 	if err := backoff.RetryNotify(operation, b, notify); err != nil {
-		if !rm.setState(RelayStateError) {
+		// Under mu, a Subscribe has either stored its subscription or will find Error.
+		rm.mu.Lock()
+		failed := rm.setState(RelayStateError)
+		rm.mu.Unlock()
+		if !failed {
 			return
 		}
-		rm.subscriptions.Range(func(key SubscriptionKey, sub *Subscription) bool {
+		rm.subMu.Lock()
+		subs := rm.allSubscriptions()
+		rm.subMu.Unlock()
+		for _, sub := range subs {
 			sub.setState(SubscriptionStateError)
-			if sub.cb().OnError != nil {
-				sub.cb().OnError(err)
+			if cb := sub.cb(); cb.OnError != nil {
+				cb.OnError(err)
 			}
-			return true
-		})
+			sub.closeData()
+		}
 		return
 	}
 
