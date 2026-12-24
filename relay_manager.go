@@ -1474,7 +1474,14 @@ func (rm *RelayManager) reconnectWithBackoff() {
 		// generation's handshake response after the socket is reopened.
 		_ = rm.transport.Close()
 		rm.waitLoops()
-		if err := rm.transport.Open(rm.ctx); err != nil {
+		// Under mu, a Close has either cancelled ctx or will close the new socket.
+		rm.mu.Lock()
+		err := rm.ctx.Err()
+		if err == nil {
+			err = rm.transport.Open(rm.ctx)
+		}
+		rm.mu.Unlock()
+		if err != nil {
 			return err
 		}
 

@@ -484,6 +484,52 @@ func TestNoJoinFollowsTheTeardown(t *testing.T) {
 	})
 }
 
+// closeHookTransport runs onClose once, before the next Close.
+type closeHookTransport struct {
+	Transport
+	onClose func()
+}
+
+func (t *closeHookTransport) Close() error {
+	if hook := t.onClose; hook != nil {
+		t.onClose = nil
+		hook()
+	}
+	return t.Transport.Close()
+}
+
+// TestCloseDuringAReconnectOpensNoTunnel: a reconnect that opened its new socket
+// after the Close would join there, and nothing would tear that tunnel down.
+func TestCloseDuringAReconnectOpensNoTunnel(t *testing.T) {
+	fr := newFakeRelay(t, withGatewayAddress(), withQueryIntervalCode(0x7f))
+	rm := newTestManager(t, fr)
+	rm.config.InitialBackoff = time.Millisecond
+	transport := &closeHookTransport{}
+	rm.config.TransportFactory = func(tc TransportConfig) (Transport, error) {
+		var err error
+		transport.Transport, err = CreatePlatformTransport(tc)
+		return transport, err
+	}
+	if err := rm.Open(context.Background()); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	// The reconnect closes the old socket just before it opens the new one.
+	transport.onClose = func() {
+		if err := rm.Close(); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+	}
+
+	rm.reconnectWithBackoff()
+
+	if n := fr.discoveries.Load(); n != 1 {
+		t.Errorf("%d Relay Discoveries, want only the first tunnel's", n)
+	}
+	if err := transport.SetReadDeadline(time.Time{}); err == nil {
+		t.Error("the reconnect left its new socket open")
+	}
+}
+
 // TestReconnectTearsTheOldTunnelDown: a reconnect joins from a new port, so the
 // tunnel it gives up must be torn down, or a source that was only paused is sent
 // to both.
