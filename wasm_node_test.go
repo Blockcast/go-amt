@@ -49,8 +49,9 @@ func TestWASMTestsPassUnderNode(t *testing.T) {
 	runner := filepath.Join(strings.TrimSpace(string(goroot)), "lib", "wasm", "wasm_exec_node.js")
 	cmd := exec.Command("go", "test", "-count=1", "-v",
 		"-run", "^("+strings.Join(names, "|")+")$", "-exec", "node --stack-size=8192 "+runner, ".")
-	// The js/wasm runtime has one thread, and dies on a GOMAXPROCS above 1.
-	cmd.Env = append(cmd.Environ(), "GOOS=js", "GOARCH=wasm", "GOMAXPROCS=1")
+	// The js/wasm runtime has one thread, and dies on an inherited GOMAXPROCS
+	// above 1. Clear it: a 1 here would also build on one core.
+	cmd.Env = append(cmd.Environ(), "GOOS=js", "GOARCH=wasm", "GOMAXPROCS=")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("go test for js/wasm: %v\n%s", err, out)

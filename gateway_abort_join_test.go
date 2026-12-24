@@ -164,16 +164,25 @@ func TestCloseResendsALostRequest(t *testing.T) {
 
 // A caller blocked in a read takes the Query that Close asked for, and tears the
 // tunnel down with it. Close must not report the socket that closed as a
-// failure, nor end the read with a timeout when its first Request is lost.
+// failure, nor a resend the library then refuses, nor end the read with a
+// timeout when its first Request is lost.
 func TestCloseSucceedsWhenAReaderTakesTheQuery(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		lost int64
+		name   string
+		lost   int64
+		answer time.Duration // how long the reader takes to answer the Query
 	}{
 		{name: "prompt Query"},
 		{name: "lost Request", lost: 1},
+		{name: "refused resend", answer: handshakeRetransmit + 200*time.Millisecond},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			betweenQueryAndUpdate = func(g *Gateway) {
+				if g.leave.Load() {
+					time.Sleep(tc.answer)
+				}
+			}
+			t.Cleanup(func() { betweenQueryAndUpdate = nil })
 			fr := newFakeRelay(t, withGatewayAddress())
 			mc := &MulticastConn{
 				SrcAddr:   netip.MustParseAddr("192.0.2.1"),
@@ -201,6 +210,9 @@ func TestCloseSucceedsWhenAReaderTakesTheQuery(t *testing.T) {
 				t.Errorf("ReadFrom = %v, want net.ErrClosed", err)
 			}
 			fr.waitTeardowns(1)
+			if err := mc.Close(); err != nil {
+				t.Errorf("second Close: %v", err)
+			}
 		})
 	}
 }
