@@ -250,12 +250,22 @@ func (s *Subscription) closeData() {
 	}
 }
 
+// setState moves the subscription to state. Closed is final.
 func (s *Subscription) setState(state SubscriptionState) {
-	old := s.State()
-	s.state.Store(state)
-	if s.cb().OnStateChange != nil && old != state {
-		s.cb().OnStateChange(old, state)
+	for old := s.State(); old != SubscriptionStateClosed && !s.moveState(old, state); old = s.State() {
 	}
+}
+
+// moveState moves the subscription to state if it is still in old, and reports
+// whether it did.
+func (s *Subscription) moveState(old, state SubscriptionState) bool {
+	if !s.state.CompareAndSwap(old, state) {
+		return false
+	}
+	if cb := s.cb(); cb.OnStateChange != nil && old != state {
+		cb.OnStateChange(old, state)
+	}
+	return true
 }
 
 // RelayManagerConfig contains configuration for RelayManager
@@ -385,12 +395,13 @@ type RelayManager struct {
 	pendingJoins  *xsync.MapOf[SubscriptionKey, *Subscription]
 
 	ctx             context.Context
-	cancel          context.CancelFunc
+	cancel          atomic.Pointer[context.CancelFunc] // Close reads it before it takes mu
 	mu              sync.RWMutex
+	reconnectMu     sync.Mutex // orders a reconnect's restore before the next one's suspend
 	handshakeMu     sync.Mutex
 	receiveMu       sync.Mutex
-	queryMu         sync.Mutex // keeps a Teardown out of answerQuery
-	joinMu          sync.Mutex // keeps a Teardown out of sendJoin
+	queryMu         sync.Mutex // keeps a Teardown out of a Query's answer
+	joinMu          sync.Mutex // keeps a Teardown out of a join or leave being sent
 	loopsMu         sync.Mutex
 	loopsCancel     context.CancelFunc
 	loopsWG         sync.WaitGroup
@@ -436,6 +447,20 @@ func NewRelayManager(config RelayManagerConfig) *RelayManager {
 	return rm
 }
 
+// errTunnelClosed reports a step dropped because the tunnel it was for has been
+// given up, by Close or by a reconnect.
+var errTunnelClosed = errors.New("tunnel closed")
+
+// setState moves the manager to state and reports whether it did. Closed is final.
+func (rm *RelayManager) setState(state RelayState) bool {
+	for old := rm.State(); old != RelayStateClosed; old = rm.State() {
+		if rm.state.CompareAndSwap(old, state) {
+			return true
+		}
+	}
+	return false
+}
+
 // Open initializes and connects the relay manager
 func (rm *RelayManager) Open(ctx context.Context) error {
 	rm.mu.Lock()
@@ -445,7 +470,12 @@ func (rm *RelayManager) Open(ctx context.Context) error {
 		return fmt.Errorf("relay manager not in idle state: %s", rm.State())
 	}
 
-	rm.ctx, rm.cancel = context.WithCancel(ctx)
+	ctx, cancel := context.WithCancel(ctx)
+	rm.ctx = ctx
+	rm.cancel.Store(&cancel)
+	if rm.State() == RelayStateClosed {
+		cancel() // that Close may have come before the Store
+	}
 
 	// Perform DRIAD discovery if enabled and no relay address provided
 	candidates := []net.UDPAddr{rm.config.RelayAddr}
@@ -484,7 +514,9 @@ func (rm *RelayManager) Open(ctx context.Context) error {
 	for _, relayAddr := range candidates {
 		err := rm.openRelay(relayAddr)
 		if err == nil {
-			rm.state.Store(RelayStateActive)
+			if !rm.setState(RelayStateActive) {
+				return errTunnelClosed // Close is waiting for mu, and tears it down
+			}
 			now := time.Now()
 			rm.lastAnyMessage.Store(now)
 			rm.lastDataMessage.Store(now)
@@ -568,15 +600,15 @@ func (rm *RelayManager) openRelay(relayAddr net.UDPAddr) error {
 
 // Close shuts down the relay manager
 func (rm *RelayManager) Close() error {
+	// Before mu, which is locked while the transport opens: ctx ends that Open.
+	rm.state.Store(RelayStateClosed)
+	if cancel := rm.cancel.Load(); cancel != nil {
+		(*cancel)()
+	}
+
 	rm.mu.Lock()
 	defer rm.mu.Unlock()
-
-	if rm.cancel != nil {
-		rm.cancel()
-	}
 	rm.stopLoops()
-
-	rm.state.Store(RelayStateClosed)
 
 	// Send teardown if connected, while the subscriptions it may have to leave
 	// are still listed
@@ -585,16 +617,25 @@ func (rm *RelayManager) Close() error {
 		rm.protocol.Close()
 	}
 
-	// Close all subscriptions
-	rm.subscriptions.Range(func(key SubscriptionKey, sub *Subscription) bool {
+	// Close all subscriptions, those not joined yet too
+	var subs []*Subscription
+	collect := func(_ SubscriptionKey, sub *Subscription) bool {
+		subs = append(subs, sub)
+		return true
+	}
+	rm.subMu.Lock()
+	rm.pendingJoins.Range(collect)
+	rm.subscriptions.Range(collect)
+	rm.pendingJoins.Clear()
+	rm.subscriptions.Clear()
+	rm.subMu.Unlock()
+	for _, sub := range subs {
 		sub.setState(SubscriptionStateClosed)
 		if sub.cancel != nil {
 			sub.cancel()
 		}
 		sub.closeData()
-		return true
-	})
-	rm.subscriptions.Clear()
+	}
 
 	if rm.transport != nil {
 		err := rm.transport.Close()
@@ -613,7 +654,7 @@ func (rm *RelayManager) sendTeardown() {
 	defer rm.queryMu.Unlock()
 	rm.joinMu.Lock()
 	defer rm.joinMu.Unlock()
-	// A reconnect whose join failed retries from Querying, where sendJoin sends.
+	// A reconnect whose join failed retries from Querying, where sendJoins sends.
 	rm.state.CompareAndSwap(RelayStateQuerying, RelayStateReconnecting)
 	teardown, err := rm.protocol.CreateTeardownMessage()
 	if err == nil {
@@ -694,9 +735,10 @@ func (rm *RelayManager) SubscribeHolder(key SubscriptionKey, callbacks Subscript
 		return nil, 0, fmt.Errorf("subscription source and group must be addresses of one family: (%s,%s)", key.Source, key.Group)
 	}
 
+	// Locked to the end, so that Close finds the subscription or this finds Closed.
 	rm.mu.RLock()
+	defer rm.mu.RUnlock()
 	state := rm.State()
-	rm.mu.RUnlock()
 
 	if state == RelayStateClosed || state == RelayStateError {
 		return nil, 0, fmt.Errorf("relay manager not active: %s", state)
@@ -787,6 +829,7 @@ func (rm *RelayManager) UnsubscribeHolder(key SubscriptionKey, id uint64) error 
 	// A relay keeps the previous membership until it receives a leave report.
 	// Preserve other sources in the same group with a source-specific leave.
 	var leaveErr error
+	rm.joinMu.Lock()
 	if rm.State() == RelayStateActive || rm.State() == RelayStateQuerying {
 		if !rm.sourceGroupSubscribed(key) {
 			// Do not swallow this. A leave that is never sent leaves the relay
@@ -800,6 +843,7 @@ func (rm *RelayManager) UnsubscribeHolder(key SubscriptionKey, id uint64) error 
 			}
 		}
 	}
+	rm.joinMu.Unlock()
 
 	// Re-send batched membership update without this subscription
 	rm.scheduleBatchedJoin()
@@ -869,6 +913,8 @@ func (rm *RelayManager) retransmitLeave(key SubscriptionKey, report []byte) {
 			return
 		case <-timer.C:
 		}
+		rm.joinMu.Lock()
+		defer rm.joinMu.Unlock()
 		if state := rm.State(); state != RelayStateActive && state != RelayStateQuerying {
 			return
 		}
@@ -954,7 +1000,9 @@ func (rm *RelayManager) performHandshake() error {
 	rm.handshakeMu.Lock()
 	defer rm.handshakeMu.Unlock()
 
-	rm.state.Store(RelayStateDiscovering)
+	if !rm.setState(RelayStateDiscovering) {
+		return errTunnelClosed
+	}
 
 	// Send discovery
 	discovery, err := rm.protocol.CreateDiscoveryMessage()
@@ -1011,7 +1059,9 @@ func (rm *RelayManager) performHandshake() error {
 				continue
 			}
 			advertised = true
-			rm.state.Store(RelayStateRequesting)
+			if !rm.setState(RelayStateRequesting) {
+				return errTunnelClosed
+			}
 			if err := rm.protocol.HandleAdvertisement(buffer[:n]); err != nil {
 				return fmt.Errorf("failed to handle advertisement: %w", err)
 			}
@@ -1033,7 +1083,12 @@ func (rm *RelayManager) performHandshake() error {
 			resendAt = time.Now().Add(handshakeRetransmit)
 
 		case m.MembershipQueryType:
-			rm.state.Store(RelayStateQuerying)
+			// A Teardown waits for the Update, as in answerQuery.
+			rm.queryMu.Lock()
+			defer rm.queryMu.Unlock()
+			if !rm.setState(RelayStateQuerying) {
+				return errTunnelClosed
+			}
 			_, interval, err := rm.protocol.HandleQuery(buffer[:n])
 			if err != nil {
 				return fmt.Errorf("failed to handle query: %w", err)
@@ -1105,11 +1160,7 @@ func (rm *RelayManager) scheduleBatchedJoin() {
 		rm.joinTimer = time.AfterFunc(50*time.Millisecond, func() {
 			rm.joinPending.Store(false)
 			joining := rm.pendingJoins.Size() > 0
-			if err := rm.sendBatchedMembershipUpdate(); err != nil {
-				// Log error but don't fail
-				_ = err
-				return
-			}
+			_ = rm.sendBatchedMembershipUpdate()
 			// A join is a state-change report too (RFC 3376 §5.1). A lost
 			// one left the gateway without data until the next keepalive
 			// refresh, 12.5 s later against the production relay
@@ -1131,29 +1182,50 @@ func (rm *RelayManager) sendBatchedMembershipUpdate() error {
 		return nil
 	}
 
-	// Collect all subscriptions grouped by source
-	sourceGroups := make(map[netip.Addr][]netip.Addr)
-
-	// Process pending joins
+	// Process pending joins. subMu keeps a Subscribe or Unsubscribe out of the
+	// move, and is released before the callbacks, which may call either.
+	var pending []*Subscription
+	rm.subMu.Lock()
 	rm.pendingJoins.Range(func(key SubscriptionKey, sub *Subscription) bool {
-		sourceGroups[key.Source] = append(sourceGroups[key.Source], key.Group)
-		sub.setState(SubscriptionStateJoining)
+		pending = append(pending, sub)
 		rm.subscriptions.Store(key, sub)
 		return true
 	})
 	rm.pendingJoins.Clear()
+	rm.subMu.Unlock()
+	for _, sub := range pending {
+		sub.moveState(SubscriptionStateInitializing, SubscriptionStateJoining)
+	}
 
-	// Add existing active subscriptions
+	joined, err := rm.sendJoins()
+	if err != nil {
+		return err
+	}
+	for _, sub := range joined {
+		sub.moveState(SubscriptionStateJoining, SubscriptionStateActive)
+	}
+	return nil
+}
+
+// sendJoins sends a join for every subscription and returns them, or drops it
+// with errTunnelClosed when the tunnel has been given up: after the Teardown it
+// would ask the relay for the tunnel again. What was Joining then stays so, and a
+// reconnect joins it on the new tunnel.
+func (rm *RelayManager) sendJoins() ([]*Subscription, error) {
+	rm.joinMu.Lock()
+	defer rm.joinMu.Unlock()
+	if state := rm.State(); state != RelayStateActive && state != RelayStateQuerying {
+		return nil, errTunnelClosed
+	}
+
+	// Collect all subscriptions grouped by source
+	var subs []*Subscription
+	sourceGroups := make(map[netip.Addr][]netip.Addr)
 	rm.subscriptions.Range(func(key SubscriptionKey, sub *Subscription) bool {
-		if sub.State() == SubscriptionStateActive || sub.State() == SubscriptionStateSuspended {
-			sourceGroups[key.Source] = append(sourceGroups[key.Source], key.Group)
-		}
+		subs = append(subs, sub)
+		sourceGroups[key.Source] = append(sourceGroups[key.Source], key.Group)
 		return true
 	})
-
-	if len(sourceGroups) == 0 {
-		return nil
-	}
 
 	// Create and send a report for each source: IGMPv3 for an IPv4 source,
 	// MLDv2 for an IPv6 one. Subscribe keeps every group in its source's family.
@@ -1169,43 +1241,18 @@ func (rm *RelayManager) sendBatchedMembershipUpdate() error {
 			report, err = rm.protocol.CreateIGMPJoinReportMulti(source, groups)
 		}
 		if err != nil {
-			return fmt.Errorf("failed to create membership report: %w", err)
+			return nil, fmt.Errorf("failed to create membership report: %w", err)
 		}
 
-		if err := rm.sendJoin(report); err != nil {
-			return err
+		update, err := rm.protocol.CreateMembershipUpdate(report)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create membership update: %w", err)
+		}
+		if err := rm.transport.Send(update); err != nil {
+			return nil, fmt.Errorf("failed to send membership update: %w", err)
 		}
 	}
-
-	// Mark all joining subscriptions as active
-	rm.subscriptions.Range(func(key SubscriptionKey, sub *Subscription) bool {
-		if sub.State() == SubscriptionStateJoining {
-			sub.setState(SubscriptionStateActive)
-		}
-		return true
-	})
-
-	return nil
-}
-
-// sendJoin sends a join report, or drops it when the tunnel has been given up
-// since the batch was collected: after the Teardown it would ask the relay for
-// the tunnel again. The lock does not cover the whole batch, whose
-// OnStateChange callbacks may call Close.
-func (rm *RelayManager) sendJoin(report []byte) error {
-	rm.joinMu.Lock()
-	defer rm.joinMu.Unlock()
-	if state := rm.State(); state != RelayStateActive && state != RelayStateQuerying {
-		return rm.ctx.Err() // nil in a reconnect, which joins on the new tunnel
-	}
-	update, err := rm.protocol.CreateMembershipUpdate(report)
-	if err != nil {
-		return fmt.Errorf("failed to create membership update: %w", err)
-	}
-	if err := rm.transport.Send(update); err != nil {
-		return fmt.Errorf("failed to send membership update: %w", err)
-	}
-	return nil
+	return subs, nil
 }
 
 // startLoops launches one read/keepalive pair and records its generation.
@@ -1435,20 +1482,13 @@ func (rm *RelayManager) keepaliveLoop(ctx context.Context, generation uint64) {
 
 // reconnectWithBackoff attempts to reconnect with exponential backoff
 func (rm *RelayManager) reconnectWithBackoff() {
-	rm.mu.Lock()
-	if rm.State() == RelayStateReconnecting || rm.State() == RelayStateClosed {
-		rm.mu.Unlock()
+	// The loops run only in Active, so in any other state this is a second trigger.
+	if !rm.state.CompareAndSwap(RelayStateActive, RelayStateReconnecting) {
 		return
 	}
-	rm.state.Store(RelayStateReconnecting)
-	rm.mu.Unlock()
+	rm.reconnectMu.Lock()
+	defer rm.reconnectMu.Unlock()
 	rm.stopLoops()
-
-	// Suspend all subscriptions
-	rm.subscriptions.Range(func(key SubscriptionKey, sub *Subscription) bool {
-		sub.setState(SubscriptionStateSuspended)
-		return true
-	})
 
 	// Configure exponential backoff
 	b := backoff.NewExponentialBackOff()
@@ -1467,13 +1507,20 @@ func (rm *RelayManager) reconnectWithBackoff() {
 		// The next tunnel joins from a new port. Silence does not mean the relay
 		// dropped this one: when the source resumes it would send to both.
 		rm.sendTeardown()
-		rm.protocol.Reset()
+
+		// Suspend all subscriptions. In each attempt, as a join sent while the last
+		// one backed off made its subscription Active.
+		rm.subscriptions.Range(func(key SubscriptionKey, sub *Subscription) bool {
+			sub.setState(SubscriptionStateSuspended)
+			return true
+		})
 
 		// Close the transport and wait for the old reader before reopening it.
 		// Otherwise a receive blocked in the old generation can consume the new
 		// generation's handshake response after the socket is reopened.
 		_ = rm.transport.Close()
 		rm.waitLoops()
+		rm.protocol.Reset() // after the old keepalive, whose Request would start the new exchange
 		// Under mu, a Close has either cancelled ctx or will close the new socket.
 		rm.mu.Lock()
 		err := rm.ctx.Err()
@@ -1499,7 +1546,9 @@ func (rm *RelayManager) reconnectWithBackoff() {
 	}
 
 	if err := backoff.RetryNotify(operation, b, notify); err != nil {
-		rm.state.Store(RelayStateError)
+		if !rm.setState(RelayStateError) {
+			return
+		}
 		rm.subscriptions.Range(func(key SubscriptionKey, sub *Subscription) bool {
 			sub.setState(SubscriptionStateError)
 			if sub.cb().OnError != nil {
@@ -1510,15 +1559,21 @@ func (rm *RelayManager) reconnectWithBackoff() {
 		return
 	}
 
-	rm.state.Store(RelayStateActive)
+	// Under mu, a Close has either set Closed or will stop these loops.
+	rm.mu.Lock()
+	if !rm.setState(RelayStateActive) {
+		rm.mu.Unlock()
+		return
+	}
 	now := time.Now()
 	rm.lastAnyMessage.Store(now)
 	rm.lastDataMessage.Store(now)
 	rm.startLoops()
+	rm.mu.Unlock()
 
-	// Restore all subscriptions
+	// Restore the suspended subscriptions. The batch above restored any it found Joining.
 	rm.subscriptions.Range(func(key SubscriptionKey, sub *Subscription) bool {
-		sub.setState(SubscriptionStateActive)
+		sub.moveState(SubscriptionStateSuspended, SubscriptionStateActive)
 		return true
 	})
 }

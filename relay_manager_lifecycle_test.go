@@ -1,0 +1,623 @@
+package amt
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	m "github.com/blockcast/go-amt/messages"
+)
+
+// hookTransport runs a hook before each Open and Send, whose error it returns,
+// and after each Receive.
+type hookTransport struct {
+	Transport
+	onOpen    func(ctx context.Context) error
+	onSend    func(b []byte) error
+	onReceive func(b []byte)
+}
+
+func (t *hookTransport) Open(ctx context.Context) error {
+	if t.onOpen != nil {
+		if err := t.onOpen(ctx); err != nil {
+			return err
+		}
+	}
+	return t.Transport.Open(ctx)
+}
+
+func (t *hookTransport) Send(b []byte) error {
+	if t.onSend != nil {
+		if err := t.onSend(b); err != nil {
+			return err
+		}
+	}
+	return t.Transport.Send(b)
+}
+
+func (t *hookTransport) Receive(b []byte) (int, net.Addr, error) {
+	n, addr, err := t.Transport.Receive(b)
+	if err == nil && t.onReceive != nil {
+		t.onReceive(b[:n])
+	}
+	return n, addr, err
+}
+
+// newHookedManager is newTestManager over h, with no timed keepalive, join or
+// leave to add to what a test does itself.
+func newHookedManager(t *testing.T, h *hookTransport, opts ...fakeRelayOption) (*fakeRelay, *RelayManager) {
+	t.Helper()
+	fr := newFakeRelay(t, append(opts, withGatewayAddress(), withQueryIntervalCode(0x7f))...)
+	rm := newTestManager(t, fr)
+	rm.reportRetransmitDelay = func() time.Duration { return time.Hour }
+	rm.config.InitialBackoff = time.Millisecond
+	rm.config.TransportFactory = func(tc TransportConfig) (Transport, error) {
+		var err error
+		h.Transport, err = CreatePlatformTransport(tc)
+		return h, err
+	}
+	return fr, rm
+}
+
+func mustOpen(t *testing.T, rm *RelayManager) {
+	t.Helper()
+	if err := rm.Open(context.Background()); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+}
+
+func lifecycleKey(i int) SubscriptionKey {
+	return SubscriptionKey{Source: testHarnessSource, Group: netip.AddrFrom4([4]byte{232, 1, 3, byte(i)}), Port: testHarnessPort}
+}
+
+func within(t *testing.T, d time.Duration, what string, done <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-done:
+	case <-time.After(d):
+		t.Fatalf("%s did not finish in %v", what, d)
+	}
+}
+
+func inBackground(f func()) <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f()
+	}()
+	return done
+}
+
+// TestReconnectJoinsWhatItInterrupted: a reconnect that starts inside a batched
+// join drops it. The subscriptions must not be reported Active before the new
+// tunnel is up, and each must be joined there.
+func TestReconnectJoinsWhatItInterrupted(t *testing.T) {
+	for _, subs := range []int{1, 2} {
+		t.Run(fmt.Sprintf("%d subscriptions", subs), func(t *testing.T) {
+			fr, rm := newHookedManager(t, &hookTransport{}, withAdvertisementDelays(0, 200*time.Millisecond))
+			mustOpen(t, rm)
+
+			reconnected := make(chan struct{})
+			var joining atomic.Int32
+			for i := range subs {
+				if _, err := rm.Subscribe(lifecycleKey(i), SubscriptionCallbacks{OnStateChange: func(_, s SubscriptionState) {
+					switch s {
+					case SubscriptionStateJoining:
+						if joining.Add(1) > 1 {
+							return
+						}
+						go func() {
+							rm.reconnectWithBackoff()
+							close(reconnected)
+						}()
+						for rm.State() != RelayStateDiscovering {
+							time.Sleep(time.Millisecond)
+						}
+					case SubscriptionStateActive:
+						if state := rm.State(); state != RelayStateQuerying && state != RelayStateActive {
+							t.Errorf("reported Active while the tunnel was %v", state)
+							<-reconnected // a slow callback keeps the others Joining
+						}
+					}
+				}}); err != nil {
+					t.Fatalf("Subscribe: %v", err)
+				}
+			}
+			within(t, 5*time.Second, "the reconnect", reconnected)
+
+			missing := map[netip.Addr]bool{}
+			for i := range subs {
+				missing[lifecycleKey(i).Group] = true
+			}
+			for len(missing) > 0 {
+				u, err := fr.WaitForUpdate(time.Second)
+				if err != nil {
+					t.Fatalf("not joined on the new tunnel: %v", missing)
+				}
+				for group := range missing {
+					if isJoinRecord(u) && bytes.Contains(u, group.AsSlice()) {
+						delete(missing, group)
+					}
+				}
+			}
+			for i := range subs {
+				waitFor(t, 2*time.Second, func() bool {
+					sub, ok := rm.subscriptions.Load(lifecycleKey(i))
+					return ok && sub.State() == SubscriptionStateActive
+				}, "the subscription to be Active")
+			}
+		})
+	}
+}
+
+// TestReconnectReportsNoSubscriptionActive: a subscription may read Active only
+// once its join is on the current tunnel, whatever else moves its state.
+func TestReconnectReportsNoSubscriptionActive(t *testing.T) {
+	assertNoneActive := func(t *testing.T, fr *fakeRelay, rm *RelayManager, discoveries int64) {
+		t.Helper()
+		waitFor(t, 2*time.Second, func() bool { return fr.discoveries.Load() == discoveries }, "the Discovery")
+		rm.subscriptions.Range(func(key SubscriptionKey, sub *Subscription) bool {
+			active := sub.State() == SubscriptionStateActive
+			// Read second: a slow run may have the new tunnel by now.
+			if state := rm.State(); active && state != RelayStateQuerying && state != RelayStateActive {
+				t.Errorf("%v is Active while the manager is %v", key, state)
+			}
+			return true
+		})
+	}
+
+	t.Run("the last reconnect was still restoring", func(t *testing.T) {
+		fr, rm := newHookedManager(t, &hookTransport{}, withAdvertisementDelays(0, 0, 500*time.Millisecond))
+		mustOpen(t, rm)
+		restoring, slow := make(chan struct{}), make(chan struct{})
+		first := sync.OnceFunc(func() { close(restoring); <-slow })
+		release := sync.OnceFunc(func() { close(slow) })
+		defer release()
+		for i := range 2 {
+			sub, err := rm.Subscribe(lifecycleKey(i), SubscriptionCallbacks{OnStateChange: func(old, s SubscriptionState) {
+				if old == SubscriptionStateSuspended && s == SubscriptionStateActive {
+					first()
+				}
+			}})
+			if err != nil {
+				t.Fatalf("Subscribe: %v", err)
+			}
+			waitFor(t, 2*time.Second, func() bool { return sub.State() == SubscriptionStateActive }, "the subscription to be Active")
+		}
+
+		one := inBackground(rm.reconnectWithBackoff)
+		within(t, 2*time.Second, "the first restore", restoring)
+		two := inBackground(rm.reconnectWithBackoff)
+		time.Sleep(100 * time.Millisecond) // let it suspend, if it does not wait
+		release()
+		within(t, 2*time.Second, "the first reconnect", one)
+		assertNoneActive(t, fr, rm, 3)
+		within(t, 5*time.Second, "the second reconnect", two)
+	})
+
+	t.Run("a batch was about to move it on", func(t *testing.T) {
+		fr, rm := newHookedManager(t, &hookTransport{}, withAdvertisementDelays(0, 500*time.Millisecond))
+		mustOpen(t, rm)
+		rm.joinPending.Store(true) // the join is sent below
+		if _, err := rm.Subscribe(lifecycleKey(0), SubscriptionCallbacks{}); err != nil {
+			t.Fatalf("Subscribe: %v", err)
+		}
+
+		rm.subMu.Lock() // stops the batch behind its state check
+		batch := inBackground(func() { _ = rm.sendBatchedMembershipUpdate() })
+		time.Sleep(50 * time.Millisecond)
+		done := inBackground(rm.reconnectWithBackoff)
+		waitFor(t, 2*time.Second, func() bool { return fr.discoveries.Load() == 2 }, "the Discovery")
+		rm.subMu.Unlock()
+		within(t, 2*time.Second, "the batch", batch)
+		assertNoneActive(t, fr, rm, 2)
+		within(t, 5*time.Second, "the reconnect", done)
+	})
+
+	t.Run("its batch has not sent the join yet", func(t *testing.T) {
+		var rm *RelayManager
+		late := &Subscription{key: lifecycleKey(1), dataChan: make(chan *DataPacket, 1)}
+		late.state.Store(SubscriptionStateJoining)
+		var joins atomic.Int32
+		// The reconnect has collected its own batch by the time it sends the join.
+		_, rm = newHookedManager(t, &hookTransport{onSend: func(b []byte) error {
+			if isJoinRecord(b) && joins.Add(1) == 2 {
+				rm.subscriptions.Store(late.key, late)
+			}
+			return nil
+		}})
+		mustOpen(t, rm)
+		subscribeActive(t, rm, lifecycleKey(0))
+
+		rm.reconnectWithBackoff()
+		if state := late.State(); state != SubscriptionStateJoining {
+			t.Errorf("state = %v before its join was sent, want Joining", state)
+		}
+		if err := rm.sendBatchedMembershipUpdate(); err != nil || late.State() != SubscriptionStateActive {
+			t.Errorf("state = %v after its join was sent (%v), want Active", late.State(), err)
+		}
+	})
+
+	t.Run("a join was sent between two attempts", func(t *testing.T) {
+		failed := make(chan struct{})
+		fail := sync.OnceFunc(func() { close(failed) })
+		var sent atomic.Int32
+		h := &hookTransport{onSend: func(b []byte) error {
+			if isJoinRecord(b) && sent.Add(1) == 1 {
+				fail()
+				return errors.New("send failed")
+			}
+			return nil
+		}}
+		fr, rm := newHookedManager(t, h, withAdvertisementDelays(0, 0, 500*time.Millisecond))
+		rm.config.InitialBackoff = 500 * time.Millisecond
+		mustOpen(t, rm)
+		rm.joinPending.Store(true) // keep the join for the reconnect
+		if _, err := rm.Subscribe(lifecycleKey(0), SubscriptionCallbacks{}); err != nil {
+			t.Fatalf("Subscribe: %v", err)
+		}
+
+		done := inBackground(rm.reconnectWithBackoff)
+		within(t, 2*time.Second, "the failed join", failed)
+		if err := rm.sendBatchedMembershipUpdate(); err != nil {
+			t.Fatalf("the join between the attempts: %v", err)
+		}
+		assertNoneActive(t, fr, rm, 3)
+		within(t, 5*time.Second, "the reconnect", done)
+	})
+}
+
+// TestReconnectRunsOnce: both loops can ask for a reconnect. A second one must
+// not close the socket the first is shaking hands on.
+func TestReconnectRunsOnce(t *testing.T) {
+	fr, rm := newHookedManager(t, &hookTransport{}, withAdvertisementDelays(0, 500*time.Millisecond))
+	mustOpen(t, rm)
+
+	done := inBackground(rm.reconnectWithBackoff)
+	waitFor(t, 2*time.Second, func() bool { return fr.discoveries.Load() == 2 }, "the reconnect's Discovery")
+	rm.reconnectWithBackoff()
+	within(t, 5*time.Second, "the reconnect", done)
+
+	if n := fr.discoveries.Load(); n != 2 {
+		t.Errorf("%d Relay Discoveries, want the first tunnel's and one reconnect's", n)
+	}
+}
+
+type resetHookProtocol struct {
+	AMTProtocol
+	onReset func()
+}
+
+func (p *resetHookProtocol) Reset() {
+	p.onReset()
+	p.AMTProtocol.Reset()
+}
+
+// TestReconnectResetsAfterTheOldLoops: a keepalive after the Reset would start
+// the new exchange with a Request, and the Rust library then refuses the
+// Discovery.
+func TestReconnectResetsAfterTheOldLoops(t *testing.T) {
+	_, rm := newHookedManager(t, &hookTransport{})
+	mustOpen(t, rm)
+	waitFor(t, 2*time.Second, func() bool {
+		if rm.receiveMu.TryLock() {
+			rm.receiveMu.Unlock()
+			return false
+		}
+		return true
+	}, "the read loop to be in Receive")
+	rm.protocol = &resetHookProtocol{rm.protocol, func() {
+		select {
+		case <-inBackground(rm.waitLoops):
+		case <-time.After(500 * time.Millisecond):
+			t.Error("the protocol was reset while the old loops ran")
+		}
+	}}
+	rm.reconnectWithBackoff()
+}
+
+// TestCloseReleasesABlockedOpen: a transport may dial in Open until its context
+// is done. The manager's lock is taken meanwhile, so Close must cancel first.
+func TestCloseReleasesABlockedOpen(t *testing.T) {
+	for _, reconnect := range []bool{false, true} {
+		name := "the first Open"
+		if reconnect {
+			name = "a reconnect"
+		}
+		t.Run(name, func(t *testing.T) {
+			var block atomic.Bool
+			dialing := make(chan struct{})
+			_, rm := newHookedManager(t, &hookTransport{onOpen: func(ctx context.Context) error {
+				if !block.Load() {
+					return nil
+				}
+				close(dialing)
+				<-ctx.Done()
+				return ctx.Err()
+			}})
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			var opened, subscribed <-chan struct{}
+			var openErr, subErr error
+			if reconnect {
+				if err := rm.Open(ctx); err != nil {
+					t.Fatalf("Open: %v", err)
+				}
+				block.Store(true)
+				opened = inBackground(rm.reconnectWithBackoff)
+			} else {
+				block.Store(true)
+				opened = inBackground(func() { openErr = rm.Open(ctx) })
+			}
+			within(t, 2*time.Second, "reaching the dial", dialing)
+			subscribed = inBackground(func() { _, subErr = rm.Subscribe(lifecycleKey(0), SubscriptionCallbacks{}) })
+			time.Sleep(20 * time.Millisecond) // let Subscribe reach the lock
+
+			within(t, 2*time.Second, "Close", inBackground(func() { _ = rm.Close() }))
+			within(t, 2*time.Second, name, opened)
+			within(t, 2*time.Second, "Subscribe", subscribed)
+			if !reconnect && openErr == nil {
+				t.Error("Open succeeded on a closed manager")
+			}
+			if subErr == nil {
+				t.Error("Subscribe succeeded on a closed manager")
+			}
+			if state := rm.State(); state != RelayStateClosed {
+				t.Errorf("state = %v, want Closed", state)
+			}
+		})
+	}
+}
+
+// TestClosedIsFinal: whatever a reconnect was doing when Close ran, it leaves the
+// manager Closed.
+func TestClosedIsFinal(t *testing.T) {
+	assertClosed := func(t *testing.T, rm *RelayManager) {
+		t.Helper()
+		if state := rm.State(); state != RelayStateClosed {
+			t.Errorf("state = %v, want Closed", state)
+		}
+		if rm.loopsCancel != nil {
+			t.Error("the reconnect started its loops after the Close")
+		}
+	}
+
+	for name, msg := range map[string]m.MessageType{
+		"at the Advertisement": m.RelayAdvertisementType,
+		"at the Query":         m.MembershipQueryType,
+	} {
+		t.Run(name, func(t *testing.T) {
+			var rm *RelayManager
+			var seen atomic.Int32
+			_, rm = newHookedManager(t, &hookTransport{onReceive: func(b []byte) {
+				if m.MessageType(b[0]&0x0F) == msg && seen.Add(1) == 2 {
+					_ = rm.Close()
+				}
+			}})
+			mustOpen(t, rm)
+			rm.reconnectWithBackoff()
+			assertClosed(t, rm)
+		})
+	}
+
+	t.Run("after the join", func(t *testing.T) {
+		_, rm := newHookedManager(t, &hookTransport{})
+		mustOpen(t, rm)
+		rm.joinPending.Store(true) // keep the join for the reconnect
+		sub, err := rm.Subscribe(lifecycleKey(0), SubscriptionCallbacks{OnStateChange: func(_, s SubscriptionState) {
+			if s == SubscriptionStateActive {
+				_ = rm.Close()
+			}
+		}})
+		if err != nil {
+			t.Fatalf("Subscribe: %v", err)
+		}
+		rm.reconnectWithBackoff()
+		assertClosed(t, rm)
+		if state := sub.State(); state != SubscriptionStateClosed {
+			t.Errorf("subscription state = %v, want Closed", state)
+		}
+	})
+
+	t.Run("as Open answers the Query", func(t *testing.T) {
+		var fr *fakeRelay
+		var rm *RelayManager
+		var closed <-chan struct{}
+		fr, rm = newHookedManager(t, &hookTransport{onSend: func(b []byte) error {
+			if m.MessageType(b[0]&0x0F) == m.MembershipUpdateType {
+				closed = inBackground(func() { _ = rm.Close() })
+				waitFor(t, 2*time.Second, func() bool { return rm.State() == RelayStateClosed }, "Close to start")
+			}
+			return nil
+		}})
+		if err := rm.Open(context.Background()); err == nil {
+			t.Error("Open succeeded on a closed manager")
+		}
+		within(t, 2*time.Second, "Close", closed)
+		assertClosed(t, rm)
+		fr.waitTeardowns(1)
+	})
+
+	t.Run("before the handshake", func(t *testing.T) {
+		_, rm := newHookedManager(t, &hookTransport{})
+		mustOpen(t, rm)
+		_ = rm.Close()
+		if err := rm.performHandshake(); err == nil {
+			t.Error("a handshake succeeded on a closed manager")
+		}
+		assertClosed(t, rm)
+	})
+}
+
+// TestCloseWaitsForAnUpdateBeingSent: an Update after the Teardown asks the relay
+// for the tunnel again. TestNoJoinFollowsTheTeardown covers the joins.
+func TestCloseWaitsForAnUpdateBeingSent(t *testing.T) {
+	isLeave := func(b []byte) bool {
+		rt, _, ok := firstRecord(b)
+		return ok && rt == m.IGMPv3BlockOldSources
+	}
+	for _, tc := range []struct {
+		name string
+		stop func(b []byte) bool
+		nth  int32
+		send func(rm *RelayManager)
+		old  int // Teardowns before the Close
+	}{
+		{"leave", isLeave, 1, func(rm *RelayManager) { _ = rm.Unsubscribe(lifecycleKey(0)) }, 0},
+		{"leave retransmission", isLeave, 2, func(rm *RelayManager) { _ = rm.Unsubscribe(lifecycleKey(0)) }, 0},
+		{"a reconnect's answer to the Query", func(b []byte) bool {
+			return m.MessageType(b[0]&0x0F) == m.MembershipUpdateType && !isJoinRecord(b)
+		}, 2, func(rm *RelayManager) { rm.reconnectWithBackoff() }, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sending, resume := make(chan struct{}), make(chan struct{})
+			release := sync.OnceFunc(func() { close(resume) })
+			defer release()
+			var seen atomic.Int32
+			fr, rm := newHookedManager(t, &hookTransport{onSend: func(b []byte) error {
+				if tc.stop(b) && seen.Add(1) == tc.nth {
+					close(sending)
+					<-resume
+				}
+				return nil
+			}})
+			var joined atomic.Bool
+			rm.reportRetransmitDelay = func() time.Duration {
+				if joined.Load() {
+					return time.Millisecond
+				}
+				return time.Hour
+			}
+			mustOpen(t, rm)
+			subscribeActive(t, rm, lifecycleKey(0))
+			joined.Store(true)
+
+			sent := inBackground(func() { tc.send(rm) })
+			within(t, 2*time.Second, "reaching the Update", sending)
+			closed := inBackground(func() { _ = rm.Close() })
+			time.Sleep(100 * time.Millisecond) // let Close reach the Teardown
+			if got, _ := fr.waitTeardowns(tc.old); len(got) != tc.old {
+				t.Errorf("%d Teardowns before the Update, want %d", len(got), tc.old)
+			}
+			release()
+			within(t, 2*time.Second, "Close", closed)
+			fr.waitTeardowns(tc.old + 1)
+			within(t, 2*time.Second, "the sender", sent)
+		})
+	}
+}
+
+// TestCloseClosesWhatIsNotJoinedYet: a subscription waits for its batch, for the
+// whole of a reconnect if one is running. Close must end it too, or a reader of
+// its DataChan waits for ever.
+func TestCloseClosesWhatIsNotJoinedYet(t *testing.T) {
+	_, rm := newHookedManager(t, &hookTransport{})
+	mustOpen(t, rm)
+	rm.joinPending.Store(true) // keep it pending
+	sub, err := rm.Subscribe(lifecycleKey(0), SubscriptionCallbacks{})
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	_ = rm.Close()
+	if state := sub.State(); state != SubscriptionStateClosed {
+		t.Errorf("state = %v, want Closed", state)
+	}
+	within(t, time.Second, "reading DataChan", inBackground(func() { <-sub.DataChan() }))
+	sub.setState(SubscriptionStateSuspended) // a reconnect that was running still does this
+	if state := sub.State(); state != SubscriptionStateClosed {
+		t.Errorf("state = %v after the Close, want Closed", state)
+	}
+}
+
+// TestSubscribeDuringCloseIsNotStranded: a Subscribe that Close overtakes either
+// fails or is closed with the rest.
+func TestSubscribeDuringCloseIsNotStranded(t *testing.T) {
+	_, rm := newHookedManager(t, &hookTransport{})
+	mustOpen(t, rm)
+
+	rm.subMu.Lock() // stops Subscribe behind its state check
+	var sub *Subscription
+	var err error
+	subscribed := inBackground(func() { sub, err = rm.Subscribe(lifecycleKey(0), SubscriptionCallbacks{}) })
+	time.Sleep(50 * time.Millisecond)
+	closed := inBackground(func() { _ = rm.Close() })
+	time.Sleep(50 * time.Millisecond)
+	rm.subMu.Unlock()
+	within(t, 2*time.Second, "Subscribe", subscribed)
+	within(t, 2*time.Second, "Close", closed)
+
+	if err == nil && sub.State() != SubscriptionStateClosed {
+		t.Errorf("subscribed to a closed manager, state %v", sub.State())
+	}
+}
+
+// TestFailedJoinIsSentAgain: the retransmission carries a join that could not be
+// sent, rather than leave it Joining until the next Query.
+func TestFailedJoinIsSentAgain(t *testing.T) {
+	var joins atomic.Int32
+	_, rm := newHookedManager(t, &hookTransport{onSend: func(b []byte) error {
+		if isJoinRecord(b) && joins.Add(1) == 1 {
+			return errors.New("send failed")
+		}
+		return nil
+	}})
+	rm.reportRetransmitDelay = func() time.Duration { return time.Millisecond }
+	mustOpen(t, rm)
+	subscribeActive(t, rm, lifecycleKey(0))
+}
+
+// TestSubscriptionChangesInsideABatch: the batch moves pending subscriptions on
+// while others subscribe and unsubscribe. Its OnStateChange callback stands in
+// for them here.
+func TestSubscriptionChangesInsideABatch(t *testing.T) {
+	t.Run("Unsubscribe", func(t *testing.T) {
+		fr, rm := newHookedManager(t, &hookTransport{})
+		mustOpen(t, rm)
+		left := make(chan struct{})
+		if _, err := rm.Subscribe(lifecycleKey(0), SubscriptionCallbacks{OnStateChange: func(_, s SubscriptionState) {
+			if s == SubscriptionStateJoining {
+				_ = rm.Unsubscribe(lifecycleKey(0))
+				close(left)
+			}
+		}}); err != nil {
+			t.Fatalf("Subscribe: %v", err)
+		}
+		within(t, 2*time.Second, "Unsubscribe", left)
+		for {
+			u, err := fr.WaitForUpdate(200 * time.Millisecond)
+			if err != nil {
+				break
+			}
+			if isJoinRecord(u) {
+				t.Errorf("joined after the leave: %x", u)
+			}
+		}
+		if n := rm.subscriptions.Size(); n != 0 {
+			t.Errorf("%d subscriptions left, want none", n)
+		}
+	})
+
+	t.Run("Subscribe", func(t *testing.T) {
+		_, rm := newHookedManager(t, &hookTransport{})
+		mustOpen(t, rm)
+		const n = 50
+		if _, err := rm.Subscribe(lifecycleKey(0), SubscriptionCallbacks{OnStateChange: func(_, s SubscriptionState) {
+			for i := 1; s == SubscriptionStateJoining && i < n; i++ {
+				if _, err := rm.Subscribe(lifecycleKey(i), SubscriptionCallbacks{}); err != nil {
+					t.Errorf("Subscribe: %v", err)
+				}
+			}
+		}}); err != nil {
+			t.Fatalf("Subscribe: %v", err)
+		}
+		waitFor(t, 2*time.Second, func() bool { return rm.subscriptions.Size() == n }, "every subscription to be joined")
+	})
+}
