@@ -79,7 +79,7 @@ type fakeRelay struct {
 	queryIntervalCode byte
 
 	// advertisedAddr is the relay address put in the Relay Advertisement. Set
-	// it through withAdvertisedAddress. Guarded by mu.
+	// it through withAdvertisedAddress, and advertise once serving. Guarded by mu.
 	advertisedAddr net.IP
 
 	// listenAddr, when set, is where the relay listens instead of an ephemeral
@@ -163,6 +163,13 @@ func withDiscoveryFor(relay *fakeRelay, fromUnicast bool) fakeRelayOption {
 			fr.advertiser = relay.conn
 		}
 	}
+}
+
+// advertise changes the relay address later Relay Advertisements carry.
+func (fr *fakeRelay) advertise(ip net.IP) {
+	fr.mu.Lock()
+	defer fr.mu.Unlock()
+	fr.advertisedAddr = ip.To4()
 }
 
 // withGatewayAddress makes the relay support Teardown (RFC 7450 section 5.1.4.5).
