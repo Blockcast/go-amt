@@ -156,12 +156,11 @@ func (p *PureGoProtocol) HandleQuery(data []byte) ([]byte, time.Duration, error)
 		}
 	}
 
-	// Only a Query answering our Request, as on the Rust path. Checked before
-	// any state changes, as the Query can now cause a Teardown.
-	if mqm.Nonce != p.nonce {
+	// RFC 7450 section 5.2.3.5.4: only the answer to this gateway's Request counts.
+	if p.state < AMTStateRequesting || mqm.Nonce != p.nonce {
 		return nil, 0, &ProtocolError{
 			State:   p.state,
-			Message: "membership query nonce mismatch",
+			Message: "query does not answer the last request",
 		}
 	}
 
@@ -172,7 +171,7 @@ func (p *PureGoProtocol) HandleQuery(data []byte) ([]byte, time.Duration, error)
 		p.rebindTeardown, _ = p.teardownLocked()
 	}
 
-	// Store the response MAC for later use
+	// Store response MAC for later use
 	p.responseMAC = mqm.ResponseMAC
 	p.gatewayPort = mqm.GatewayPortNumber
 	p.gatewayIP = mqm.GatewayIPAddress

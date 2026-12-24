@@ -105,6 +105,13 @@ func (p *CGOProtocol) HandleAdvertisement(data []byte) error {
 		}
 	}
 
+	if len(data) == 0 {
+		return &ProtocolError{
+			State:   p.state,
+			Message: "empty advertisement",
+		}
+	}
+
 	result := C.amt_gateway_handle_advertisement(
 		p.handle,
 		(*C.uint8_t)(unsafe.Pointer(&data[0])),
@@ -153,6 +160,13 @@ func (p *CGOProtocol) HandleQuery(data []byte) ([]byte, time.Duration, error) {
 		return nil, 0, &ProtocolError{
 			State:   p.state,
 			Message: "protocol not initialized",
+		}
+	}
+
+	if len(data) == 0 {
+		return nil, 0, &ProtocolError{
+			State:   p.state,
+			Message: "empty query",
 		}
 	}
 

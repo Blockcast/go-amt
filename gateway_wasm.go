@@ -3,6 +3,7 @@
 package amt
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
@@ -32,6 +33,11 @@ type GatewayWASM struct {
 	responseMac  []byte
 	gatewayIP    net.IP
 	gatewayPort  uint16
+
+	// relay sent the last accepted Query, and only it may send Multicast Data.
+	// Under anycast discovery it is not RelayAddr. This gateway keeps sending
+	// there all the same: the browser app opens one socket per destination.
+	relay net.Addr
 }
 
 // NewGatewayWASM creates a new WASM AMT gateway
@@ -134,7 +140,7 @@ func (g *GatewayWASM) SendTeardown() error {
 // ReadPacket reads and processes one AMT message
 // Returns the multicast payload if it's a Data message, nil otherwise
 func (g *GatewayWASM) ReadPacket(buf []byte) (payload []byte, sourceIP net.IP, err error) {
-	n, _, err := g.conn.ReadFrom(buf)
+	n, from, err := g.conn.ReadFrom(buf)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -145,23 +151,33 @@ func (g *GatewayWASM) ReadPacket(buf []byte) (payload []byte, sourceIP net.IP, e
 
 	amtMessageType := determineAMTmessageType(buf[:n])
 
+	// A message that is not for this gateway is ignored, not an error (RFC 7450
+	// section 5.2.3.2): anyone can send one.
 	switch amtMessageType {
 	case m.RelayAdvertisementType:
-		err = g.handleRelayAdvertisement(buf[:n])
-		return nil, nil, err
+		_ = g.handleRelayAdvertisement(buf[:n])
 
 	case m.MembershipQueryType:
-		err = g.handleMembershipQuery(buf[:n])
-		return nil, nil, err
+		if err := g.handleMembershipQuery(buf[:n]); rejected(err) {
+			break
+		} else if err != nil {
+			return nil, nil, err
+		}
+		g.relay = from
 
 	case m.MulticastDataType:
+		relay := g.relay
+		if relay == nil {
+			relay = g.RelayAddr
+		}
+		if !fromRelay(buf[:n], from, relay) {
+			break
+		}
 		g.lastData = time.Now()
 		payload, sourceIP, err = g.decapsulateMulticastData(buf[:n])
 		return payload, sourceIP, err
-
-	default:
-		return nil, nil, fmt.Errorf("unknown AMT message type: %d", amtMessageType)
 	}
+	return nil, nil, nil
 }
 
 // handleRelayAdvertisement processes an AMT Relay Advertisement message
@@ -188,15 +204,12 @@ func (g *GatewayWASM) handleRelayAdvertisement(data []byte) error {
 func (g *GatewayWASM) handleMembershipQuery(data []byte) error {
 	membershipQuery, err := m.DecodeMembershipQueryMessage(data)
 	if err != nil {
-		return fmt.Errorf("decode membership query: %w", err)
+		return rejectedError("decode membership query: " + err.Error())
 	}
 
-	// Verify request nonce matches
-	if g.requestNonce != nil {
-		reqNonce := [4]byte(g.requestNonce)
-		if membershipQuery.Nonce != reqNonce {
-			return fmt.Errorf("query nonce mismatch")
-		}
+	// Verify request nonce matches; before the first Request there is none to match
+	if !bytes.Equal(membershipQuery.Nonce[:], g.requestNonce) {
+		return rejectedError("query nonce mismatch")
 	}
 
 	// RFC 7450 section 5.2.3.7.1: a new endpoint owes a Teardown for the old one,
@@ -205,9 +218,8 @@ func (g *GatewayWASM) handleMembershipQuery(data []byte) error {
 		_ = g.SendTeardown()
 	}
 
-	// Save response MAC and nonce for future updates
+	// Save response MAC for future updates
 	g.responseMac = membershipQuery.ResponseMAC[:]
-	g.requestNonce = membershipQuery.Nonce[:]
 
 	// Save this Query's gateway address for a Teardown: the 16 bytes as sent, which the
 	// relay's MAC covers, or nil when it has no G flag.
@@ -263,17 +275,12 @@ func (g *GatewayWASM) decapsulateMulticastData(data []byte) (payload []byte, sou
 
 	// Extract UDP layer
 	udpHdr, ok := p.TransportLayer().(*layers.UDP)
-	if !ok || udpHdr == nil {
+	// Payload is empty for a datagram without data, nil without a whole header.
+	if !ok || udpHdr.Payload == nil {
 		return nil, nil, fmt.Errorf("no UDP layer in multicast data")
 	}
 
-	// Extract application payload
-	appLayer := p.ApplicationLayer()
-	if appLayer == nil {
-		return nil, nil, fmt.Errorf("no application payload")
-	}
-
-	return appLayer.Payload(), ipHdr.SrcIP, nil
+	return udpHdr.Payload, ipHdr.SrcIP, nil
 }
 
 // Close sends teardown and closes the connection

@@ -80,6 +80,56 @@ func TestTeardownJoinsTheKeepaliveBeforeFreeingTheHandle(t *testing.T) {
 	}
 }
 
+// Close does not wait for a caller's read, which may still have a Query to answer
+// when the handle is freed. Its call must wait for the free, and then be refused.
+// The race detector cannot see this either: it takes any two cgo calls as ordered.
+func TestAReadThatOutlivesCloseCannotUseTheHandleBeingFreed(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		teardown func(*Gateway)
+	}{
+		{"abortOpen", func(g *Gateway) { g.abortOpen() }},
+		{"Close", func(g *Gateway) { _ = g.Close() }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fr := newFakeRelay(t, withGatewayAddress())
+			addr := fr.Addr()
+			gw := &Gateway{
+				RelayAddr:  &addr,
+				GroupAddr:  net.ParseIP("232.0.0.1"),
+				SourceAddr: net.ParseIP("192.0.2.1"),
+				MTU:        1500,
+				Timeout:    5 * time.Second,
+			}
+			if err := gw.Open(); err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			query := make([]byte, 32)
+			query[0] = byte(m.MembershipQueryType)
+			late := make(chan error, 1)
+			beforeHandleFree = func(g *Gateway) {
+				if g != gw {
+					return
+				}
+				go func() { late <- g.handleMembershipQuery(query) }()
+				select {
+				case err := <-late:
+					t.Errorf("a read used the handle while it was being freed: %v", err)
+					late <- err
+				case <-time.After(200 * time.Millisecond):
+				}
+			}
+			t.Cleanup(func() { beforeHandleFree = nil })
+
+			tc.teardown(gw)
+			const nullPointer = "failed to handle query: 7"
+			if err := <-late; err == nil || err.Error() != nullPointer {
+				t.Errorf("a read after the free = %v, want %q", err, nullPointer)
+			}
+		})
+	}
+}
+
 // The fake relay's Query has no G flag, so the crate answers Teardown with
 // AMT_RESULT_NO_GATEWAY_ADDRESS; a graceful Close must not report that as failure.
 func TestCloseSucceedsWhenRelayQueryLacksGatewayFlag(t *testing.T) {

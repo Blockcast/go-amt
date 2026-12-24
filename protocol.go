@@ -208,3 +208,12 @@ func IsCGOAvailable() bool {
 
 // ErrTeardownUnsupported means the relay does not support Teardown (no G flag in its Query).
 var ErrTeardownUnsupported = errors.New("relay does not support teardown")
+
+// rejectedError refuses a message that is not one the gateway is waiting for,
+// or that it cannot decode. RFC 7450 sections 5.2.3.2 to 5.2.3.5 have a gateway
+// ignore such a message.
+type rejectedError string
+
+func (e rejectedError) Error() string { return string(e) }
+
+func rejected(err error) bool { return errors.As(err, new(rejectedError)) }

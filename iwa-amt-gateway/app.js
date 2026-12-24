@@ -202,7 +202,8 @@ function handleServiceWorkerMessage(event) {
       // Declare variables at case scope so they're accessible throughout
       const dataArray = msgData.data || [];
       const uint8Data = new Uint8Array(dataArray);
-      const remoteAddr = msgData.remoteAddress || '0.0.0.0';
+      // '' is a sender that is not known. 0.0.0.0 is one that a packet can have.
+      const remoteAddr = msgData.remoteAddress || '';
       const remotePort = msgData.remotePort || 0;
       const packetSize = msgData.size || dataArray.length;
       
