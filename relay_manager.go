@@ -1635,7 +1635,7 @@ func (rm *RelayManager) reconnectWithBackoff() {
 		if err == nil {
 			return true
 		}
-		if rm.ctx.Err() == nil {
+		if rm.ctx.Err() == nil && !errors.Is(err, errTunnelClosed) { // else Close ended it
 			slog.Warn("amt: reconnect attempt failed", "relay", relay.String(), "error", err)
 		}
 		// The failed handshake left its own state behind. In Querying a join would

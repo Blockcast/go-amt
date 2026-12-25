@@ -338,6 +338,27 @@ func TestFailedReconnectIsLogged(t *testing.T) {
 	}
 }
 
+// TestReconnectClosedBeforeItsCancelIsNotLogged: Close sets Closed before it cancels
+// ctx, and an attempt can end in between.
+func TestReconnectClosedBeforeItsCancelIsNotLogged(t *testing.T) {
+	out := captureLogs(t)
+	var rm *RelayManager
+	_, rm = newHookedManager(t, &hookTransport{onSend: func(b []byte) error {
+		if m.MessageType(b[0]&0x0F) == m.TeardownType { // the reconnect's
+			rm.state.Store(RelayStateClosed)
+		}
+		return nil
+	}})
+	mustOpen(t, rm)
+	done := inBackground(rm.reconnectWithBackoff)
+	waitFailedAttempts(t, rm, 1)
+	_ = rm.Close()
+	within(t, 5*time.Second, "the reconnect", done)
+	if got := out.String(); strings.Contains(got, "reconnect attempt failed") {
+		t.Errorf("an attempt that Close ended is logged\n%s", got)
+	}
+}
+
 // strayData is a Multicast Data message, and strayFrom a sender that is no relay.
 var (
 	strayData = []byte{byte(m.MulticastDataType), 0}
