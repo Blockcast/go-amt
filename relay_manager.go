@@ -426,16 +426,16 @@ type RelayManager struct {
 	// For batched IGMP
 	joinPending atomic.Bool
 
-	// left holds what was left since the last accepted Query. Guarded by joinMu.
-	left map[SubscriptionKey]struct{}
-
-	// leavesPending counts the leave retransmissions Unsubscribe scheduled
-	// and has not yet sent or abandoned. leavesIdle is closed whenever it
-	// drops to zero. Not a WaitGroup: an Unsubscribe may schedule one while
-	// WaitLeaves is waiting, which a WaitGroup forbids.
-	leavesMu      sync.Mutex
+	// All guarded by joinMu. requestOut is set from each Request to its Query: until
+	// then Linux before 7.4 refuses any Update, as it takes only the last Request's
+	// nonce. It is never set on the cgo path, whose Requests share one nonce. left
+	// holds the leaves that the next Query repeats, leavesPending counts the
+	// retransmissions not yet sent or abandoned, and heldRequest goes out after the
+	// next joins.
+	requestOut    bool
+	heldRequest   []byte
+	left          map[SubscriptionKey]struct{}
 	leavesPending int
-	leavesIdle    chan struct{}
 
 	// reportRetransmitDelay picks the delay before a state-change report is
 	// sent again (RFC 3376 §5.1). A test replaces it before Open.
@@ -709,7 +709,7 @@ func (rm *RelayManager) sendTeardown() {
 		return
 	}
 	leave := func(key SubscriptionKey, _ *Subscription) bool {
-		_, _ = rm.sendLeave(key)
+		_ = rm.sendLeave(key)
 		return true
 	}
 	// One that waits for its batch may have kept Unsubscribe from leaving its (S,G).
@@ -717,8 +717,10 @@ func (rm *RelayManager) sendTeardown() {
 	rm.subscriptions.Range(leave)
 }
 
-// sendLeave sends a leave for key's (S,G) and returns its report.
-func (rm *RelayManager) sendLeave(key SubscriptionKey) ([]byte, error) {
+// sendLeave sends a leave for key's (S,G). The next Query repeats it if that fails
+// or a Request is outstanding. The caller holds joinMu.
+func (rm *RelayManager) sendLeave(key SubscriptionKey) error {
+	rm.left[key] = struct{}{}
 	var report []byte
 	var err error
 	// An SSM membership is INCLUDE({S}), and RFC 3376 §5.1 reports leaving it
@@ -738,16 +740,19 @@ func (rm *RelayManager) sendLeave(key SubscriptionKey) ([]byte, error) {
 		report, err = rm.protocol.CreateIGMPLeaveReport(key.Source, key.Group)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("failed to build leave report for %s: %w", key.String(), err)
+		return fmt.Errorf("failed to build leave report for %s: %w", key.String(), err)
 	}
 	update, err := rm.protocol.CreateMembershipUpdate(report)
 	if err != nil {
-		return nil, fmt.Errorf("failed to build membership update for %s: %w", key.String(), err)
+		return fmt.Errorf("failed to build membership update for %s: %w", key.String(), err)
 	}
 	if err := rm.transport.Send(update); err != nil {
-		return nil, fmt.Errorf("failed to send leave for %s: %w", key.String(), err)
+		return fmt.Errorf("failed to send leave for %s: %w", key.String(), err)
 	}
-	return report, nil
+	if !rm.requestOut {
+		delete(rm.left, key)
+	}
+	return nil
 }
 
 // Subscribe creates a new subscription for the given (S,G,Port)
@@ -888,12 +893,9 @@ func (rm *RelayManager) UnsubscribeHolder(key SubscriptionKey, id uint64) error 
 			// Do not swallow this. A leave that is never sent leaves the relay
 			// forwarding the stream for the life of the session while the caller
 			// believes it detached, which is indistinguishable from success.
-			rm.left[key] = struct{}{}
-			report, err := rm.sendLeave(key)
-			if err != nil {
-				leaveErr = err
-			} else {
-				rm.retransmitLeave(key, report)
+			leaveErr = rm.sendLeave(key)
+			if leaveErr == nil {
+				rm.retransmitLeave(key)
 			}
 		}
 	}
@@ -937,66 +939,50 @@ func (rm *RelayManager) sourceGroupSubscribed(key SubscriptionKey) bool {
 // retransmission. The relay's QRV is not read.
 const unsolicitedReportInterval = time.Second
 
-// retransmitLeave sends report once more, after reportRetransmitDelay. One
+// retransmitLeave sends key's leave once more, after reportRetransmitDelay. One
 // leave is one datagram: if it is lost, the relay keeps streaming to this
 // gateway until the membership times out, minutes later (BLO-45585). The
 // retransmission is dropped if key's (S,G) has been subscribed again, since it
-// would undo that join, or if the tunnel is no longer active.
-func (rm *RelayManager) retransmitLeave(key SubscriptionKey, report []byte) {
+// would undo that join, or if the tunnel is no longer active. The caller holds joinMu.
+func (rm *RelayManager) retransmitLeave(key SubscriptionKey) {
 	delay := rm.reportRetransmitDelay()
-	rm.leavesMu.Lock()
-	if rm.leavesPending == 0 {
-		rm.leavesIdle = make(chan struct{})
-	}
 	rm.leavesPending++
-	rm.leavesMu.Unlock()
 	go func() {
-		defer func() {
-			rm.leavesMu.Lock()
-			rm.leavesPending--
-			if rm.leavesPending == 0 {
-				close(rm.leavesIdle)
-			}
-			rm.leavesMu.Unlock()
-		}()
 		timer := time.NewTimer(delay)
 		select {
 		case <-rm.ctx.Done():
 			timer.Stop()
-			return
 		case <-timer.C:
 		}
 		rm.joinMu.Lock()
 		defer rm.joinMu.Unlock()
-		if !rm.tunnelUp || rm.sourceGroupSubscribed(key) {
+		rm.leavesPending--
+		if rm.ctx.Err() != nil || !rm.tunnelUp || rm.sourceGroupSubscribed(key) {
 			return
 		}
-		// Wrapped again rather than resent as-is: a keepalive may have renewed
-		// the response MAC since the first send.
-		update, err := rm.protocol.CreateMembershipUpdate(report)
-		if err != nil {
-			return
-		}
-		_ = rm.transport.Send(update)
+		_ = rm.sendLeave(key)
 	}()
 }
 
 // WaitLeaves blocks until every leave retransmission Unsubscribe scheduled has
-// been sent or abandoned, or ctx is done. A process that exits right after
-// unsubscribing calls it, or its retransmissions die with it.
+// been sent or abandoned, or ctx is done. A leave sent while a Request was
+// outstanding goes out again after its Query, so it waits for that Query too. A
+// process that exits right after unsubscribing calls it, or its retransmissions die
+// with it.
 func (rm *RelayManager) WaitLeaves(ctx context.Context) error {
-	rm.leavesMu.Lock()
-	if rm.leavesPending == 0 {
-		rm.leavesMu.Unlock()
-		return nil
-	}
-	idle := rm.leavesIdle
-	rm.leavesMu.Unlock()
-	select {
-	case <-idle:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
+	for {
+		rm.joinMu.Lock()
+		waiting := rm.leavesPending > 0 ||
+			rm.requestOut && len(rm.left) > 0 && rm.tunnelUp && rm.ctx.Err() == nil
+		rm.joinMu.Unlock()
+		if !waiting {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(10 * time.Millisecond):
+		}
 	}
 }
 
@@ -1196,7 +1182,7 @@ func (rm *RelayManager) performHandshake() error {
 				return err
 			}
 			rm.joinMu.Lock()
-			rm.tunnelUp = true
+			rm.tunnelUp, rm.requestOut = true, false
 			rm.joinMu.Unlock()
 
 			// Both copies of a resent Request can be answered, the newer one first.
@@ -1204,9 +1190,13 @@ func (rm *RelayManager) performHandshake() error {
 			// tunnel. One more Request, with its own nonce, gets it refused, and asks
 			// for the current endpoint in case the answer above was the older one.
 			// A Query without the G flag names no endpoint, so none is needed then.
+			// It goes out after the joins: until its Query, a relay that takes only the
+			// last Request's nonce would refuse them.
 			if _, ok := rm.protocol.(RebindTeardownReporter); ok && retries > 0 && buffer[1]&0x01 != 0 {
 				if request, err := rm.createRequest(); err == nil {
-					_ = rm.transport.Send(request)
+					rm.joinMu.Lock()
+					rm.heldRequest = request
+					rm.joinMu.Unlock()
 				}
 			}
 
@@ -1341,6 +1331,10 @@ func (rm *RelayManager) sendJoins() ([]*Subscription, error) {
 			return nil, fmt.Errorf("failed to send membership update: %w", err)
 		}
 	}
+	if rm.heldRequest != nil {
+		_ = rm.transport.Send(rm.heldRequest)
+		rm.heldRequest = nil
+	}
 	return subs, nil
 }
 
@@ -1454,8 +1448,7 @@ func (rm *RelayManager) answerQuery(generation uint64, query []byte) {
 // handleKeepaliveQuery hands the Query to the protocol and, when it reports a
 // new gateway endpoint, tears the tunnel at the old one down. It holds joinMu:
 // an Update built in between would replace the tunnel the Teardown must name.
-// Then it repeats the leaves sent since the Query before, as Linux before 7.4
-// refuses any Update sent between a Request and its Query. The joins follow anyway.
+// Then it repeats the leaves in left. The joins follow anyway.
 func (rm *RelayManager) handleKeepaliveQuery(query []byte) error {
 	rm.joinMu.Lock()
 	defer rm.joinMu.Unlock()
@@ -1467,12 +1460,14 @@ func (rm *RelayManager) handleKeepaliveQuery(query []byte) error {
 			_ = rm.transport.Send(teardown)
 		}
 	}
+	rm.requestOut = false
 	for key := range rm.left {
-		if !rm.sourceGroupSubscribed(key) {
-			_, _ = rm.sendLeave(key)
+		if rm.sourceGroupSubscribed(key) {
+			delete(rm.left, key)
+		} else if rm.sendLeave(key) == nil {
+			rm.retransmitLeave(key)
 		}
 	}
-	clear(rm.left)
 	return nil
 }
 
@@ -1838,8 +1833,14 @@ func CloseRelayManager(relayAddr net.UDPAddr) error {
 	return rm.Close()
 }
 
-// createRequest builds a Request, with the E flag when the config asks for it.
+// createRequest builds a Request, with the E flag when the config asks for it. It
+// holds joinMu, so that a leave is either sent ahead of the Request or finds
+// requestOut set, and drops a held Request, whose nonce is no longer the last.
 func (rm *RelayManager) createRequest() ([]byte, error) {
+	rm.joinMu.Lock()
+	defer rm.joinMu.Unlock()
+	rm.heldRequest = nil
+	_, rm.requestOut = rm.protocol.(RebindTeardownReporter)
 	req, err := rm.protocol.CreateRequestMessage(false)
 	if err == nil && rm.config.RequestECN {
 		req = requestECN(req)

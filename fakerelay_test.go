@@ -1,6 +1,7 @@
 package amt
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"net"
@@ -96,6 +97,10 @@ type fakeRelay struct {
 	gFlag bool
 	// rebinds changes the port and MAC from the second Query on; see withRebinding.
 	rebinds bool
+	// lastNonceOnly ignores an Update without lastNonce, the nonce of the last
+	// Request that was not lost; see withLastNonceOnly. Only serve uses lastNonce.
+	lastNonceOnly bool
+	lastNonce     []byte
 	// teardowns is every Teardown that arrived, and gatewayFields the 18 bytes
 	// of the last Query's gateway endpoint. Guarded by mu.
 	teardowns     [][]byte
@@ -183,6 +188,12 @@ func withGatewayAddress() fakeRelayOption {
 // under another MAC, as after a NAT rebinding.
 func withRebinding() fakeRelayOption {
 	return func(fr *fakeRelay) { fr.rebinds = true }
+}
+
+// withLastNonceOnly makes the relay ignore any Update without the nonce of the last
+// Request, as Linux before 7.4 does.
+func withLastNonceOnly() fakeRelayOption {
+	return func(fr *fakeRelay) { fr.lastNonceOnly = true }
 }
 
 // withLostDiscoveries makes the relay ignore the first n Relay Discoveries.
@@ -362,12 +373,15 @@ func (fr *fakeRelay) serve() {
 			if fr.dropRequests.Add(-1) >= 0 {
 				continue
 			}
+			fr.lastNonce = msg[4:8]
 			if fr.beforeAnswer != nil {
 				fr.beforeAnswer(fr, addr, msg)
 			}
 			fr.handleRequest(msg, addr)
 		case m.MembershipUpdateType:
-			fr.handleUpdate(msg)
+			if !fr.lastNonceOnly || bytes.Equal(msg[8:12], fr.lastNonce) {
+				fr.handleUpdate(msg)
+			}
 		case m.TeardownType:
 			fr.mu.Lock()
 			fr.teardowns = append(fr.teardowns, msg)
