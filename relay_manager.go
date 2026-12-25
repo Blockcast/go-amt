@@ -836,8 +836,8 @@ func (rm *RelayManager) SubscribeHolder(key SubscriptionKey, callbacks Subscript
 // error: a non-nil return reports that the leave could not be delivered to the
 // relay, not that the caller still holds the subscription. Retrying is
 // pointless — a second call short-circuits to nil because the entry is already
-// gone. Callers should log the error (the relay will keep forwarding until its
-// membership times out) rather than loop on it.
+// gone. Callers should log the error (the relay will keep forwarding until the next
+// Query repeats the leave or its membership times out) rather than loop on it.
 func (rm *RelayManager) Unsubscribe(key SubscriptionKey) error {
 	return rm.UnsubscribeHolder(key, 0)
 }

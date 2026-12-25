@@ -119,10 +119,13 @@ func sendKeepalive(t *testing.T, rm *RelayManager) (nonce []byte) {
 }
 
 // keepaliveUpdate sends a keepalive Request and returns the first Update for its Query.
+// With cgo every Update has the nonce that tells, so it waits for the Request too.
 func keepaliveUpdate(t *testing.T, fr *fakeRelay, rm *RelayManager) []byte {
 	t.Helper()
 	fr.DrainUpdates()
+	before := fr.requests.Load()
 	nonce := sendKeepalive(t, rm)
+	waitFor(t, 2*time.Second, func() bool { return fr.requests.Load() > before }, "the keepalive's Request")
 	for {
 		u, err := fr.WaitForUpdate(2 * time.Second)
 		if err != nil {
@@ -253,6 +256,13 @@ func TestJoinsGoAheadOfTheRequestAfterAResentOne(t *testing.T) {
 			fr.dropRequests.Store(1)
 			rm.reconnectWithBackoff()
 			check("reconnect")
+			want := int64(6) // per handshake the lost one, its retransmission and one more
+			if IsCGOAvailable() {
+				want = 4
+			}
+			if n := fr.requests.Load(); n != want {
+				t.Errorf("%d Requests, want %d", n, want)
+			}
 		})
 	}
 }
@@ -370,6 +380,37 @@ func TestWaitLeavesEndsWithTheTunnel(t *testing.T) {
 	}
 }
 
+// TestWaitLeavesWithoutNeed: it waits neither for a Query that has no leave to repeat,
+// nor for a keepalive to repeat a leave that failed to go out.
+func TestWaitLeavesWithoutNeed(t *testing.T) {
+	fr, rm := newHookedManager(t, &hookTransport{onSend: func(b []byte) error {
+		if isLeave(b) {
+			return errors.New("send failed")
+		}
+		return nil
+	}})
+	mustOpen(t, rm)
+	key := tunnelFamilies["ipv4"].key
+	subscribeActive(t, rm, key)
+	wait := func(when string) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if err := rm.WaitLeaves(ctx); err != nil {
+			t.Errorf("%s: WaitLeaves: %v", when, err)
+		}
+	}
+
+	fr.dropRequests.Store(1)
+	sendKeepalive(t, rm)
+	wait("no leave, and a Request outstanding")
+	keepaliveUpdate(t, fr, rm)
+	if err := rm.Unsubscribe(key); err == nil {
+		t.Error("Unsubscribe hid that its leave failed")
+	}
+	wait("a leave that failed, and no Request outstanding")
+}
+
 // TestNextQueryRepeatsALeave: Linux before 7.4 takes an Update only with the nonce
 // of the last Request it got, so it refuses a leave sent ahead of the answer. The
 // leave goes out again with that answer's nonce, once, and only while nobody has
@@ -430,6 +471,11 @@ func TestNextQueryRepeatsALeave(t *testing.T) {
 			subscribeActive(t, rm, other)
 			if u := keepaliveUpdate(t, fr, rm); isLeave(u) {
 				t.Errorf("a leave undid the join that came after it: %x", u)
+			}
+			rm.joinMu.Lock()
+			defer rm.joinMu.Unlock()
+			if len(rm.left) != 0 {
+				t.Errorf("the next Query would still repeat %v", rm.left)
 			}
 		})
 	}
