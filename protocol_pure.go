@@ -1,6 +1,7 @@
 package amt
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/binary"
 	"fmt"
@@ -23,16 +24,15 @@ func init() {
 // PureGoProtocol implements AMTProtocol in pure Go.
 // Works on all platforms including iOS, Android, and WASM.
 type PureGoProtocol struct {
-	relayAddr   string
-	relayPort   uint16
-	state       AMTState
-	nonce       [4]byte
-	responseMAC []byte
-	// The gateway's endpoint as the relay saw it, from the same Query as
-	// responseMAC and nonce; gatewayIP is nil when that Query had no G flag.
-	gatewayPort uint16
-	gatewayIP   []byte
-	mu          sync.Mutex
+	relayAddr string
+	relayPort uint16
+	state     AMTState
+	nonce     [4]byte // of the last Discovery or Request
+	// What an Update or a Teardown copies from a Query: query holds the last one
+	// accepted, updated the one behind the last Update. GWIPAddr is nil when the
+	// Query had no G flag.
+	query, updated m.MembershipTeardownMessage
+	mu             sync.Mutex
 }
 
 // NewPureGoProtocol creates a new pure Go protocol instance
@@ -52,7 +52,7 @@ func (p *PureGoProtocol) Initialize(relayAddr string, relayPort uint16) error {
 		p.relayPort = m.DefaultPort
 	}
 	p.state = AMTStateIdle
-	p.responseMAC = nil
+	p.query, p.updated = m.MembershipTeardownMessage{}, m.MembershipTeardownMessage{}
 
 	return nil
 }
@@ -122,6 +122,9 @@ func (p *PureGoProtocol) CreateRequestMessage(preferNative bool) ([]byte, error)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	// A new nonce for each Request (RFC 7450 section 5.2.3.5.6), or a late answer
+	// to an old one would pass for the answer to this one. Read never fails.
+	_, _ = rand.Read(p.nonce[:])
 	msg := &m.RequestMessage{
 		Protocol: m.IGMPv3, // IPv4 IGMP
 		Nonce:    p.nonce,
@@ -161,10 +164,12 @@ func (p *PureGoProtocol) HandleQuery(data []byte) ([]byte, time.Duration, error)
 		}
 	}
 
-	// Store response MAC for later use
-	p.responseMAC = mqm.ResponseMAC
-	p.gatewayPort = mqm.GatewayPortNumber
-	p.gatewayIP = mqm.GatewayIPAddress
+	p.query = m.MembershipTeardownMessage{
+		ResponseMAC: mqm.ResponseMAC,
+		Nonce:       mqm.Nonce,
+		GWPortNum:   mqm.GatewayPortNumber,
+		GWIPAddr:    mqm.GatewayIPAddress,
+	}
 
 	// Parse IGMP query to get interval time
 	intervalTime := 10 * time.Second // default
@@ -465,7 +470,7 @@ func (p *PureGoProtocol) CreateMembershipUpdate(igmpReport []byte) ([]byte, erro
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	if len(p.responseMAC) == 0 {
+	if len(p.query.ResponseMAC) == 0 {
 		return nil, &ProtocolError{
 			State:   p.state,
 			Message: "no response MAC available (call HandleQuery first)",
@@ -473,8 +478,8 @@ func (p *PureGoProtocol) CreateMembershipUpdate(igmpReport []byte) ([]byte, erro
 	}
 
 	msg := &m.MembershipUpdateMessage{
-		ResponseMAC:  p.responseMAC,
-		Nonce:        p.nonce,
+		ResponseMAC:  p.query.ResponseMAC,
+		Nonce:        p.query.Nonce,
 		Encapsulated: igmpReport,
 	}
 
@@ -487,6 +492,7 @@ func (p *PureGoProtocol) CreateMembershipUpdate(igmpReport []byte) ([]byte, erro
 		}
 	}
 
+	p.updated = p.query
 	p.state = AMTStateActive
 	return data, nil
 }
@@ -495,26 +501,19 @@ func (p *PureGoProtocol) CreateTeardownMessage() ([]byte, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	if len(p.responseMAC) == 0 {
+	if len(p.query.ResponseMAC) == 0 {
 		return nil, &ProtocolError{
 			State:   p.state,
 			Message: "no response MAC available",
 		}
 	}
-	if p.gatewayIP == nil {
+	if p.query.GWIPAddr == nil {
 		return nil, ErrTeardownUnsupported
 	}
 
 	// RFC 7450 section 5.2.3.7.2: every field is copied from the Query. The relay
 	// authenticates the MAC against these exact port and address bytes.
-	msg := &m.MembershipTeardownMessage{
-		ResponseMAC: p.responseMAC,
-		Nonce:       p.nonce,
-		GWPortNum:   p.gatewayPort,
-		GWIPAddr:    p.gatewayIP,
-	}
-
-	data, err := msg.MarshalBinary()
+	data, err := p.query.MarshalBinary()
 	if err != nil {
 		return nil, &ProtocolError{
 			State:   p.state,
@@ -526,13 +525,29 @@ func (p *PureGoProtocol) CreateTeardownMessage() ([]byte, error) {
 	return data, nil
 }
 
+// CreateRebindTeardownMessage implements RebindTeardownReporter.
+func (p *PureGoProtocol) CreateRebindTeardownMessage() ([]byte, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if !endpointMoved(p.updated.GWIPAddr, p.updated.GWPortNum, p.query.GWIPAddr, p.query.GWPortNum) {
+		return nil, nil
+	}
+	return p.updated.MarshalBinary()
+}
+
+// endpointMoved reports whether two Queries name different gateway endpoints
+// (RFC 7450 section 5.2.3.7.1). False unless both have the G flag.
+func endpointMoved(oldIP []byte, oldPort uint16, newIP []byte, newPort uint16) bool {
+	return oldIP != nil && newIP != nil && (oldPort != newPort || !bytes.Equal(oldIP, newIP))
+}
+
 func (p *PureGoProtocol) Reset() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
 	p.state = AMTStateIdle
-	p.responseMAC = nil
-	// Keep nonce for potential re-discovery
+	p.query, p.updated = m.MembershipTeardownMessage{}, m.MembershipTeardownMessage{}
 }
 
 func (p *PureGoProtocol) State() AMTState {

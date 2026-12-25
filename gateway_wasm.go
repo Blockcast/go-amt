@@ -26,10 +26,12 @@ type GatewayWASM struct {
 	MTU          int
 	intervalTime time.Duration
 	lastData     time.Time
-	leave        bool
+	leave        bool // the last Update left the group: the next Query repeats that
 
 	// State for membership query handling
-	requestNonce []byte
+	requestNonce []byte // of the last Request
+	unanswered   int    // Requests sent with requestNonce, until a Query is accepted
+	queryNonce   []byte // of the last accepted Query, as are the fields below
 	responseMac  []byte
 	gatewayIP    net.IP
 	gatewayPort  uint16
@@ -93,11 +95,20 @@ func (g *GatewayWASM) SendDiscovery() error {
 	return err
 }
 
-// SendRequest sends an AMT Request message to solicit a Membership Query
+// SendRequest sends an AMT Request message to solicit a Membership Query, whose
+// answer joins the group. Called again before that Query, it retransmits the Request.
 func (g *GatewayWASM) SendRequest() error {
-	if g.requestNonce == nil {
+	g.leave = false
+	return g.sendRequest()
+}
+
+func (g *GatewayWASM) sendRequest() error {
+	// A retransmission keeps the nonce, and any other Request gets a new one (RFC 7450
+	// section 5.2.3.5.6), or a late answer to an old one would pass for its answer.
+	if g.unanswered == 0 {
 		g.requestNonce = generateNonce()
 	}
+	g.unanswered++
 
 	msg := createRequestMessage(g.requestNonce)
 	data, err := msg.Body.MarshalBinary()
@@ -111,11 +122,12 @@ func (g *GatewayWASM) SendRequest() error {
 
 // SendMembershipUpdate sends an IGMP membership update (join/leave)
 func (g *GatewayWASM) SendMembershipUpdate(join bool) error {
-	if g.requestNonce == nil || g.responseMac == nil {
+	if g.responseMac == nil {
 		return fmt.Errorf("must receive Membership Query before sending Update")
 	}
 
-	msg := createMembershipUpdate(g.GroupAddr, g.SourceAddr, join, g.requestNonce, g.responseMac)
+	g.leave = !join
+	msg := createMembershipUpdate(g.GroupAddr, g.SourceAddr, join, g.queryNonce, g.responseMac)
 	data, err := msg.Body.MarshalBinary()
 	if err != nil {
 		return fmt.Errorf("marshal membership update: %w", err)
@@ -127,14 +139,14 @@ func (g *GatewayWASM) SendMembershipUpdate(join bool) error {
 
 // SendTeardown sends an AMT Teardown message
 func (g *GatewayWASM) SendTeardown() error {
-	if g.requestNonce == nil || g.responseMac == nil {
+	if g.responseMac == nil {
 		return fmt.Errorf("cannot send teardown without prior Query")
 	}
 	if g.gatewayIP == nil {
 		return ErrTeardownUnsupported
 	}
 
-	msg := createTeardownMessage(g.requestNonce, g.responseMac, g.gatewayIP, g.gatewayPort)
+	msg := createTeardownMessage(g.queryNonce, g.responseMac, g.gatewayIP, g.gatewayPort)
 	data, err := msg.Body.MarshalBinary()
 	if err != nil {
 		return fmt.Errorf("marshal teardown: %w", err)
@@ -219,7 +231,17 @@ func (g *GatewayWASM) handleMembershipQuery(data []byte) error {
 		return rejectedError("query nonce mismatch")
 	}
 
-	// Save response MAC for future updates
+	// RFC 7450 section 5.2.3.7.1: a new endpoint owes a Teardown for the old one,
+	// sent while its fields are still here. Best effort.
+	if endpointMoved(g.gatewayIP, g.gatewayPort, membershipQuery.GatewayIPAddress, membershipQuery.GatewayPortNumber) {
+		_ = g.SendTeardown()
+	}
+
+	resent := g.unanswered > 1
+	g.unanswered = 0
+
+	// Save nonce and response MAC for future updates
+	g.queryNonce = membershipQuery.Nonce[:]
 	g.responseMac = membershipQuery.ResponseMAC[:]
 
 	// Save this Query's gateway address for a Teardown: the 16 bytes as sent, which the
@@ -240,10 +262,15 @@ func (g *GatewayWASM) handleMembershipQuery(data []byte) error {
 
 	// Automatically send IGMP Join after receiving Query
 	// This is necessary because the ReadFrom loop filters out control messages
-	if err := g.SendMembershipUpdate(true); err != nil {
+	if err := g.SendMembershipUpdate(!g.leave); err != nil {
 		return fmt.Errorf("auto-send join: %w", err)
 	}
 
+	// The other copy of a resent Request can still be answered, and must not pass
+	// for a new endpoint: see performHandshake. Best effort.
+	if resent && g.gatewayIP != nil {
+		_ = g.sendRequest()
+	}
 	return nil
 }
 
@@ -290,7 +317,7 @@ func (g *GatewayWASM) Close() error {
 
 	// Send teardown if we have the necessary state, or a leave to a relay that does not
 	// support Teardown (RFC 7450 section 5.2.3.8). Best effort.
-	if g.requestNonce != nil && g.responseMac != nil {
+	if g.responseMac != nil {
 		if errors.Is(g.SendTeardown(), ErrTeardownUnsupported) {
 			_ = g.SendMembershipUpdate(false)
 		}
