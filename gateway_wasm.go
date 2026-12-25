@@ -26,10 +26,11 @@ type GatewayWASM struct {
 	MTU          int
 	intervalTime time.Duration
 	lastData     time.Time
-	leave        bool
+	leave        bool // the last Update left the group: the next Query repeats that
 
 	// State for membership query handling
 	requestNonce []byte // of the last Request
+	unanswered   int    // Requests sent with requestNonce, until a Query is accepted
 	queryNonce   []byte // of the last accepted Query, as are the fields below
 	responseMac  []byte
 	gatewayIP    net.IP
@@ -87,11 +88,20 @@ func (g *GatewayWASM) SendDiscovery() error {
 	return err
 }
 
-// SendRequest sends an AMT Request message to solicit a Membership Query
+// SendRequest sends an AMT Request message to solicit a Membership Query, whose
+// answer joins the group. Called again before that Query, it retransmits the Request.
 func (g *GatewayWASM) SendRequest() error {
-	// A new nonce for each Request (RFC 7450 section 5.2.3.5.6), or a late answer
-	// to an old one would pass for the answer to this one.
-	g.requestNonce = generateNonce()
+	g.leave = false
+	return g.sendRequest()
+}
+
+func (g *GatewayWASM) sendRequest() error {
+	// A retransmission keeps the nonce, and any other Request gets a new one (RFC 7450
+	// section 5.2.3.5.6), or a late answer to an old one would pass for its answer.
+	if g.unanswered == 0 {
+		g.requestNonce = generateNonce()
+	}
+	g.unanswered++
 
 	msg := createRequestMessage(g.requestNonce)
 	data, err := msg.Body.MarshalBinary()
@@ -109,6 +119,7 @@ func (g *GatewayWASM) SendMembershipUpdate(join bool) error {
 		return fmt.Errorf("must receive Membership Query before sending Update")
 	}
 
+	g.leave = !join
 	msg := createMembershipUpdate(g.GroupAddr, g.SourceAddr, join, g.queryNonce, g.responseMac)
 	data, err := msg.Body.MarshalBinary()
 	if err != nil {
@@ -219,6 +230,9 @@ func (g *GatewayWASM) handleMembershipQuery(data []byte) error {
 		_ = g.SendTeardown()
 	}
 
+	resent := g.unanswered > 1
+	g.unanswered = 0
+
 	// Save nonce and response MAC for future updates
 	g.queryNonce = membershipQuery.Nonce[:]
 	g.responseMac = membershipQuery.ResponseMAC[:]
@@ -241,10 +255,15 @@ func (g *GatewayWASM) handleMembershipQuery(data []byte) error {
 
 	// Automatically send IGMP Join after receiving Query
 	// This is necessary because the ReadFrom loop filters out control messages
-	if err := g.SendMembershipUpdate(true); err != nil {
+	if err := g.SendMembershipUpdate(!g.leave); err != nil {
 		return fmt.Errorf("auto-send join: %w", err)
 	}
 
+	// The other copy of a resent Request can still be answered, and must not pass
+	// for a new endpoint: see performHandshake. Best effort.
+	if resent && g.gatewayIP != nil {
+		_ = g.sendRequest()
+	}
 	return nil
 }
 

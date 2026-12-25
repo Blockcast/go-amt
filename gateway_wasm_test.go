@@ -187,54 +187,145 @@ func TestCreateTeardownMessage(t *testing.T) {
 // A Query reporting a new gateway endpoint owes a Teardown for the old one,
 // ahead of the Update (RFC 7450 section 5.2.3.7.1).
 func TestWASMQueryReportingANewEndpointTearsTheOldTunnelDown(t *testing.T) {
-	var sent [][]byte
+	g := newWASMGateway(t)
+	query := func(mac, port byte) []byte {
+		g.request()
+		return g.query(mac, port)
+	}
+
+	old := query(1, 1)
+	g.handle("first Query", old, update(old))
+	moved := query(2, 2)
+	g.sent = nil
+	if err := g.SendMembershipUpdate(true); err != nil || !bytes.HasPrefix(g.sent[0], update(old)) {
+		t.Errorf("Update before the Query = %x, %v; want %x", g.sent, err, update(old))
+	}
+	g.handle("moved", moved, teardown(old), update(moved))
+	g.handle("late copy of the first Query", old)
+	stayed := query(3, 2)
+	g.handle("late copy after the next Request", old)
+	g.handle("stayed", stayed, update(stayed))
+}
+
+// A Request sent again before its Query keeps the nonce (RFC 7450 section
+// 5.2.3.5.6), so retries faster than the round trip still join. The endpoint moves
+// between the two copies: whichever answer comes second is refused, and the one more
+// Request sent for that ends at the newer endpoint.
+func TestWASMResentRequestIsAnsweredTwice(t *testing.T) {
+	for _, olderFirst := range []bool{false, true} {
+		g := newWASMGateway(t)
+		g.request()
+		live := g.query(1, 1)
+		g.handle("first Query", live, update(live))
+
+		g.request()
+		older := g.query(1, 1)
+		g.request()
+		newer := g.query(2, 2)
+		if !bytes.Equal(older[8:12], newer[8:12]) {
+			t.Fatalf("the Request was resent with nonce %x, want %x", newer[8:12], older[8:12])
+		}
+
+		request := []byte{0x03}
+		if olderFirst {
+			g.handle("older answer", older, update(older), request)
+			g.handle("newer answer second", newer)
+			current := g.query(2, 2)
+			g.handle("answer to the new Request", current, teardown(older), update(current))
+		} else {
+			g.handle("newer answer", newer, teardown(live), update(newer), request)
+			g.handle("older answer second", older)
+			current := g.query(2, 2)
+			g.handle("answer to the new Request", current, update(current))
+		}
+	}
+
+	// Without the G flag no answer names an endpoint, so no further Request is needed.
+	g := newWASMGateway(t)
+	g.request()
+	g.request()
+	q := g.query(1, 1)[:12]
+	q[1] = 0
+	g.handle("answer without the G flag", q, update(q))
+}
+
+// The next Query joins, except after a leave sent while it was awaited: a relay may
+// have refused that one, so it goes out again. The next Request joins again.
+func TestWASMQueryRepeatsALeave(t *testing.T) {
+	g := newWASMGateway(t)
+	// 12 bytes of AMT header, 24 of IPv4 and 8 of IGMPv3 precede the record type.
+	accept := func(when string, want byte) {
+		t.Helper()
+		q := g.query(1, 1)
+		g.handle(when, q, update(q))
+		if got := g.sent[0][44]; got != want {
+			t.Errorf("%s: record type %d, want %d", when, got, want)
+		}
+	}
+
+	g.request()
+	accept("first Query", m.IGMPv3ModeIsInclude)
+	g.request()
+	if err := g.SendMembershipUpdate(false); err != nil {
+		t.Fatal(err)
+	}
+	accept("after a leave", m.IGMPv3BlockOldSources)
+	g.request()
+	accept("after the next Request", m.IGMPv3ModeIsInclude)
+}
+
+// wasmGateway is a GatewayWASM whose datagrams end up in sent.
+type wasmGateway struct {
+	*GatewayWASM
+	t    *testing.T
+	sent [][]byte
+}
+
+func newWASMGateway(t *testing.T) *wasmGateway {
+	g := &wasmGateway{t: t, GatewayWASM: NewGatewayWASM(NewChromeUDPConn(), &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: m.DefaultPort},
+		net.ParseIP("192.0.2.2"), net.ParseIP("232.1.2.3"))}
 	send := js.FuncOf(func(_ js.Value, args []js.Value) any {
 		b := make([]byte, args[1].Get("length").Int())
 		js.CopyBytesToGo(b, args[1])
-		sent = append(sent, b)
+		g.sent = append(g.sent, b)
 		return len(b)
 	})
-	defer send.Release()
 	js.Global().Set("_goUDPSend", send)
-	defer js.Global().Delete("_goUDPSend")
-
-	gw := NewGatewayWASM(NewChromeUDPConn(), &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: m.DefaultPort},
-		net.ParseIP("192.0.2.2"), net.ParseIP("232.1.2.3"))
-	// query sends a Request and returns the Query answering it.
-	query := func(mac, port byte) []byte {
-		t.Helper()
-		if err := gw.SendRequest(); err != nil {
-			t.Fatal(err)
-		}
-		return slices.Concat([]byte{0x04, 0x01, mac, 2, 3, 4, 5, 6}, gw.requestNonce, []byte{0xc3, port}, net.ParseIP("2001:db8::7"))
-	}
-	// handle checks that q is answered with want, compared up to the Update's report.
-	handle := func(when string, q []byte, want ...[]byte) {
-		t.Helper()
-		sent = nil
-		if err := gw.handleMembershipQuery(q); (err != nil) != (want == nil) {
-			t.Errorf("%s: %v", when, err)
-		}
-		if !slices.EqualFunc(sent, want, bytes.HasPrefix) {
-			t.Fatalf("%s: sent %x\nwant %x", when, sent, want)
-		}
-	}
-	update := func(q []byte) []byte { return append([]byte{0x05, 0x00}, q[2:12]...) }
-	teardown := func(q []byte) []byte { return append([]byte{0x07, 0x00}, q[2:]...) }
-
-	old := query(1, 1)
-	handle("first Query", old, update(old))
-	moved := query(2, 2)
-	sent = nil
-	if err := gw.SendMembershipUpdate(true); err != nil || !bytes.HasPrefix(sent[0], update(old)) {
-		t.Errorf("Update before the Query = %x, %v; want %x", sent, err, update(old))
-	}
-	handle("moved", moved, teardown(old), update(moved))
-	handle("late copy of the first Query", old)
-	stayed := query(3, 2)
-	handle("late copy after the next Request", old)
-	handle("stayed", stayed, update(stayed))
+	t.Cleanup(func() {
+		js.Global().Delete("_goUDPSend")
+		send.Release()
+	})
+	return g
 }
+
+func (g *wasmGateway) request() {
+	g.t.Helper()
+	if err := g.SendRequest(); err != nil {
+		g.t.Fatal(err)
+	}
+}
+
+// query returns an answer to the last Request.
+func (g *wasmGateway) query(mac, port byte) []byte {
+	return slices.Concat([]byte{0x04, 0x01, mac, 2, 3, 4, 5, 6}, g.requestNonce, []byte{0xc3, port}, net.ParseIP("2001:db8::7"))
+}
+
+// handle checks that q is answered with want, compared up to the Update's report, or
+// refused if want is empty.
+func (g *wasmGateway) handle(when string, q []byte, want ...[]byte) {
+	g.t.Helper()
+	g.sent = nil
+	if err := g.handleMembershipQuery(q); (err != nil) != (want == nil) {
+		g.t.Errorf("%s: %v", when, err)
+	}
+	if !slices.EqualFunc(g.sent, want, bytes.HasPrefix) {
+		g.t.Fatalf("%s: sent %x\nwant %x", when, g.sent, want)
+	}
+}
+
+// update and teardown are the start of the Update, and the Teardown, that copy q.
+func update(q []byte) []byte   { return append([]byte{0x05, 0x00}, q[2:12]...) }
+func teardown(q []byte) []byte { return append([]byte{0x07, 0x00}, q[2:]...) }
 
 // The Teardown echoes the 18 bytes of the latest Query's gateway endpoint. When
 // that Query has no G flag there is no Teardown, whatever an earlier one

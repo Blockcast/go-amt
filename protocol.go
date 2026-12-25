@@ -21,7 +21,8 @@ type AMTProtocol interface {
 	HandleAdvertisement(data []byte) error
 
 	// CreateRequestMessage creates an AMT Request message. To retransmit it, send
-	// the same bytes again: the next call may choose a new nonce.
+	// the same bytes again: another call before the answer may fail, or pick a new
+	// nonce, and then the answer to the first Request is refused.
 	CreateRequestMessage(preferNative bool) ([]byte, error)
 
 	// HandleQuery processes an AMT Membership Query and returns IGMP data
@@ -95,7 +96,9 @@ type SourceSpecificLeaveReporter interface {
 type RebindTeardownReporter interface {
 	// CreateRebindTeardownMessage returns the Teardown for the old endpoint,
 	// or nil when none is owed. Call it after HandleQuery and before the
-	// CreateMembershipUpdate that answers the Query.
+	// CreateMembershipUpdate that answers the Query. If that Query's Request was
+	// retransmitted, send a new Request after the Update: a late answer to the
+	// other copy could name an older endpoint, and end the live tunnel.
 	CreateRebindTeardownMessage() ([]byte, error)
 }
 

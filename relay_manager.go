@@ -422,6 +422,9 @@ type RelayManager struct {
 	// For batched IGMP
 	joinPending atomic.Bool
 
+	// left holds what was left since the last accepted Query. Guarded by joinMu.
+	left map[SubscriptionKey]struct{}
+
 	// leavesPending counts the leave retransmissions Unsubscribe scheduled
 	// and has not yet sent or abandoned. leavesIdle is closed whenever it
 	// drops to zero. Not a WaitGroup: an Unsubscribe may schedule one while
@@ -449,6 +452,7 @@ func NewRelayManager(config RelayManagerConfig) *RelayManager {
 		reportRetransmitDelay: func() time.Duration {
 			return rand.N(unsolicitedReportInterval)
 		},
+		left: make(map[SubscriptionKey]struct{}),
 	}
 	rm.state.Store(RelayStateIdle)
 	return rm
@@ -860,6 +864,7 @@ func (rm *RelayManager) UnsubscribeHolder(key SubscriptionKey, id uint64) error 
 			// Do not swallow this. A leave that is never sent leaves the relay
 			// forwarding the stream for the life of the session while the caller
 			// believes it detached, which is indistinguishable from success.
+			rm.left[key] = struct{}{}
 			report, err := rm.sendLeave(key)
 			if err != nil {
 				leaveErr = err
@@ -1164,6 +1169,17 @@ func (rm *RelayManager) performHandshake() error {
 			rm.tunnelUp = true
 			rm.joinMu.Unlock()
 
+			// Both copies of a resent Request can be answered, the newer one first.
+			// The older answer would then pass for a new endpoint and end the live
+			// tunnel. One more Request, with its own nonce, gets it refused, and asks
+			// for the current endpoint in case the answer above was the older one.
+			// A Query without the G flag names no endpoint, so none is needed then.
+			if _, ok := rm.protocol.(RebindTeardownReporter); ok && retries > 0 && buffer[1]&0x01 != 0 {
+				if request, err := rm.createRequest(); err == nil {
+					_ = rm.transport.Send(request)
+				}
+			}
+
 			// Clear deadline for normal operation
 			_ = rm.transport.SetReadDeadline(time.Time{})
 			return nil
@@ -1408,6 +1424,8 @@ func (rm *RelayManager) answerQuery(generation uint64, query []byte) {
 // handleKeepaliveQuery hands the Query to the protocol and, when it reports a
 // new gateway endpoint, tears the tunnel at the old one down. It holds joinMu:
 // an Update built in between would replace the tunnel the Teardown must name.
+// Then it repeats the leaves sent since the Query before, as Linux before 7.4
+// refuses any Update sent between a Request and its Query. The joins follow anyway.
 func (rm *RelayManager) handleKeepaliveQuery(query []byte) error {
 	rm.joinMu.Lock()
 	defer rm.joinMu.Unlock()
@@ -1419,6 +1437,12 @@ func (rm *RelayManager) handleKeepaliveQuery(query []byte) error {
 			_ = rm.transport.Send(teardown)
 		}
 	}
+	for key := range rm.left {
+		if !rm.sourceGroupSubscribed(key) {
+			_, _ = rm.sendLeave(key)
+		}
+	}
+	clear(rm.left)
 	return nil
 }
 
