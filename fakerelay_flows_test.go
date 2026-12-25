@@ -612,6 +612,14 @@ func TestKeepaliveQueryReportingANewEndpointTearsTheOldTunnelDown(t *testing.T) 
 					t.Fatalf("after keepalive %d, Teardowns = %x\nwant one of %x", i, got, first)
 				}
 			}
+
+			// A late copy of the first Query answers no Request, so it must not
+			// read as a move back and tear the live tunnel down.
+			rm.answerQuery(rm.loopGeneration, fr.lateQuery(first))
+			time.Sleep(200 * time.Millisecond)
+			if got, _ := fr.waitTeardowns(0); len(got) != 1 {
+				t.Errorf("a late Query sent a Teardown: %x", got)
+			}
 		})
 	}
 }
@@ -631,7 +639,7 @@ func (p queryHookProtocol) HandleQuery(data []byte) ([]byte, time.Duration, erro
 
 // TestLeaveDuringAQueryKeepsTheRebindTeardown: the Rust library names the tunnel
 // of the last Update built, so a leave built before the Teardown is asked for
-// would answer the new Query and lose it. Pure Go cannot lose it that way.
+// would answer the new Query and lose it. queryMu and joinMu hold the leave off for both.
 func TestLeaveDuringAQueryKeepsTheRebindTeardown(t *testing.T) {
 	if !IsCGOAvailable() {
 		t.Skip("only the cgo protocol can lose the Teardown this way")

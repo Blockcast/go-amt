@@ -208,6 +208,7 @@ func TestWASMQueryReportingANewEndpointTearsTheOldTunnelDown(t *testing.T) {
 		teardown bool
 	}{{old, false}, {moved, true}, {moved, false}} {
 		sent = nil
+		gw.awaitingQuery = true // as SendRequest leaves it
 		if err := gw.handleMembershipQuery(append([]byte{0x04, 0x01}, tc.fields...)); err != nil {
 			t.Fatalf("Query %d: %v", i, err)
 		}
@@ -218,6 +219,12 @@ func TestWASMQueryReportingANewEndpointTearsTheOldTunnelDown(t *testing.T) {
 		} else if len(sent) != 1 || sent[0][0] != byte(m.MembershipUpdateType) {
 			t.Fatalf("Query %d sent %x, want only the Update", i, sent)
 		}
+	}
+
+	// A late copy of the first Query answers no Request.
+	sent = nil
+	if err := gw.handleMembershipQuery(append([]byte{0x04, 0x01}, old...)); err == nil || len(sent) != 0 {
+		t.Errorf("late Query: err %v, sent %x; want it rejected and nothing sent", err, sent)
 	}
 }
 
@@ -245,6 +252,7 @@ func TestTeardownFollowsTheLatestQuery(t *testing.T) {
 		t.Fatal("a Query was accepted before any Request was sent")
 	}
 	gw.requestNonce = macAndNonce[6:]
+	gw.awaitingQuery = true
 
 	if err := gw.handleMembershipQuery(append(append([]byte{0x04, 0x01}, macAndNonce...), endpoint...)); err != nil {
 		t.Fatalf("Query with the G flag: %v", err)
@@ -256,6 +264,7 @@ func TestTeardownFollowsTheLatestQuery(t *testing.T) {
 		t.Errorf("Teardown = %x\nwant       %x", sent[len(sent)-1], want)
 	}
 
+	gw.awaitingQuery = true
 	if err := gw.handleMembershipQuery(append([]byte{0x04, 0x00}, macAndNonce...)); err != nil {
 		t.Fatalf("Query without the G flag: %v", err)
 	}

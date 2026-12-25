@@ -734,3 +734,12 @@ func newTestManager(t *testing.T, fr *fakeRelay) *RelayManager {
 	t.Cleanup(func() { _ = rm.Close() })
 	return rm
 }
+
+// lateQuery rebuilds the Query a Teardown copies, as a delayed copy of it would
+// arrive: same nonce, the old MAC and gateway endpoint.
+func (fr *fakeRelay) lateQuery(teardown []byte) []byte {
+	query := fr.buildQuery(teardown[8:12])
+	query[1] |= 0x01
+	copy(query[2:8], teardown[2:8])
+	return append(query, teardown[12:]...)
+}

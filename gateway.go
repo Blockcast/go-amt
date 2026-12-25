@@ -103,6 +103,9 @@ type Gateway struct {
 	// keepalive Request can no longer land in between and fail with
 	// InvalidState ("failed to request membership: 2", BLO-47396).
 	handleMu sync.Mutex
+	// awaitingQuery is set by a Request and cleared by the Query that answers
+	// it. Guarded by handleMu.
+	awaitingQuery bool
 	// owed ends the tunnel the last rediscovery reset, nil once sent. It is
 	// left unused if the same relay takes the tunnel back. Guarded by handleMu.
 	owed         *goodbye
@@ -236,6 +239,7 @@ func (g *Gateway) sendRequest() error {
 
 	data := C.GoBytes(unsafe.Pointer(outMsg.data), C.int(outMsg.len))
 	g.outstanding.Store(&data)
+	g.awaitingQuery = true
 	_, err := g.conn.WriteTo(data, g.cm, g.dest())
 	return err
 }
@@ -773,6 +777,11 @@ var betweenQueryAndUpdate func(*Gateway)
 func (g *Gateway) handleMembershipQuery(data []byte) error {
 	g.handleMu.Lock()
 	defer g.handleMu.Unlock()
+	// The library reuses the nonce on keepalives, so only the first Query after a
+	// Request counts: a late copy of an older one would read as another endpoint move.
+	if !g.awaitingQuery {
+		return rejectedError("query already answered")
+	}
 	// Pass to Rust library to extract query data
 	var outQueryData C.amt_buffer_t
 	result := C.amt_gateway_handle_query(
@@ -785,6 +794,7 @@ func (g *Gateway) handleMembershipQuery(data []byte) error {
 		return rejectedError(fmt.Sprintf("failed to handle query: %d", result))
 	}
 	defer C.amt_buffer_free(outQueryData)
+	g.awaitingQuery = false
 	if betweenQueryAndUpdate != nil {
 		betweenQueryAndUpdate(g)
 	}

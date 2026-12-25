@@ -111,6 +111,7 @@ func TestAReadThatOutlivesCloseCannotUseTheHandleBeingFreed(t *testing.T) {
 				if g != gw {
 					return
 				}
+				g.awaitingQuery = true // so the read reaches the library; handleMu is held
 				go func() { late <- g.handleMembershipQuery(query) }()
 				select {
 				case err := <-late:
@@ -331,6 +332,11 @@ func TestGatewayTearsTheOldTunnelDownWhenTheEndpointMoves(t *testing.T) {
 	}
 	if got, _ := fr.waitTeardowns(0); len(got) != 1 || !bytes.Equal(got[0], first) {
 		t.Errorf("Teardowns = %x\nwant one of %x", got, first)
+	}
+
+	// A late copy of the first Query answers no Request.
+	if err := gw.handleMembershipQuery(fr.lateQuery(first)); !rejected(err) {
+		t.Errorf("late Query: %v, want it rejected", err)
 	}
 }
 

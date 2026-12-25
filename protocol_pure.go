@@ -33,8 +33,13 @@ type PureGoProtocol struct {
 	// responseMAC and nonce; gatewayIP is nil when that Query had no G flag.
 	gatewayPort uint16
 	gatewayIP   []byte
-	// The Teardown the last Query owes for the endpoint before it, or nil.
-	rebindTeardown []byte
+	// Set by a Request, cleared by the Query that answers it.
+	awaitingQuery bool
+	// The endpoint and Teardown of the Query behind the last Update: the tunnel
+	// the relay is forwarding to.
+	tunnelIP       []byte
+	tunnelPort     uint16
+	tunnelTeardown []byte
 	mu             sync.Mutex
 }
 
@@ -56,6 +61,7 @@ func (p *PureGoProtocol) Initialize(relayAddr string, relayPort uint16) error {
 	}
 	p.state = AMTStateIdle
 	p.responseMAC = nil
+	p.tunnelIP = nil
 
 	return nil
 }
@@ -140,6 +146,7 @@ func (p *PureGoProtocol) CreateRequestMessage(preferNative bool) ([]byte, error)
 	}
 
 	p.state = AMTStateRequesting
+	p.awaitingQuery = true
 	return data, nil
 }
 
@@ -157,19 +164,16 @@ func (p *PureGoProtocol) HandleQuery(data []byte) ([]byte, time.Duration, error)
 	}
 
 	// RFC 7450 section 5.2.3.5.4: only the answer to this gateway's Request counts.
-	if p.state < AMTStateRequesting || mqm.Nonce != p.nonce {
+	// Keepalives reuse the nonce, so only the first Query after a Request counts:
+	// a late copy of an older one would read as another endpoint move.
+	if p.state < AMTStateRequesting || !p.awaitingQuery || mqm.Nonce != p.nonce {
 		return nil, 0, &ProtocolError{
 			State:   p.state,
 			Message: "query does not answer the last request",
 		}
 	}
 
-	// A new endpoint owes a Teardown for the old one, from the fields replaced
-	// below. After Initialize or Reset there is no MAC, so none is built.
-	p.rebindTeardown = nil
-	if endpointMoved(p.gatewayIP, p.gatewayPort, mqm) {
-		p.rebindTeardown, _ = p.teardownLocked()
-	}
+	p.awaitingQuery = false
 
 	// Store response MAC for later use
 	p.responseMAC = mqm.ResponseMAC
@@ -497,6 +501,8 @@ func (p *PureGoProtocol) CreateMembershipUpdate(igmpReport []byte) ([]byte, erro
 		}
 	}
 
+	p.tunnelIP, p.tunnelPort = p.gatewayIP, p.gatewayPort
+	p.tunnelTeardown, _ = p.teardownLocked() // nil when the Query had no G flag
 	p.state = AMTStateActive
 	return data, nil
 }
@@ -511,14 +517,16 @@ func (p *PureGoProtocol) CreateTeardownMessage() ([]byte, error) {
 func (p *PureGoProtocol) CreateRebindTeardownMessage() ([]byte, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.rebindTeardown, nil
+	if !endpointMoved(p.tunnelIP, p.tunnelPort, p.gatewayIP, p.gatewayPort) {
+		return nil, nil
+	}
+	return p.tunnelTeardown, nil
 }
 
-// endpointMoved reports whether q names a gateway endpoint other than ip and
-// port (RFC 7450 section 5.2.3.7.1). False unless both have the fields.
-func endpointMoved(ip []byte, port uint16, q *m.MembershipQueryMessage) bool {
-	return ip != nil && q.GatewayIPAddress != nil &&
-		(port != q.GatewayPortNumber || !bytes.Equal(ip, q.GatewayIPAddress))
+// endpointMoved reports whether newIP and newPort name a gateway endpoint other
+// than ip and port (RFC 7450 section 5.2.3.7.1). False unless both are known.
+func endpointMoved(ip []byte, port uint16, newIP []byte, newPort uint16) bool {
+	return ip != nil && newIP != nil && (port != newPort || !bytes.Equal(ip, newIP))
 }
 
 func (p *PureGoProtocol) teardownLocked() ([]byte, error) {
@@ -559,6 +567,7 @@ func (p *PureGoProtocol) Reset() {
 
 	p.state = AMTStateIdle
 	p.responseMAC = nil
+	p.tunnelIP = nil
 	// Keep nonce for potential re-discovery
 }
 

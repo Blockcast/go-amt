@@ -30,9 +30,11 @@ type GatewayWASM struct {
 
 	// State for membership query handling
 	requestNonce []byte
-	responseMac  []byte
-	gatewayIP    net.IP
-	gatewayPort  uint16
+	// Set by a Request, cleared by the Query that answers it.
+	awaitingQuery bool
+	responseMac   []byte
+	gatewayIP     net.IP
+	gatewayPort   uint16
 
 	// relay sent the last accepted Query, and only it may send Multicast Data.
 	// Under anycast discovery it is not RelayAddr. This gateway keeps sending
@@ -92,6 +94,7 @@ func (g *GatewayWASM) SendRequest() error {
 		g.requestNonce = generateNonce()
 	}
 
+	g.awaitingQuery = true
 	msg := createRequestMessage(g.requestNonce)
 	data, err := msg.Body.MarshalBinary()
 	if err != nil {
@@ -211,10 +214,16 @@ func (g *GatewayWASM) handleMembershipQuery(data []byte) error {
 	if !bytes.Equal(membershipQuery.Nonce[:], g.requestNonce) {
 		return rejectedError("query nonce mismatch")
 	}
+	// Keepalives reuse the nonce: a late copy of an older Query would read as
+	// another endpoint move.
+	if !g.awaitingQuery {
+		return rejectedError("query already answered")
+	}
+	g.awaitingQuery = false
 
 	// RFC 7450 section 5.2.3.7.1: a new endpoint owes a Teardown for the old one,
 	// sent while its fields are still here. Best effort.
-	if endpointMoved(g.gatewayIP, g.gatewayPort, membershipQuery) {
+	if endpointMoved(g.gatewayIP, g.gatewayPort, membershipQuery.GatewayIPAddress, membershipQuery.GatewayPortNumber) {
 		_ = g.SendTeardown()
 	}
 

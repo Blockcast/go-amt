@@ -123,3 +123,53 @@ func TestHandleQueryAcceptsOnlyTheRequestNonce(t *testing.T) {
 		})
 	}
 }
+
+// The relay forwards to the endpoint of the Query behind the last Update, so
+// that one stays owed a Teardown until an Update replaces it, however many
+// Queries report the new endpoint.
+func TestPureGoRebindTeardownNamesTheLastUpdatesEndpoint(t *testing.T) {
+	p, err := NewPureGoProtocol()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Each Query answers its own Request; port tells the endpoints apart.
+	query := func(port byte) []byte {
+		request, err := p.CreateRequestMessage(false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		q := append([]byte{0x04, 0x01, port, 2, 3, 4, 5, 6}, request[4:8]...)
+		q = append(append(q, 0xc3, port), make([]byte, 16)...)
+		if _, _, err := p.HandleQuery(q); err != nil {
+			t.Fatal(err)
+		}
+		return q
+	}
+	owed := func() []byte {
+		teardown, err := p.CreateRebindTeardownMessage()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return teardown
+	}
+
+	old := query(1)
+	if _, err := p.CreateMembershipUpdate(nil); err != nil {
+		t.Fatal(err)
+	}
+	query(2)
+	moved := query(2)
+	want := append(append([]byte{0x07, 0x00}, old[2:12]...), old[12:]...)
+	if got := owed(); !bytes.Equal(got, want) {
+		t.Errorf("Teardown = %x\nwant       %x", got, want)
+	}
+	if _, _, err := p.HandleQuery(moved); err == nil {
+		t.Error("a second copy of an answered Query was accepted")
+	}
+	if _, err := p.CreateMembershipUpdate(nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := owed(); got != nil {
+		t.Errorf("Teardown after the Update = %x, want none", got)
+	}
+}

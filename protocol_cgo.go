@@ -33,7 +33,9 @@ func init() {
 type CGOProtocol struct {
 	handle C.amt_gateway_handle_t
 	state  AMTState
-	mu     sync.Mutex
+	// Set by a Request, cleared by the Query that answers it.
+	awaitingQuery bool
+	mu            sync.Mutex
 }
 
 // NewCGOProtocol creates a new CGO-based protocol instance
@@ -149,6 +151,7 @@ func (p *CGOProtocol) CreateRequestMessage(preferNative bool) ([]byte, error) {
 	defer C.amt_buffer_free(outMsg)
 
 	p.state = AMTStateRequesting
+	p.awaitingQuery = true
 	return C.GoBytes(unsafe.Pointer(outMsg.data), C.int(outMsg.len)), nil
 }
 
@@ -170,6 +173,15 @@ func (p *CGOProtocol) HandleQuery(data []byte) ([]byte, time.Duration, error) {
 		}
 	}
 
+	// The library reuses the nonce on keepalives, so only the first Query after a
+	// Request counts: a late copy of an older one would read as another endpoint move.
+	if !p.awaitingQuery {
+		return nil, 0, &ProtocolError{
+			State:   p.state,
+			Message: "query does not answer the last request",
+		}
+	}
+
 	var outQueryData C.amt_buffer_t
 	result := C.amt_gateway_handle_query(
 		p.handle,
@@ -184,6 +196,7 @@ func (p *CGOProtocol) HandleQuery(data []byte) ([]byte, time.Duration, error) {
 		}
 	}
 	defer C.amt_buffer_free(outQueryData)
+	p.awaitingQuery = false
 
 	queryData := C.GoBytes(unsafe.Pointer(outQueryData.data), C.int(outQueryData.len))
 

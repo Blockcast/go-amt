@@ -23,7 +23,8 @@ type AMTProtocol interface {
 	// CreateRequestMessage creates an AMT Request message
 	CreateRequestMessage(preferNative bool) ([]byte, error)
 
-	// HandleQuery processes an AMT Membership Query and returns IGMP data
+	// HandleQuery processes an AMT Membership Query and returns IGMP data. Only
+	// the first Query after a CreateRequestMessage is accepted.
 	HandleQuery(data []byte) (igmpData []byte, intervalTime time.Duration, err error)
 
 	// CreateIGMPJoinReport creates an IGMPv3 SSM join report for a single (S,G)
