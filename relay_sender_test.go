@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -288,6 +289,52 @@ func TestHandshakeErrorNamesTheDroppedSender(t *testing.T) {
 	wantSenderDrops(t, rm.Open(t.Context()), other)
 	if got := rm.Stats().SenderDrops; got != 7 {
 		t.Errorf("SenderDrops = %d, want 7", got)
+	}
+}
+
+// TestFailedReconnectIsLogged: a path can begin to rewrite the relay's address while
+// the tunnel is down, and only the attempt's error says so. Each failed attempt is
+// logged once; one that Close ends has not failed.
+func TestFailedReconnectIsLogged(t *testing.T) {
+	out := captureLogs(t)
+	other := newFakeRelay(t)
+	var rewritten atomic.Bool
+	fr := newFakeRelay(t, withQueryIntervalCode(0x7f), withQueryDelay(time.Hour),
+		withBeforeAnswer(func(fr *fakeRelay, gateway *net.UDPAddr, msg []byte) {
+			if m.MessageType(msg[0]) == m.RequestType {
+				from := fr
+				if rewritten.Load() {
+					from = other
+				}
+				_, _ = from.conn.WriteToUDP(fr.buildQuery(msg[4:8]), gateway)
+			}
+		}))
+	cfg := DefaultRelayManagerConfig(fr.Addr())
+	cfg.InitialBackoff, cfg.MaxBackoff = time.Hour, time.Hour
+	rm := NewRelayManager(cfg)
+	t.Cleanup(func() { _ = rm.Close() })
+	mustOpen(t, rm)
+	rewritten.Store(true)
+	rm.config.TransportConfig.Timeout = 300 * time.Millisecond
+	done := inBackground(rm.reconnectWithBackoff)
+	waitFailedAttempts(t, rm, 1)
+	rm.wake <- struct{}{}
+	waitFailedAttempts(t, rm, 2)
+	rm.config.TransportConfig.Timeout = time.Minute
+	rm.wake <- struct{}{}
+	waitFor(t, 5*time.Second, func() bool { return rm.State() == RelayStateRequesting }, "the third attempt")
+	_ = rm.Close()
+	within(t, 5*time.Second, "the reconnect", done)
+
+	addr := fr.Addr()
+	got := out.String()
+	for _, want := range []string{
+		fmt.Sprintf(`msg="amt: reconnect attempt failed" relay=%s error=`, &addr),
+		fmt.Sprintf("(dropped 1 messages not from the relay's address and port, one from %s)", other.conn.LocalAddr()),
+	} {
+		if n := strings.Count(got, want); n != 2 {
+			t.Errorf("log says %q %d times, want 2\n%s", want, n, got)
+		}
 	}
 }
 

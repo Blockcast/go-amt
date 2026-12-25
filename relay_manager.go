@@ -1631,8 +1631,12 @@ func (rm *RelayManager) reconnectWithBackoff() {
 	}
 
 	attempt := func(relay net.UDPAddr) bool {
-		if connect(relay) == nil {
+		err := connect(relay)
+		if err == nil {
 			return true
+		}
+		if rm.ctx.Err() == nil {
+			slog.Warn("amt: reconnect attempt failed", "relay", relay.String(), "error", err)
 		}
 		// The failed handshake left its own state behind. In Querying a join would
 		// be sent, and its subscription made Active with no read loop running.
@@ -1646,8 +1650,7 @@ func (rm *RelayManager) reconnectWithBackoff() {
 	attemptOthers := func(failed net.UDPAddr) bool {
 		candidates, err := rm.relayCandidates()
 		if err != nil && rm.ctx.Err() == nil {
-			slog.Warn("amt: relay does not answer, and no other was found",
-				"relay", failed.String(), "error", err)
+			slog.Warn("amt: cannot look up other relays", "relay", failed.String(), "error", err)
 		}
 		for _, relay := range candidates {
 			if relay.String() != failed.String() && attempt(relay) {
