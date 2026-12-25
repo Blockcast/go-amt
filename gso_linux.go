@@ -13,6 +13,7 @@ import (
 	"unsafe"
 
 	"golang.org/x/net/ipv4"
+	"golang.org/x/net/ipv6"
 	"golang.org/x/sys/unix"
 )
 
@@ -58,7 +59,7 @@ func putUDPSegmentCmsg(dst []byte, segmentSize uint16) []byte {
 // unix.SendmsgN so it keeps the runtime's poller semantics: write deadlines are
 // honoured and EAGAIN blocks for writability instead of surfacing as an error.
 func writeSegments(pc *ipv4.PacketConn, b []byte, segmentSize int, oob []byte, dst *net.UDPAddr) (int, error) {
-	return sendSegments(pc, b, segmentSize, oob, nil, dst)
+	return sendSegments(pc.PacketConn, b, segmentSize, oob, nil, dst, false)
 }
 
 // writeSegmentsCM is writeSegments with the IP-level control message given
@@ -67,20 +68,35 @@ func writeSegments(pc *ipv4.PacketConn, b []byte, segmentSize int, oob []byte, d
 // hoisted control message: cm.Marshal allocated a fresh buffer per call
 // (BLO-47267).
 func writeSegmentsCM(pc *ipv4.PacketConn, b []byte, segmentSize int, cm *ipv4.ControlMessage, dst *net.UDPAddr) (int, error) {
-	return sendSegments(pc, b, segmentSize, nil, cm, dst)
+	return sendSegments(pc.PacketConn, b, segmentSize, nil, cm, dst, false)
+}
+
+// writeSegments6 is writeSegments on a native v6 socket. It carries no
+// IP-level control message, matching WriteToWithControlMessage's v6 path: the
+// egress interface, hop limit and loopback are socket options Open set.
+func writeSegments6(pc *ipv6.PacketConn, b []byte, segmentSize int, dst *net.UDPAddr) (int, error) {
+	return sendSegments(pc.PacketConn, b, segmentSize, nil, nil, dst, true)
 }
 
 // sendSegments is the shared body. oob, if any, is the caller's marshalled
 // IP-level control message; cm, if non-nil, is marshalled through the cache
-// instead. At most one of them is set.
-func sendSegments(pc *ipv4.PacketConn, b []byte, segmentSize int, oob []byte, cm *ipv4.ControlMessage, dst *net.UDPAddr) (int, error) {
-	udp, ok := pc.PacketConn.(*net.UDPConn)
+// instead. At most one of them is set. v6 selects the address family, which
+// must match the socket's.
+func sendSegments(c net.PacketConn, b []byte, segmentSize int, oob []byte, cm *ipv4.ControlMessage, dst *net.UDPAddr, v6 bool) (int, error) {
+	udp, ok := c.(*net.UDPConn)
 	if !ok {
-		return 0, fmt.Errorf("%w: underlying conn is %T, not *net.UDPConn", ErrSegmentsUnsupported, pc.PacketConn)
+		return 0, fmt.Errorf("%w: underlying conn is %T, not *net.UDPConn", ErrSegmentsUnsupported, c)
 	}
-	ip := dst.IP.To4()
-	if ip == nil {
+	ip4 := dst.IP.To4()
+	switch {
+	case !v6 && ip4 == nil:
 		return 0, fmt.Errorf("%w: destination %s is not IPv4", ErrSegmentsUnsupported, dst.IP)
+	case v6 && (ip4 != nil || dst.IP.To16() == nil):
+		return 0, fmt.Errorf("%w: destination %s is not IPv6", ErrSegmentsUnsupported, dst.IP)
+	case v6 && dst.Zone != "":
+		// The per-datagram path resolves the zone to a scope id; this one does
+		// not, so it declines rather than send out the wrong interface.
+		return 0, fmt.Errorf("%w: zoned destination %s", ErrSegmentsUnsupported, dst)
 	}
 	s := takeSegSend()
 	defer s.put()
@@ -91,8 +107,15 @@ func sendSegments(pc *ipv4.PacketConn, b []byte, segmentSize int, oob []byte, cm
 		}
 		s.udp, s.rc = udp, rc
 	}
-	s.sa = unix.SockaddrInet4{Port: dst.Port}
-	copy(s.sa.Addr[:], ip)
+	if v6 {
+		s.sa6 = unix.SockaddrInet6{Port: dst.Port}
+		copy(s.sa6.Addr[:], dst.IP.To16())
+		s.sa = &s.sa6
+	} else {
+		s.sa4 = unix.SockaddrInet4{Port: dst.Port}
+		copy(s.sa4.Addr[:], ip4)
+		s.sa = &s.sa4
+	}
 	if cm != nil {
 		oob = s.marshalCM(cm)
 	}
@@ -117,7 +140,9 @@ func sendSegments(pc *ipv4.PacketConn, b []byte, segmentSize int, oob []byte, cm
 type segSend struct {
 	udp   *net.UDPConn
 	rc    syscall.RawConn
-	sa    unix.SockaddrInet4
+	sa    unix.Sockaddr // points at sa4 or sa6, so setting it allocates nothing
+	sa4   unix.SockaddrInet4
+	sa6   unix.SockaddrInet6
 	oob   []byte
 	b     []byte
 	n     int
@@ -159,7 +184,7 @@ func takeSegSend() *segSend {
 // write is the RawConn.Write callback. false parks until the socket is
 // writable and calls back.
 func (s *segSend) write(fd uintptr) bool {
-	s.n, s.opErr = unix.SendmsgN(int(fd), s.b, s.oob, &s.sa, 0)
+	s.n, s.opErr = unix.SendmsgN(int(fd), s.b, s.oob, s.sa, 0)
 	return !retrySegmentedSend(s.opErr)
 }
 
@@ -202,7 +227,10 @@ func classifySendResult(n, total int, opErr error) (int, error) {
 		// each boundary on the staging sender, and re-asserted against the
 		// running kernel by TestWriteSegmentsRejectionEmitsNothing. Marking
 		// them retryable is what makes the fallback duplicate-free.
-		if errors.Is(opErr, unix.EMSGSIZE) || errors.Is(opErr, unix.EINVAL) {
+		// EIO is the pre-6.11 udp_send_skb answer to GSO on a device without
+		// checksum offload (or with xfrm in the path); the skb is freed before
+		// transmit, so it is a zero-frame refusal too.
+		if errors.Is(opErr, unix.EMSGSIZE) || errors.Is(opErr, unix.EINVAL) || errors.Is(opErr, unix.EIO) {
 			return 0, fmt.Errorf("%w: %v", ErrSegmentsUnsupported, opErr)
 		}
 		return 0, opErr

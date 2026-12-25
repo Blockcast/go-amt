@@ -2,12 +2,13 @@ package amt
 
 import (
 	"context"
+	"errors"
 	"math/rand/v2"
 	"net"
 	"net/netip"
-	"os"
-	"path/filepath"
 	"slices"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -329,6 +330,13 @@ var driadTestSource = netip.MustParseAddr("69.25.95.1")
 // gives it rather than a hand-built RR.
 func startFakeDRIADResolver(t *testing.T, rrs ...string) (addr string, sawEDNS0 *atomic.Bool) {
 	t.Helper()
+	return startFakeDRIADResolverAD(t, true, rrs...)
+}
+
+// startFakeDRIADResolverAD answers with the AD bit set to ad. sawEDNS0 is
+// only set when the query carried EDNS0 with the DO bit.
+func startFakeDRIADResolverAD(t *testing.T, ad bool, rrs ...string) (addr string, sawEDNS0 *atomic.Bool) {
+	t.Helper()
 
 	answer := make([]dns.RR, 0, len(rrs))
 	for _, text := range rrs {
@@ -346,11 +354,12 @@ func startFakeDRIADResolver(t *testing.T, rrs ...string) (addr string, sawEDNS0 
 
 	sawEDNS0 = atomic.NewBool(false)
 	srv := &dns.Server{PacketConn: pc, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {
-		if req.IsEdns0() != nil {
+		if o := req.IsEdns0(); o != nil && o.Do() {
 			sawEDNS0.Store(true)
 		}
 		resp := new(dns.Msg)
 		resp.SetReply(req)
+		resp.AuthenticatedData = ad
 		resp.Answer = answer
 		_ = w.WriteMsg(resp)
 	})}
@@ -372,6 +381,7 @@ func TestResolveRelayAddrUsesConfiguredDNSForHostname(t *testing.T) {
 	srv := &dns.Server{PacketConn: pc, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {
 		resp := new(dns.Msg)
 		resp.SetReply(req)
+		resp.AuthenticatedData = true
 		resp.Answer = []dns.RR{answer}
 		if err := w.WriteMsg(resp); err != nil {
 			t.Errorf("WriteMsg: %v", err)
@@ -380,7 +390,7 @@ func TestResolveRelayAddrUsesConfiguredDNSForHostname(t *testing.T) {
 	go func() { _ = srv.ActivateAndServe() }()
 	t.Cleanup(func() { _ = srv.Shutdown() })
 
-	got, err := resolveRelayAddr(context.Background(), &AMTRelayRecord{
+	got, err := resolveRecord(context.Background(), &AMTRelayRecord{
 		RelayType: 3,
 		RelayAddr: "relay.example.",
 	}, DRIADConfig{
@@ -472,59 +482,6 @@ func TestDiscoverRelays_OrdersWireAnswerAndSendsEDNS0(t *testing.T) {
 	}
 }
 
-func TestSystemDNSServerReadsResolvConf(t *testing.T) {
-	// Hardcoding systemd-resolved's stub made DRIAD fail outright wherever that
-	// stub is not listening -- a container pointed at a cluster DNS service, a
-	// host on plain resolvconf -- so a published AMTRELAY RRset looked like a
-	// source with no relays.
-	path := filepath.Join(t.TempDir(), "resolv.conf")
-	if err := os.WriteFile(path, []byte("nameserver 10.96.0.10\nnameserver 2001:db8::53\nsearch svc.cluster.local\n"), 0o600); err != nil {
-		t.Fatalf("write fixture: %v", err)
-	}
-	t.Cleanup(func(old string) func() { return func() { resolvConfPath = old } }(resolvConfPath))
-	resolvConfPath = path
-
-	if got := systemDNSServer(); got != "10.96.0.10:53" {
-		t.Fatalf("systemDNSServer() = %q, want the resolv.conf nameserver 10.96.0.10:53", got)
-	}
-	if got, want := systemDNSServers(context.Background()), []string{"10.96.0.10:53", "[2001:db8::53]:53"}; !slices.Equal(got, want) {
-		t.Fatalf("systemDNSServers() = %v, want %v", got, want)
-	}
-
-	// An unreadable resolv.conf must not recreate the old hardcoded
-	// 127.0.0.53 dependency. On platforms without a discoverable resolver,
-	// DRIAD reports that no nameservers are available instead.
-	resolvConfPath = filepath.Join(t.TempDir(), "absent")
-	if got := systemDNSServer(); got != "" {
-		t.Fatalf("systemDNSServer() = %q, want no guessed resolver", got)
-	}
-}
-
-func TestParseAndroidDNSProperties(t *testing.T) {
-	got := parseAndroidDNSProperties(`
-[net.dns1]: [192.0.2.53]
-[net.dns2]: [2001:db8::53]
-[net.dns3]: []
-[net.dns4]: [192.0.2.54]
-[net.hostname]: [pixel]
-`)
-	want := []string{"192.0.2.53", "2001:db8::53", "192.0.2.54"}
-	if !slices.Equal(got, want) {
-		t.Fatalf("parseAndroidDNSProperties() = %v, want %v", got, want)
-	}
-}
-
-func TestDiscoverDNSServersPrefersPlatformAndDeduplicates(t *testing.T) {
-	got := discoverDNSServers(
-		[]string{"192.0.2.53", "2001:db8::53"},
-		[]string{"10.96.0.10", "192.0.2.53"},
-	)
-	want := []string{"192.0.2.53:53", "[2001:db8::53]:53", "10.96.0.10:53"}
-	if !slices.Equal(got, want) {
-		t.Fatalf("discoverDNSServers() = %v, want %v", got, want)
-	}
-}
-
 func TestNormalizeDNSServers(t *testing.T) {
 	got := normalizeDNSServers([]string{
 		" 192.0.2.53 ",
@@ -539,26 +496,67 @@ func TestNormalizeDNSServers(t *testing.T) {
 	}
 }
 
-func TestConfiguredDNSServersOverridePlatformDiscovery(t *testing.T) {
-	// dnsServers must not append system candidates to an explicit override:
-	// callers use this to isolate discovery to a network-scoped resolver.
-	got := dnsServers(context.Background(), []string{"192.0.2.53"})
-	want := []string{"192.0.2.53:53"}
-	if !slices.Equal(got, want) {
-		t.Fatalf("dnsServers(configured) = %v, want %v", got, want)
+// With nothing configured DRIAD must use validating DoH, never the platform
+// resolver; DNSServers is an explicit plain-DNS override and is not augmented.
+// queryRecords and resolveRecord run one half of DRIAD with the resolver that
+// DiscoverRelays would build from cfg, and release it.
+func queryRecords(ctx context.Context, name string, cfg DRIADConfig) ([]AMTRelayRecord, error) {
+	r, err := newDRIADResolver(cfg)
+	if err != nil {
+		return nil, err
 	}
+	defer r.close()
+	return queryAMTRelayRecords(ctx, name, cfg, r)
 }
 
-func TestBlankConfiguredDNSServersUseSystemDiscovery(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "resolv.conf")
-	if err := os.WriteFile(path, []byte("nameserver 192.0.2.53\n"), 0o600); err != nil {
-		t.Fatalf("write fixture: %v", err)
+func resolveRecord(ctx context.Context, record *AMTRelayRecord, cfg DRIADConfig) (netip.Addr, error) {
+	r, err := newDRIADResolver(cfg)
+	if err != nil {
+		return netip.Addr{}, err
 	}
-	t.Cleanup(func(old string) func() { return func() { resolvConfPath = old } }(resolvConfPath))
-	resolvConfPath = path
-	got := dnsServers(context.Background(), []string{"", "  "})
-	if want := []string{"192.0.2.53:53"}; !slices.Equal(got, want) {
-		t.Fatalf("dnsServers(blank override) = %v, want %v", got, want)
+	defer r.close()
+	return resolveRelayAddr(ctx, record, cfg, r)
+}
+
+func TestNewDRIADResolverChoosesTransport(t *testing.T) {
+	cases := []struct {
+		name    string
+		cfg     DRIADConfig
+		want    driadResolver
+		wantErr string
+	}{
+		{name: "default", want: driadResolver{doh: true, servers: []string{
+			"https://cloudflare-dns.com/dns-query", "https://dns.google/dns-query", "https://dns.quad9.net/dns-query"}}},
+		{name: "blank DNSServers is not an override", cfg: DRIADConfig{DNSServers: []string{"", "  "}},
+			want: driadResolver{doh: true, servers: defaultDoHServers}},
+		{name: "plain override", cfg: DRIADConfig{DNSServers: []string{"192.0.2.53"}},
+			want: driadResolver{servers: []string{"192.0.2.53:53"}}},
+		{name: "DoH override", cfg: DRIADConfig{DoHServers: []string{" https://doh.example/dns-query ", ""}},
+			want: driadResolver{doh: true, servers: []string{"https://doh.example/dns-query"}}},
+		{name: "both", cfg: DRIADConfig{DNSServers: []string{"192.0.2.53"}, DoHServers: []string{"https://doh.example/dns-query"}},
+			wantErr: "not both"},
+		{name: "cleartext DoH", cfg: DRIADConfig{DoHServers: []string{"http://doh.example/dns-query"}}, wantErr: "not an https URL"},
+		{name: "no host", cfg: DRIADConfig{DoHServers: []string{"https:///dns-query"}}, wantErr: "not an https URL"},
+		{name: "RFC 8484 URI template", cfg: DRIADConfig{DoHServers: []string{"https://dns.google/dns-query{?dns}"}},
+			want: driadResolver{doh: true, servers: []string{"https://dns.google/dns-query"}}},
+		{name: "other URI template variable", cfg: DRIADConfig{DoHServers: []string{"https://doh.example/dns-query{?ct}"}}, wantErr: "URI template"},
+		{name: "stray brace", cfg: DRIADConfig{DoHServers: []string{"https://doh.example/dns-query}"}}, wantErr: "URI template"},
+		{name: "repeated URI template", cfg: DRIADConfig{DoHServers: []string{"https://doh.example/dns-query{?dns}{?dns}"}}, wantErr: "URI template"},
+		{name: "DoH URL in DNSServers", cfg: DRIADConfig{DNSServers: []string{"192.0.2.53", "https://doh.example/dns-query"}}, wantErr: "DNSServers[1] is not a host[:port]"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := newDRIADResolver(tc.cfg)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("err = %v, want %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil || got.doh != tc.want.doh || !slices.Equal(got.servers, tc.want.servers) {
+				t.Fatalf("newDRIADResolver = %+v, %v; want %+v", got, err, tc.want)
+			}
+		})
 	}
 }
 
@@ -568,7 +566,7 @@ func TestQueryAMTRelayRecordsFailsOverDNSCandidates(t *testing.T) {
 	)
 	// Port 1 is intentionally not a resolver. The second candidate must still
 	// receive the query and produce the advertised record.
-	records, err := queryAMTRelayRecords(context.Background(), "1.95.25.69.in-addr.arpa.", DRIADConfig{
+	records, err := queryRecords(context.Background(), "1.95.25.69.in-addr.arpa.", DRIADConfig{
 		DNSServers: []string{"127.0.0.1:1", resolver},
 		Timeout:    time.Second,
 	})
@@ -589,5 +587,223 @@ func TestDNSAttemptBudgetSplitsOverallTimeout(t *testing.T) {
 	}
 	if got := dnsAttemptBudget(5*time.Second, 4, 5); got != 5*time.Second {
 		t.Fatalf("dnsAttemptBudget(5s, 4, 5) = %s, want 5s", got)
+	}
+}
+
+func startRcodeResolver(t *testing.T, rcode int) string {
+	t.Helper()
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &dns.Server{PacketConn: pc, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {
+		resp := new(dns.Msg)
+		resp.SetRcode(req, rcode)
+		_ = w.WriteMsg(resp)
+	})}
+	go func() { _ = srv.ActivateAndServe() }()
+	t.Cleanup(func() { _ = srv.Shutdown() })
+	return pc.LocalAddr().String()
+}
+
+func TestQueryAMTRelayRecordsNXDOMAINNotMaskedByTimeout(t *testing.T) {
+	nx := startRcodeResolver(t, dns.RcodeNameError)
+	_, err := queryRecords(context.Background(), "1.95.25.69.in-addr.arpa.", DRIADConfig{
+		DNSServers: []string{nx, "127.0.0.1:1"},
+		Timeout:    time.Second,
+	})
+	if err == nil || !strings.Contains(err.Error(), "NXDOMAIN") {
+		t.Fatalf("err = %v, want NXDOMAIN", err)
+	}
+}
+
+func TestQueryAMTRelayRecordsServfailBeatsLaterTimeout(t *testing.T) {
+	sf := startRcodeResolver(t, dns.RcodeServerFailure)
+	// A silent UDP socket makes the second candidate time out.
+	silent, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = silent.Close() })
+	_, err = queryRecords(context.Background(), "1.95.25.69.in-addr.arpa.", DRIADConfig{
+		DNSServers: []string{sf, silent.LocalAddr().String()},
+		Timeout:    500 * time.Millisecond,
+	})
+	if err == nil || !strings.Contains(err.Error(), "SERVFAIL") {
+		t.Fatalf("err = %v, want SERVFAIL", err)
+	}
+}
+
+func TestQueryAMTRelayRecordsHonoursParentCancel(t *testing.T) {
+	silent, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = silent.Close() })
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(100*time.Millisecond, cancel)
+	start := time.Now()
+	_, err = queryRecords(ctx, "1.95.25.69.in-addr.arpa.", DRIADConfig{
+		DNSServers: []string{silent.LocalAddr().String()},
+		Timeout:    5 * time.Second,
+	})
+	if !errors.Is(err, context.Canceled) || time.Since(start) > time.Second {
+		t.Fatalf("err = %v after %s, want context.Canceled promptly", err, time.Since(start))
+	}
+}
+
+func TestQueryAMTRelayRecordsRejectsUnauthenticated(t *testing.T) {
+	const rr = "1.95.25.69.in-addr.arpa. 300 IN AMTRELAY 10 0 1 192.0.2.10"
+	resolver, sawDO := startFakeDRIADResolverAD(t, false, rr)
+	cfg := DRIADConfig{DNSServers: []string{resolver}, Timeout: time.Second}
+	if recs, err := queryRecords(context.Background(), "1.95.25.69.in-addr.arpa.", cfg); err == nil || !strings.Contains(err.Error(), "DNSSEC") {
+		t.Fatalf("unsigned answer accepted: recs=%v err=%v", recs, err)
+	}
+	if !sawDO.Load() {
+		t.Fatal("query did not set the DO bit")
+	}
+	cfg.AllowUnauthenticated = true
+	if recs, err := queryRecords(context.Background(), "1.95.25.69.in-addr.arpa.", cfg); err != nil || len(recs) != 1 {
+		t.Fatalf("opt-in unsigned: recs=%v err=%v", recs, err)
+	}
+}
+
+func TestResolveRelayAddrRejectsUnauthenticatedHostname(t *testing.T) {
+	resolver, _ := startFakeDRIADResolverAD(t, false, "relay.example. 60 IN A 192.0.2.44")
+	rec := &AMTRelayRecord{RelayType: 3, RelayAddr: "relay.example."}
+	cfg := DRIADConfig{DNSServers: []string{resolver}, Timeout: time.Second}
+	if got, err := resolveRecord(context.Background(), rec, cfg); err == nil {
+		t.Fatalf("unsigned address accepted: %s", got)
+	}
+}
+
+// A resolver's definite answer must survive a later resolver running out this
+// name's deadline: the AD-clear hint is what tells the operator what to fix.
+func TestResolveRelayAddrKeepsAnEarlierAnswerOverALaterTimeout(t *testing.T) {
+	unsigned, _ := startFakeDRIADResolverAD(t, false, "relay.example. 60 IN A 192.0.2.44")
+	silent, err := net.ListenPacket("udp", "127.0.0.1:0") // reads nothing, answers nothing
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { silent.Close() })
+	rec := &AMTRelayRecord{RelayType: 3, RelayAddr: "relay.example."}
+	cfg := DRIADConfig{DNSServers: []string{unsigned, silent.LocalAddr().String()}, Timeout: 2 * time.Second}
+	_, err = resolveRecord(context.Background(), rec, cfg)
+	if err == nil || !strings.Contains(err.Error(), "not DNSSEC-authenticated") {
+		t.Fatalf("err = %v, want the first resolver's AD-clear answer", err)
+	}
+}
+
+// Both families go out together: the A answer here waits for the AAAA query,
+// which a lookup that asks for one family at a time never sends.
+func TestLookupAddrsADAsksBothFamiliesAtOnce(t *testing.T) {
+	a, _ := dns.NewRR("relay.example. 60 IN A 192.0.2.44")
+	aaaa, _ := dns.NewRR("relay.example. 60 IN AAAA 2001:db8::44")
+	sawAAAA := make(chan struct{})
+	var once sync.Once
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &dns.Server{PacketConn: pc, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {
+		resp := new(dns.Msg)
+		resp.SetReply(req)
+		resp.AuthenticatedData = true
+		switch req.Question[0].Qtype {
+		case dns.TypeAAAA:
+			once.Do(func() { close(sawAAAA) })
+			resp.Answer = []dns.RR{aaaa}
+		case dns.TypeA:
+			select {
+			case <-sawAAAA:
+				resp.Answer = []dns.RR{a}
+			case <-time.After(time.Second):
+				resp.Rcode = dns.RcodeServerFailure
+			}
+		}
+		_ = w.WriteMsg(resp)
+	})}
+	go func() { _ = srv.ActivateAndServe() }()
+	t.Cleanup(func() { _ = srv.Shutdown() })
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ips, err := lookupAddrsAD(ctx, driadResolver{}, pc.LocalAddr().String(), "relay.example.", true)
+	if err != nil || len(ips) != 2 || !ips[0].Equal(net.ParseIP("192.0.2.44")) || !ips[1].Equal(net.ParseIP("2001:db8::44")) {
+		t.Fatalf("lookupAddrsAD = %v, %v; want [192.0.2.44 2001:db8::44]", ips, err)
+	}
+}
+
+func TestLookupAddrsADUnauthenticatedAAAA(t *testing.T) {
+	a, _ := dns.NewRR("relay.example. 60 IN A 192.0.2.44")
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &dns.Server{PacketConn: pc, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {
+		resp := new(dns.Msg)
+		resp.SetReply(req)
+		resp.AuthenticatedData = req.Question[0].Qtype == dns.TypeA // AAAA unsigned
+		if req.Question[0].Qtype == dns.TypeA {
+			resp.Answer = []dns.RR{a}
+		}
+		_ = w.WriteMsg(resp)
+	})}
+	go func() { _ = srv.ActivateAndServe() }()
+	t.Cleanup(func() { _ = srv.Shutdown() })
+	addr := pc.LocalAddr().String()
+	if ips, err := lookupAddrsAD(context.Background(), driadResolver{}, addr, "relay.example.", true); err == nil {
+		t.Fatalf("unauthenticated AAAA accepted: %v", ips)
+	}
+	if ips, err := lookupAddrsAD(context.Background(), driadResolver{}, addr, "relay.example.", false); err != nil || len(ips) != 1 {
+		t.Fatalf("opt-in: ips=%v err=%v", ips, err)
+	}
+}
+
+// A truncated UDP answer (DO makes them larger) must be retried over TCP on the
+// same server, and the AD bit read from the TCP response.
+func TestQueryAMTRelayRecordsRetriesTruncatedOverTCP(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pc, err := net.ListenPacket("udp", ln.Addr().String())
+	if err != nil {
+		ln.Close()
+		t.Skipf("same-port UDP unavailable: %v", err)
+	}
+	rr, err := dns.NewRR("1.95.25.69.in-addr.arpa. 300 IN AMTRELAY 10 0 1 192.0.2.10")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tcpHits atomic.Int32
+	handler := func(truncate bool) dns.Handler {
+		return dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {
+			resp := new(dns.Msg)
+			resp.SetReply(req)
+			if truncate {
+				resp.Truncated = true
+			} else {
+				tcpHits.Inc()
+				resp.AuthenticatedData = true
+				resp.Answer = []dns.RR{rr}
+			}
+			_ = w.WriteMsg(resp)
+		})
+	}
+	udp := &dns.Server{PacketConn: pc, Handler: handler(true)}
+	tcp := &dns.Server{Listener: ln, Handler: handler(false)}
+	go func() { _ = udp.ActivateAndServe() }()
+	go func() { _ = tcp.ActivateAndServe() }()
+	t.Cleanup(func() { _ = udp.Shutdown(); _ = tcp.Shutdown() })
+
+	records, err := queryRecords(context.Background(), "1.95.25.69.in-addr.arpa.", DRIADConfig{
+		DNSServers: []string{ln.Addr().String()},
+		Timeout:    2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("queryAMTRelayRecords() error = %v", err)
+	}
+	if len(records) != 1 || tcpHits.Load() != 1 {
+		t.Fatalf("records=%+v tcpHits=%d, want one record via one TCP query", records, tcpHits.Load())
 	}
 }

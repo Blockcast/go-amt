@@ -56,7 +56,7 @@ func (p *CGOProtocol) Initialize(relayAddr string, relayPort uint16) error {
 	defer C.free(unsafe.Pointer(cAddr))
 
 	var handle C.amt_gateway_handle_t
-	result := C.amt_gateway_new(cAddr, C.uint16_t(relayPort), false, &handle)
+	result := C.amt_gateway_new(cAddr, C.uint16_t(relayPort), &handle)
 	if result != C.AMT_RESULT_OK {
 		return &ProtocolError{
 			State:   AMTStateIdle,
@@ -102,6 +102,13 @@ func (p *CGOProtocol) HandleAdvertisement(data []byte) error {
 		return &ProtocolError{
 			State:   p.state,
 			Message: "protocol not initialized",
+		}
+	}
+
+	if len(data) == 0 {
+		return &ProtocolError{
+			State:   p.state,
+			Message: "empty advertisement",
 		}
 	}
 
@@ -153,6 +160,13 @@ func (p *CGOProtocol) HandleQuery(data []byte) ([]byte, time.Duration, error) {
 		return nil, 0, &ProtocolError{
 			State:   p.state,
 			Message: "protocol not initialized",
+		}
+	}
+
+	if len(data) == 0 {
+		return nil, 0, &ProtocolError{
+			State:   p.state,
+			Message: "empty query",
 		}
 	}
 
@@ -318,6 +332,10 @@ func (p *CGOProtocol) CreateTeardownMessage() ([]byte, error) {
 
 	var outMsg C.amt_buffer_t
 	result := C.amt_gateway_send_teardown(p.handle, &outMsg)
+	// No G flag: the relay takes no Teardown, and the caller sends it leaves instead.
+	if result == C.AMT_RESULT_NO_GATEWAY_ADDRESS {
+		return nil, ErrTeardownUnsupported
+	}
 	if result != C.AMT_RESULT_OK {
 		return nil, &ProtocolError{
 			State:   p.state,

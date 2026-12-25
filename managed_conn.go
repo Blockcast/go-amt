@@ -58,8 +58,15 @@ type ManagedConn struct {
 	// When EnableDRIAD is true and no usable same-family RelayAddr is configured,
 	// discovers a relay via DNS.
 	EnableDRIAD bool
-	// DNSServers are optional DNS endpoints used by DRIAD discovery.
+	// DNSServers, when set, sends DRIAD over plain DNS to these servers instead
+	// of the default validating DoH resolvers (see DRIADConfig.DNSServers).
 	DNSServers []string
+	// DoHServers overrides the validating DNS-over-HTTPS resolvers DRIAD
+	// queries; empty means the built-in list (see DRIADConfig.DoHServers).
+	// While a relay manager is open for SrcAddr, a later conn for that source
+	// uses its relay, which the first conn's resolvers found. They are asked
+	// again when that relay stops answering.
+	DoHServers []string
 
 	// Internal state
 	rm         *RelayManager
@@ -292,6 +299,7 @@ func (mc *ManagedConn) subscribeRelay(done chan struct{}, readBuffer chan *DataP
 		transportCfg.RelayAddr = net.UDPAddr{}
 		config = DefaultRelayManagerConfigWithDRIAD(mc.SrcAddr)
 		config.DNSServers = append([]string(nil), mc.DNSServers...)
+		config.DoHServers = append([]string(nil), mc.DoHServers...)
 	} else {
 		config = DefaultRelayManagerConfig(mc.RelayAddr)
 	}
@@ -911,6 +919,7 @@ func (mc *ManagedConn) Stats() *ManagedConnStats {
 		stats.ReconnectCount = rmStats.ReconnectCount
 		stats.TransportType = string(rmStats.TransportType)
 		stats.Decap = rmStats.Decap
+		stats.SenderDrops = rmStats.SenderDrops
 	}
 
 	return stats
@@ -927,6 +936,8 @@ type ManagedConnStats struct {
 	TransportType   string
 	// Decap is the relay's data path, shared by every ManagedConn to it.
 	Decap DecapStats
+	// SenderDrops is the relay's too, see RelayManagerStats.
+	SenderDrops uint64
 }
 
 // RelayManager returns the underlying RelayManager (for advanced use)

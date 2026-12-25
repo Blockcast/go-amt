@@ -39,10 +39,20 @@ type MulticastConn struct {
 	// EnableDRIAD enables RFC 8777 relay discovery when no usable same-family
 	// RelayAddr is configured.
 	EnableDRIAD bool
-	// DNSServers are platform-selected DNS endpoints used by DRIAD discovery.
-	// The mobile wrapper delegates to ManagedConn; keep this field here so the
-	// platform's network DNS selection reaches the actual discovery socket.
+	// DNSServers, when set, sends DRIAD over plain DNS to these servers instead
+	// of the default validating DoH resolvers (see DRIADConfig.DNSServers).
+	// Leave it empty on devices. A platform resolver that does not validate
+	// DNSSEC makes DRIAD fail closed; one that passes the AD bit through, or
+	// anyone on the path to it, can make DRIAD accept a forged relay. Do not
+	// fill it with resolvers meant only for reachability. Forwarded to
+	// ManagedConn.
 	DNSServers []string
+	// DoHServers overrides the validating DNS-over-HTTPS resolvers DRIAD
+	// queries; empty means the built-in list (see DRIADConfig.DoHServers).
+	// The platform resolves their host names, so an Android build needs cgo,
+	// as gomobile builds have: Go's own resolver cannot resolve names on
+	// Android (golang/go#10714). Forwarded to ManagedConn.
+	DoHServers []string
 	// Filter mirrors the cgo build's field. ManagedConn cannot apply it, so
 	// Open rejects a non-empty Filter rather than deliver the whole flow.
 	Filter []bpf.RawInstruction
@@ -60,26 +70,6 @@ func (mc *MulticastConn) Open() error {
 	}
 	mc.managed = managed
 	return nil
-}
-
-func (mc *MulticastConn) newManagedConn() *ManagedConn {
-	return &ManagedConn{
-		RelayAddr:             mc.RelayAddr,
-		SrcAddr:               mc.SrcAddr,
-		GroupAddr:             mc.GroupAddr,
-		GroupPort:             mc.GroupPort,
-		TTL:                   mc.TTL,
-		IFace:                 mc.IFace,
-		Timeout:               mc.Timeout,
-		ProbeWindow:           mc.ProbeWindow,
-		RelayHandshakeTimeout: mc.RelayHandshakeTimeout,
-		Timestamp:             mc.Timestamp,
-		RcvBufBytes:           mc.RcvBufBytes,
-		SndBufBytes:           mc.SndBufBytes,
-		Mode:                  mc.Mode,
-		EnableDRIAD:           mc.EnableDRIAD,
-		DNSServers:            append([]string(nil), mc.DNSServers...),
-	}
 }
 
 func (mc *MulticastConn) IsUsingTunnel() bool {

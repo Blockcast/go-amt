@@ -3,8 +3,10 @@
 package amt
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
 	"time"
@@ -24,13 +26,27 @@ type GatewayWASM struct {
 	MTU          int
 	intervalTime time.Duration
 	lastData     time.Time
-	leave        bool
+	leave        bool // the last Update left the group: the next Query repeats that
 
 	// State for membership query handling
-	requestNonce []byte
+	requestNonce []byte // of the last Request
+	unanswered   int    // Requests sent with requestNonce, until a Query is accepted
+	queryNonce   []byte // of the last accepted Query, as are the fields below
 	responseMac  []byte
 	gatewayIP    net.IP
 	gatewayPort  uint16
+
+	// relay sent the last accepted Query, and only it may send Multicast Data.
+	// Under anycast discovery it is not RelayAddr. This gateway keeps sending
+	// there all the same: the browser app opens one socket per destination.
+	relay net.Addr
+	drops senderDrops
+}
+
+// SenderDrops returns how many Multicast Data messages ReadPacket ignored
+// because of their sender, and the last such sender, nil when there is none.
+func (g *GatewayWASM) SenderDrops() (uint64, *net.UDPAddr) {
+	return g.drops.since(0)
 }
 
 // NewGatewayWASM creates a new WASM AMT gateway
@@ -79,11 +95,20 @@ func (g *GatewayWASM) SendDiscovery() error {
 	return err
 }
 
-// SendRequest sends an AMT Request message to solicit a Membership Query
+// SendRequest sends an AMT Request message to solicit a Membership Query, whose
+// answer joins the group. Called again before that Query, it retransmits the Request.
 func (g *GatewayWASM) SendRequest() error {
-	if g.requestNonce == nil {
+	g.leave = false
+	return g.sendRequest()
+}
+
+func (g *GatewayWASM) sendRequest() error {
+	// A retransmission keeps the nonce, and any other Request gets a new one (RFC 7450
+	// section 5.2.3.5.6), or a late answer to an old one would pass for its answer.
+	if g.unanswered == 0 {
 		g.requestNonce = generateNonce()
 	}
+	g.unanswered++
 
 	msg := createRequestMessage(g.requestNonce)
 	data, err := msg.Body.MarshalBinary()
@@ -97,11 +122,12 @@ func (g *GatewayWASM) SendRequest() error {
 
 // SendMembershipUpdate sends an IGMP membership update (join/leave)
 func (g *GatewayWASM) SendMembershipUpdate(join bool) error {
-	if g.requestNonce == nil || g.responseMac == nil {
+	if g.responseMac == nil {
 		return fmt.Errorf("must receive Membership Query before sending Update")
 	}
 
-	msg := createMembershipUpdate(g.GroupAddr, g.SourceAddr, join, g.requestNonce, g.responseMac)
+	g.leave = !join
+	msg := createMembershipUpdate(g.GroupAddr, g.SourceAddr, join, g.queryNonce, g.responseMac)
 	data, err := msg.Body.MarshalBinary()
 	if err != nil {
 		return fmt.Errorf("marshal membership update: %w", err)
@@ -113,11 +139,14 @@ func (g *GatewayWASM) SendMembershipUpdate(join bool) error {
 
 // SendTeardown sends an AMT Teardown message
 func (g *GatewayWASM) SendTeardown() error {
-	if g.requestNonce == nil || g.responseMac == nil {
+	if g.responseMac == nil {
 		return fmt.Errorf("cannot send teardown without prior Query")
 	}
+	if g.gatewayIP == nil {
+		return ErrTeardownUnsupported
+	}
 
-	msg := createTeardownMessage(g.requestNonce, g.responseMac, g.gatewayIP, g.gatewayPort)
+	msg := createTeardownMessage(g.queryNonce, g.responseMac, g.gatewayIP, g.gatewayPort)
 	data, err := msg.Body.MarshalBinary()
 	if err != nil {
 		return fmt.Errorf("marshal teardown: %w", err)
@@ -130,7 +159,7 @@ func (g *GatewayWASM) SendTeardown() error {
 // ReadPacket reads and processes one AMT message
 // Returns the multicast payload if it's a Data message, nil otherwise
 func (g *GatewayWASM) ReadPacket(buf []byte) (payload []byte, sourceIP net.IP, err error) {
-	n, _, err := g.conn.ReadFrom(buf)
+	n, from, err := g.conn.ReadFrom(buf)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -141,23 +170,33 @@ func (g *GatewayWASM) ReadPacket(buf []byte) (payload []byte, sourceIP net.IP, e
 
 	amtMessageType := determineAMTmessageType(buf[:n])
 
+	// A message that is not for this gateway is ignored, not an error (RFC 7450
+	// section 5.2.3.2): anyone can send one.
 	switch amtMessageType {
 	case m.RelayAdvertisementType:
-		err = g.handleRelayAdvertisement(buf[:n])
-		return nil, nil, err
+		_ = g.handleRelayAdvertisement(buf[:n])
 
 	case m.MembershipQueryType:
-		err = g.handleMembershipQuery(buf[:n])
-		return nil, nil, err
+		if err := g.handleMembershipQuery(buf[:n]); rejected(err) {
+			break
+		} else if err != nil {
+			return nil, nil, err
+		}
+		g.relay = from
 
 	case m.MulticastDataType:
+		relay := g.relay
+		if relay == nil {
+			relay = g.RelayAddr
+		}
+		if !g.drops.fromRelay(buf[:n], from, relay) {
+			break
+		}
 		g.lastData = time.Now()
 		payload, sourceIP, err = g.decapsulateMulticastData(buf[:n])
 		return payload, sourceIP, err
-
-	default:
-		return nil, nil, fmt.Errorf("unknown AMT message type: %d", amtMessageType)
 	}
+	return nil, nil, nil
 }
 
 // handleRelayAdvertisement processes an AMT Relay Advertisement message
@@ -184,27 +223,31 @@ func (g *GatewayWASM) handleRelayAdvertisement(data []byte) error {
 func (g *GatewayWASM) handleMembershipQuery(data []byte) error {
 	membershipQuery, err := m.DecodeMembershipQueryMessage(data)
 	if err != nil {
-		return fmt.Errorf("decode membership query: %w", err)
+		return rejectedError("decode membership query: " + err.Error())
 	}
 
-	// Verify request nonce matches
-	if g.requestNonce != nil {
-		reqNonce := [4]byte(g.requestNonce)
-		if membershipQuery.Nonce != reqNonce {
-			return fmt.Errorf("query nonce mismatch")
-		}
+	// Verify request nonce matches; before the first Request there is none to match
+	if !bytes.Equal(membershipQuery.Nonce[:], g.requestNonce) {
+		return rejectedError("query nonce mismatch")
 	}
 
-	// Save response MAC and nonce for future updates
+	// RFC 7450 section 5.2.3.7.1: a new endpoint owes a Teardown for the old one,
+	// sent while its fields are still here. Best effort.
+	if endpointMoved(g.gatewayIP, g.gatewayPort, membershipQuery.GatewayIPAddress, membershipQuery.GatewayPortNumber) {
+		_ = g.SendTeardown()
+	}
+
+	resent := g.unanswered > 1
+	g.unanswered = 0
+
+	// Save nonce and response MAC for future updates
+	g.queryNonce = membershipQuery.Nonce[:]
 	g.responseMac = membershipQuery.ResponseMAC[:]
-	g.requestNonce = membershipQuery.Nonce[:]
 
-	// Save gateway address if provided (for teardown)
-	if membershipQuery.HasGatewayAddress {
-		g.gatewayPort = membershipQuery.GatewayPortNumber
-		// Gateway IP is in last 16 bytes, extract IPv4 from last 4 bytes
-		g.gatewayIP = net.IP(membershipQuery.GatewayIPAddress[12:16])
-	}
+	// Save this Query's gateway address for a Teardown: the 16 bytes as sent, which the
+	// relay's MAC covers, or nil when it has no G flag.
+	g.gatewayPort = membershipQuery.GatewayPortNumber
+	g.gatewayIP = membershipQuery.GatewayIPAddress
 
 	// Extract IGMP query interval if present
 	if len(membershipQuery.EncapsulatedQuery) > 0 && membershipQuery.EncapsulatedQuery[0]>>4 == 4 {
@@ -219,10 +262,15 @@ func (g *GatewayWASM) handleMembershipQuery(data []byte) error {
 
 	// Automatically send IGMP Join after receiving Query
 	// This is necessary because the ReadFrom loop filters out control messages
-	if err := g.SendMembershipUpdate(true); err != nil {
+	if err := g.SendMembershipUpdate(!g.leave); err != nil {
 		return fmt.Errorf("auto-send join: %w", err)
 	}
 
+	// The other copy of a resent Request can still be answered, and must not pass
+	// for a new endpoint: see performHandshake. Best effort.
+	if resent && g.gatewayIP != nil {
+		_ = g.sendRequest()
+	}
 	return nil
 }
 
@@ -255,26 +303,24 @@ func (g *GatewayWASM) decapsulateMulticastData(data []byte) (payload []byte, sou
 
 	// Extract UDP layer
 	udpHdr, ok := p.TransportLayer().(*layers.UDP)
-	if !ok || udpHdr == nil {
+	// Payload is empty for a datagram without data, nil without a whole header.
+	if !ok || udpHdr.Payload == nil {
 		return nil, nil, fmt.Errorf("no UDP layer in multicast data")
 	}
 
-	// Extract application payload
-	appLayer := p.ApplicationLayer()
-	if appLayer == nil {
-		return nil, nil, fmt.Errorf("no application payload")
-	}
-
-	return appLayer.Payload(), ipHdr.SrcIP, nil
+	return udpHdr.Payload, ipHdr.SrcIP, nil
 }
 
 // Close sends teardown and closes the connection
 func (g *GatewayWASM) Close() error {
 	g.leave = true
 
-	// Send teardown if we have the necessary state
-	if g.requestNonce != nil && g.responseMac != nil {
-		_ = g.SendTeardown() // Best effort
+	// Send teardown if we have the necessary state, or a leave to a relay that does not
+	// support Teardown (RFC 7450 section 5.2.3.8). Best effort.
+	if g.responseMac != nil {
+		if errors.Is(g.SendTeardown(), ErrTeardownUnsupported) {
+			_ = g.SendMembershipUpdate(false)
+		}
 	}
 
 	return g.conn.Close()
@@ -316,10 +362,14 @@ func createMembershipUpdate(groupIP, sourceIP net.IP, join bool, nonce, mac []by
 			src := sourceIP.To4()
 			sources = [][4]byte{{src[0], src[1], src[2], src[3]}}
 		}
-	} else {
-		// Leave: CHANGE_TO_INCLUDE_MODE with empty sources
+	} else if sourceIP.IsUnspecified() {
+		// ASM leave: CHANGE_TO_INCLUDE_MODE with empty sources
 		recordType = m.IGMPv3ChangeToIncludeMode
 		sources = [][4]byte{}
+	} else {
+		// SSM leave: BLOCK_OLD_SOURCES with source; a relay that keys on (S,G) discards a record with none
+		recordType = m.IGMPv3BlockOldSources
+		sources = [][4]byte{[4]byte(sourceIP.To4())}
 	}
 
 	groupRecord := m.IGMPv3GroupRecord{
@@ -368,11 +418,6 @@ func createMembershipUpdate(groupIP, sourceIP net.IP, join bool, nonce, mac []by
 }
 
 func createTeardownMessage(nonce, mac []byte, gatewayIP net.IP, gatewayPort uint16) m.Message {
-	var ipv6 = make([]byte, 16)
-	if len(gatewayIP) >= 4 {
-		copy(ipv6[12:], gatewayIP.To4())
-	}
-
 	// ResponseMAC in teardown is []byte
 	return m.Message{
 		Version: m.Version,
@@ -381,7 +426,7 @@ func createTeardownMessage(nonce, mac []byte, gatewayIP net.IP, gatewayPort uint
 			ResponseMAC: mac[:6],
 			Nonce:       [4]byte(nonce),
 			GWPortNum:   gatewayPort,
-			GWIPAddr:    ipv6,
+			GWIPAddr:    gatewayIP,
 		},
 	}
 }

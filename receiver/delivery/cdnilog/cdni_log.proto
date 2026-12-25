@@ -23,7 +23,7 @@ enum RecordTier {
   EXTENDED = 3;           // 28 fields — troubleshooting
   MULTICAST_BILLING = 4;  // per-(gw, S, G, window) aggregated multicast billing — record carries the MulticastBilling message, no HTTP fields
   DELIVERY_SESSION = 5;   // Blockcast delivery-session tier using standard CDNi logging vocabulary — record carries the DeliverySession message
-  MVPN_DELIVERY = 6;      // per-leaf MVPN delivery claim; distinct from legacy AMT multicast billing
+  reserved 6;             // used by other producers, never sent by this library
 }
 
 // CDNILogRecord per draft-ietf-cdni-logging-extensions
@@ -108,10 +108,8 @@ message CDNILogRecord {
   // this field is set.
   DeliverySession delivery_session = 101;
 
-  // ---- MVPN delivery tier ----
-  // Populated only when record_tier == MVPN_DELIVERY. This is a supplier
-  // delivery claim, not payable settlement evidence by itself.
-  MVPNDelivery mvpn_delivery = 102;
+  // Used by other producers, never sent by this library.
+  reserved 102;
 }
 
 // MulticastBilling carries per-(gateway, source, group, window) multicast
@@ -179,49 +177,6 @@ message DeliverySession {
   string latency_tier      = 15;  // constant for the session's duration
   string close_reason      = 16;  // producer-reported closure; TO's reaper sets its own on force-close
   string client_version    = 17;  // forward-compat for a future minimum-version rejection
-}
-
-// MVPNDelivery carries one per-leaf supplier delivery claim. It deliberately
-// does not reuse MulticastBilling: gateway_id in that legacy record identifies
-// the AMT gateway and its four-column Traffic Ops key cannot represent two
-// subscriber leaves in the same window.
-//
-// Traffic Ops dedup key is (window_id, supplier_id, subscriber_endpoint,
-// multicast_source, multicast_group), so producer-side WAL replay does not
-// collapse distinct subscriber leaves in the same delivery window.
-message MVPNDelivery {
-  string multicast_source = 1;
-  string multicast_group = 2;
-  int64 window_id = 3;
-  int64 pkt_count = 4;
-  int64 byte_count = 5;
-  int64 ts_window_start_ns = 6;
-  int64 ts_window_end_ns = 7;
-  string supplier_id = 8;           // NOP gateways.author_id
-  string subscriber_endpoint = 9;   // IR leaf or tunnel endpoint
-  string lease_id = 10;
-  string delivery_mode = 11;        // amt-tunnel | ir-leaf | mx-tunnel
-  uint32 origin_as = 12;
-  string origin_umh = 13;            // canonical LC-UMH <sourceAS>:1:<UMH-u32>
-  string origin_route_version = 14;  // opaque producer-monotonic route version
-  uint32 settlement_version = 15;
-  string sid = 16;                   // lease-bound pseudonymous demand session
-  string replay_id = 17;             // producer batch/WAL replay identifier
-  string lease_nonce = 18;
-  string challenge_nonce = 19;
-  repeated PayloadSlice payload_slices = 20;
-}
-
-// PayloadSlice is the v1 content coordinate. packet_high_water is deliberately
-// not part of this message and cannot be used as payable evidence.
-message PayloadSlice {
-  string rung_id = 1;
-  uint64 packet_id = 2;
-  uint64 payload_offset = 3;
-  uint64 payload_length = 4;
-  string packet_payload_digest = 5;
-  int64 coverage_start_ns = 6;
-  int64 coverage_end_ns = 7;
 }
 
 // CDNILogBatch for efficient batch transmission
@@ -336,12 +291,9 @@ enum Retryability {
 
 // LogAck acknowledges receipt
 //
-// FIELD NUMBER AUTHORITY (BLO-29906). This message is checked in twice — here
-// and at trafficcontrol `traffic_router/core/src/main/proto/magma/cdn/
-// cdni_log.proto` — under the same `package magma.cdn`, so the two copies share
-// one field-number space. THIS FILE IS THE SOURCE OF TRUTH; the trafficcontrol
-// copy is a byte-identical mirror enforced by `make proto-check` there. Never
-// assign a number here without regenerating both copies.
+// FIELD NUMBERS. This copy is trimmed to what this module uses and is not the
+// source of the format. Never assign a number here, and never copy this file
+// back over the full one.
 //
 // History: 5 was independently assigned to `bool persisted` (magma, 2026-08-02,
 // 9b3e0dd3b) and to `repeated RecordOutcome outcomes` (trafficcontrol,

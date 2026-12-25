@@ -64,6 +64,18 @@ const (
 	// emitted segment. A segment of exactly MTU-28 succeeded in probing; one
 	// byte more returned EMSGSIZE.
 	udpIPv4HeaderOverhead = 28
+
+	// maxSegmentedPayloadBytes6 and udpIPv6HeaderOverhead are the IPv6
+	// counterparts. The 16-bit IPv6 payload-length field excludes the fixed
+	// 40-byte header, so the aggregate cap is 65535 - 8 (UDP) = 65527, and each
+	// emitted segment carries 40 (IPv6) + 8 (UDP) = 48 bytes of headers.
+	// TestMaxSegmentedPayloadBytes6MatchesKernel bisects the cap against the
+	// running kernel, as the v4 test does.
+	//
+	// MaxSegmentsPerSend stays on the v4 aggregate: it is the smaller of the
+	// two, so a run sized by it always fits a v6 send too.
+	maxSegmentedPayloadBytes6 = 65535 - 8
+	udpIPv6HeaderOverhead     = 48
 )
 
 // segmentCount returns how many datagrams the kernel emits for a buffer of
@@ -89,16 +101,22 @@ func segmentCount(total, segmentSize int) int {
 // falling back after an EMSGSIZE/EINVAL cannot duplicate traffic. That is why
 // an unknown mtu (<= 0) skips the per-segment check rather than refusing the
 // batch -- guessing an MTU would decline sends the kernel would have accepted.
-func checkSegmentBatch(total, segmentSize, mtu int) error {
+//
+// v6 selects the IPv6 aggregate cap and per-segment header overhead.
+func checkSegmentBatch(total, segmentSize, mtu int, v6 bool) error {
+	maxTotal, overhead := maxSegmentedPayloadBytes, udpIPv4HeaderOverhead
+	if v6 {
+		maxTotal, overhead = maxSegmentedPayloadBytes6, udpIPv6HeaderOverhead
+	}
 	if segmentSize <= 0 {
 		return fmt.Errorf("%w: segment size %d must be positive", ErrSegmentsUnsupported, segmentSize)
 	}
 	if total <= 0 {
 		return fmt.Errorf("%w: nothing to send", ErrSegmentsUnsupported)
 	}
-	if total > maxSegmentedPayloadBytes {
+	if total > maxTotal {
 		return fmt.Errorf("%w: %d bytes exceeds the %d-byte limit",
-			ErrSegmentsUnsupported, total, maxSegmentedPayloadBytes)
+			ErrSegmentsUnsupported, total, maxTotal)
 	}
 	// Ordering is load-bearing. total is now known to fit in 16 bits, so
 	// refusing a segment larger than the buffer is also what keeps the
@@ -116,9 +134,9 @@ func checkSegmentBatch(total, segmentSize, mtu int) error {
 		return fmt.Errorf("%w: segment size %d exceeds the %d-byte buffer",
 			ErrSegmentsUnsupported, segmentSize, total)
 	}
-	if mtu > 0 && segmentSize+udpIPv4HeaderOverhead > mtu {
+	if mtu > 0 && segmentSize+overhead > mtu {
 		return fmt.Errorf("%w: segment %d + %d header exceeds mtu %d",
-			ErrSegmentsUnsupported, segmentSize, udpIPv4HeaderOverhead, mtu)
+			ErrSegmentsUnsupported, segmentSize, overhead, mtu)
 	}
 	if n := segmentCount(total, segmentSize); n > UDPMaxSegments {
 		return fmt.Errorf("%w: %d segments exceeds the %d-segment limit",

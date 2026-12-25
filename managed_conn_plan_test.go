@@ -26,6 +26,8 @@ func modeIsSettableUnderEveryBuildConfiguration() {
 	mc.Mode = AMTModeAuto
 	mc.ProbeWindow = time.Minute
 	mc.RelayHandshakeTimeout = 2 * time.Second
+	mc.DNSServers = []string{}
+	mc.DoHServers = []string{}
 
 	// ManagedConn is the path conn_mobile.go delegates to, so mobile inherits its
 	// policy. It needs the same field for the delegation to carry the operator's
@@ -34,6 +36,8 @@ func modeIsSettableUnderEveryBuildConfiguration() {
 	managed.Mode = AMTModeNative
 	managed.ProbeWindow = time.Minute
 	managed.RelayHandshakeTimeout = 2 * time.Second
+	managed.DNSServers = []string{}
+	managed.DoHServers = []string{}
 }
 
 var _ = modeIsSettableUnderEveryBuildConfiguration

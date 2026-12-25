@@ -21,7 +21,7 @@ This repository provides the **Go AMT library** with DRIAD discovery for the Blo
 RFC 8777 implementation for AMT relay discovery:
 
 1. Build reverse DNS query from source IP
-2. Query for AMTRELAY RR (Type 260)
+2. Query for AMTRELAY RR (Type 260) over DNS-over-HTTPS (RFC 8484) to a DNSSEC-validating resolver (Cloudflare, Google, then Quad9 by default) and use only answers with the AD bit set
 3. Parse relay address and preference
 4. Return relay endpoints
 

@@ -71,7 +71,7 @@ func TestCheckSegmentBatch(t *testing.T) {
 		{"empty buffer", 0, 400, mtu, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := checkSegmentBatch(tc.total, tc.segmentSize, tc.mtu)
+			err := checkSegmentBatch(tc.total, tc.segmentSize, tc.mtu, false)
 			if tc.wantErr {
 				if err == nil {
 					t.Fatalf("checkSegmentBatch(%d, %d, %d) = nil, want an error",
@@ -89,6 +89,48 @@ func TestCheckSegmentBatch(t *testing.T) {
 					tc.total, tc.segmentSize, tc.mtu, err)
 			}
 		})
+	}
+}
+
+// TestCheckSegmentBatchIPv6 pins the v6 limits: the aggregate cap is 65527
+// (the payload-length field excludes the 40-byte header), and each segment
+// pays 48 bytes of headers against the mtu. The v4 rows above run with v6
+// false and are unchanged.
+func TestCheckSegmentBatchIPv6(t *testing.T) {
+	const mtu = 1500
+	for _, tc := range []struct {
+		name                    string
+		total, segmentSize, mtu int
+		wantErr                 bool
+	}{
+		{"ds74 block", 12 * 1366, 1366, mtu, false},
+		{"at v6 byte cap", 65527, 1400, 0, false},
+		{"one over v6 byte cap", 65528, 1400, 0, true},
+		{"v6 cap is above the v4 cap", maxSegmentedPayloadBytes + 1, 1400, 0, false},
+		{"segment exactly mtu minus v6 headers", 3 * 1452, 1452, mtu, false},
+		{"segment one over mtu with v6 headers", 3 * 1453, 1453, mtu, true},
+		{"at segment cap", UDPMaxSegments * 400, 400, mtu, false},
+		{"one over segment cap", UDPMaxSegments*400 + 1, 400, mtu, true},
+		{"segment over the buffer", 1200, 1201, 0, true},
+		{"empty buffer", 0, 400, mtu, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := checkSegmentBatch(tc.total, tc.segmentSize, tc.mtu, true)
+			if tc.wantErr != (err != nil) {
+				t.Fatalf("checkSegmentBatch(%d, %d, %d, v6) = %v, wantErr %v",
+					tc.total, tc.segmentSize, tc.mtu, err, tc.wantErr)
+			}
+			if err != nil && !errors.Is(err, ErrSegmentsUnsupported) {
+				t.Fatalf("error %v does not wrap ErrSegmentsUnsupported", err)
+			}
+		})
+	}
+	// A run sized by MaxSegmentsPerSend (the v4 aggregate) must always fit v6.
+	for segmentSize := 1; segmentSize <= maxSegmentedPayloadBytes; segmentSize++ {
+		n := MaxSegmentsPerSend(segmentSize)
+		if err := checkSegmentBatch(n*segmentSize, segmentSize, 0, true); err != nil {
+			t.Fatalf("MaxSegmentsPerSend(%d) = %d, which a v6 send refuses: %v", segmentSize, n, err)
+		}
 	}
 }
 
@@ -116,7 +158,7 @@ func TestCheckSegmentBatchKeepsTheUint16NarrowingLossless(t *testing.T) {
 			if segmentSize <= 0 {
 				continue // covered by its own table row
 			}
-			if err := checkSegmentBatch(total, segmentSize, 0); err != nil {
+			if err := checkSegmentBatch(total, segmentSize, 0, false); err != nil {
 				continue // refused, so it never reaches the narrowing
 			}
 			if got := int(uint16(segmentSize)); got != segmentSize {
@@ -168,11 +210,11 @@ func TestMaxSegmentsPerSendIsTheLargestBatchWriteSegmentsAccepts(t *testing.T) {
 			t.Fatalf("MaxSegmentsPerSend(%d) = %d, want at least 1 -- "+
 				"a size that fits the aggregate limit must allow one segment", segmentSize, n)
 		}
-		if err := checkSegmentBatch(n*segmentSize, segmentSize, 0); err != nil {
+		if err := checkSegmentBatch(n*segmentSize, segmentSize, 0, false); err != nil {
 			t.Fatalf("checkSegmentBatch rejected a full batch of %d x %dB = %dB: %v",
 				n, segmentSize, n*segmentSize, err)
 		}
-		if err := checkSegmentBatch((n+1)*segmentSize, segmentSize, 0); err == nil {
+		if err := checkSegmentBatch((n+1)*segmentSize, segmentSize, 0, false); err == nil {
 			t.Fatalf("checkSegmentBatch accepted %d x %dB = %dB, one segment past "+
 				"MaxSegmentsPerSend(%d) = %d -- the helper understates the limit",
 				n+1, segmentSize, (n+1)*segmentSize, segmentSize, n)

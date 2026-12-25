@@ -30,8 +30,10 @@ func newNativeModeConn(t *testing.T, fr *fakeRelay) *ManagedConn {
 	return mc
 }
 
-// feedRelay sends tunnelled datagrams until stop. Sends are repeated because the
-// relay drops them until the subscription is Active (see waitTunnelReady).
+// feedRelay sends tunnelled datagrams until stop. It waits for a Membership
+// Update, since data arriving before the Query fails the handshake. Sends are
+// repeated because the gateway drops them until the subscription is Active (see
+// waitTunnelReady).
 func feedRelay(fr *fakeRelay, stop <-chan struct{}) {
 	for seq := 0; ; seq++ {
 		select {
@@ -40,7 +42,7 @@ func feedRelay(fr *fakeRelay, stop <-chan struct{}) {
 		case <-time.After(10 * time.Millisecond):
 		}
 		fr.mu.Lock()
-		ready := fr.gateway != nil
+		ready := len(fr.updates) > 0
 		fr.mu.Unlock()
 		if ready {
 			fr.SendData(testHarnessSource, testHarnessGroup, testHarnessPort, testHarnessPort, tunnelPayload(seq))
@@ -78,16 +80,30 @@ func TestMoveToTunnelInPlaceNoGap(t *testing.T) {
 	go collect(mc, &mu, &got, &stopRead)
 	defer stopRead.Store(true)
 
-	stop := make(chan struct{})
-	defer close(stop)
-	go feedRelay(fr, stop)
-	time.Sleep(100 * time.Millisecond)
+	time.Sleep(100 * time.Millisecond) // let native deliver first
 
-	start := time.Now()
+	// The relay stays silent for hold, so a move that drops native before the
+	// tunnel delivers leaves a gap of about hold, well over maxAllowed.
+	const hold, maxAllowed = 2 * time.Second, time.Second
+	stop, fed := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(fed)
+		select {
+		case <-stop:
+			return
+		case <-time.After(hold):
+		}
+		feedRelay(fr, stop)
+	}()
+	// SendData reports through t, so the feeder must be gone before the test ends.
+	defer func() {
+		close(stop)
+		<-fed
+	}()
+
 	if err := mc.MoveToTunnel(5 * time.Second); err != nil {
 		t.Fatalf("MoveToTunnel: %v", err)
 	}
-	firstData := time.Since(start)
 	if !mc.IsUsingTunnel() {
 		t.Fatal("IsUsingTunnel false after a successful move")
 	}
@@ -108,9 +124,9 @@ func TestMoveToTunnelInPlaceNoGap(t *testing.T) {
 	if !sawNative || !sawTunnel {
 		t.Fatalf("native=%v tunnel=%v over %d datagrams; the channel did not carry both paths", sawNative, sawTunnel, len(got))
 	}
-	// Cadence is 10ms; allow the tunnel's first-data time plus scheduling slack.
-	if limit := firstData + 100*time.Millisecond; maxGap > limit {
-		t.Fatalf("gap %s exceeds first-data time %s + slack", maxGap, firstData)
+	// Cadence is 10ms; a starved host stalls readers for several hundred ms.
+	if maxGap > maxAllowed {
+		t.Fatalf("gap %s exceeds %s", maxGap, maxAllowed)
 	}
 }
 

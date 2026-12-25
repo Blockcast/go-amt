@@ -1,6 +1,7 @@
 package amt
 
 import (
+	"errors"
 	"net/netip"
 	"time"
 )
@@ -19,7 +20,9 @@ type AMTProtocol interface {
 	// HandleAdvertisement processes an AMT Relay Advertisement response
 	HandleAdvertisement(data []byte) error
 
-	// CreateRequestMessage creates an AMT Request message
+	// CreateRequestMessage creates an AMT Request message. To retransmit it, send
+	// the same bytes again: another call before the answer may fail, or pick a new
+	// nonce, and then the answer to the first Request is refused.
 	CreateRequestMessage(preferNative bool) ([]byte, error)
 
 	// HandleQuery processes an AMT Membership Query and returns IGMP data
@@ -84,6 +87,19 @@ type AMTProtocol interface {
 // local (S,G) subscription is removed.
 type SourceSpecificLeaveReporter interface {
 	CreateIGMPSourceLeaveReport(source, group netip.Addr) ([]byte, error)
+}
+
+// RebindTeardownReporter builds the Teardown RFC 7450 section 5.2.3.7.1
+// requires when the relay reports a new gateway endpoint. CGOProtocol does not
+// implement it: the Rust library reuses one nonce for every Request of a tunnel,
+// so a late copy of an old Query would pass for a new one and end the live tunnel.
+type RebindTeardownReporter interface {
+	// CreateRebindTeardownMessage returns the Teardown for the old endpoint,
+	// or nil when none is owed. Call it after HandleQuery and before the
+	// CreateMembershipUpdate that answers the Query. If that Query's Request was
+	// retransmitted, send a new Request after the Update: a late answer to the
+	// other copy could name an older endpoint, and end the live tunnel.
+	CreateRebindTeardownMessage() ([]byte, error)
 }
 
 // AMTState represents the AMT gateway state machine states
@@ -195,3 +211,15 @@ func IsCGOAvailable() bool {
 	_, ok := protocolRegistry[ProtocolTypeCGO]
 	return ok
 }
+
+// ErrTeardownUnsupported means the relay does not support Teardown (no G flag in its Query).
+var ErrTeardownUnsupported = errors.New("relay does not support teardown")
+
+// rejectedError refuses a message that is not one the gateway is waiting for,
+// or that it cannot decode. RFC 7450 sections 5.2.3.2 to 5.2.3.5 have a gateway
+// ignore such a message.
+type rejectedError string
+
+func (e rejectedError) Error() string { return string(e) }
+
+func rejected(err error) bool { return errors.As(err, new(rejectedError)) }

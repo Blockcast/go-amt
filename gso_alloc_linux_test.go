@@ -38,6 +38,27 @@ func TestWriteSegmentsCMAllocatesNothingOnceWarm(t *testing.T) {
 	}
 }
 
+// TestWriteSegments6AllocatesNothingOnceWarm is the v6 half: the destination
+// sockaddr lives in the pooled send, so choosing the family allocates nothing.
+func TestWriteSegments6AllocatesNothingOnceWarm(t *testing.T) {
+	_, pc6, dst := loopbackPair6(t)
+	payload := make([]byte, 4*400)
+	send := func() {
+		if _, err := writeSegments6(pc6, payload, 400, dst); err != nil {
+			t.Fatalf("writeSegments6: %v", err)
+		}
+	}
+	send()
+	allocs := testing.AllocsPerRun(200, send)
+	limit := 0.0
+	if raceEnabled {
+		limit = 4
+	}
+	if allocs > limit {
+		t.Fatalf("writeSegments6 allocated %v per send, want <= %v", allocs, limit)
+	}
+}
+
 // TestSegSendMarshalCMTracksItsInput: the cache must re-marshal whenever any
 // field Marshal reads changes, and return exactly cm.Marshal()'s bytes.
 func TestSegSendMarshalCMTracksItsInput(t *testing.T) {

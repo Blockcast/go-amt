@@ -1,6 +1,7 @@
 package amt
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"net"
@@ -65,6 +66,11 @@ type fakeRelay struct {
 	advertDelays []time.Duration
 	queryDelay   time.Duration
 
+	// beforeAnswer, when set, runs before each answer to msg, a Discovery or a
+	// Request, so what it sends arrives ahead of that answer. Immutable once
+	// serve starts; set it through withBeforeAnswer.
+	beforeAnswer func(fr *fakeRelay, gateway *net.UDPAddr, msg []byte)
+
 	// queryIntervalCode is the QQIC byte of the Membership Query. The gateway
 	// decodes it into RelayManager.intervalTime, which drives the keepalive
 	// ticker and its data-liveness threshold -- so a test that must not race the
@@ -73,12 +79,32 @@ type fakeRelay struct {
 	// withQueryIntervalCode at construction, never afterwards.
 	queryIntervalCode byte
 
-	// advertisedAddr is the relay address put in the Relay Advertisement.
-	// Immutable once serve starts; set it through withAdvertisedAddress.
+	// advertisedAddr is the relay address put in the Relay Advertisement. Set
+	// it through withAdvertisedAddress, and advertise once serving. Guarded by mu.
 	advertisedAddr net.IP
+
+	// listenAddr, when set, is where the relay listens instead of an ephemeral
+	// loopback port, and advertiser the socket its Relay Advertisements leave
+	// from instead of conn; see withDiscoveryFor. Immutable once serve starts.
+	listenAddr *net.UDPAddr
+	advertiser *net.UDPConn
 
 	// ipv6 serves the relay on [::1] rather than 127.0.0.1; see withIPv6.
 	ipv6 bool
+
+	// gFlag sets the G flag of the Membership Query and appends the gateway's
+	// endpoint, as a relay that supports Teardown does; see withGatewayAddress.
+	gFlag bool
+	// rebinds changes the port and MAC from the second Query on; see withRebinding.
+	rebinds bool
+	// lastNonceOnly ignores an Update without lastNonce, the nonce of the last
+	// Request that was not lost; see withLastNonceOnly. Only serve uses lastNonce.
+	lastNonceOnly bool
+	lastNonce     []byte
+	// teardowns is every Teardown that arrived, and gatewayFields the 18 bytes
+	// of the last Query's gateway endpoint. Guarded by mu.
+	teardowns     [][]byte
+	gatewayFields []byte
 
 	updateCh chan []byte
 	done     chan struct{}
@@ -125,6 +151,51 @@ func withIPv6() fakeRelayOption {
 	}
 }
 
+// withListenAddress makes the relay listen on ip rather than 127.0.0.1. A test
+// using it is skipped on a host without that address.
+func withListenAddress(ip net.IP) fakeRelayOption {
+	return func(fr *fakeRelay) { fr.listenAddr = &net.UDPAddr{IP: ip}; withAdvertisedAddress(ip)(fr) }
+}
+
+// withDiscoveryFor makes this the anycast discovery address of relay, on the
+// same port: it advertises relay's address. The Advertisement leaves from the
+// address the Discovery came to (RFC 7450 section 5.3.3.2) or, with
+// fromUnicast, from relay's own, as the Linux relay sends it over IPv4.
+func withDiscoveryFor(relay *fakeRelay, fromUnicast bool) fakeRelayOption {
+	return func(fr *fakeRelay) {
+		addr := relay.Addr()
+		fr.listenAddr = &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: addr.Port}
+		withAdvertisedAddress(addr.IP)(fr)
+		if fromUnicast {
+			fr.advertiser = relay.conn
+		}
+	}
+}
+
+// advertise changes the relay address later Relay Advertisements carry.
+func (fr *fakeRelay) advertise(ip net.IP) {
+	fr.mu.Lock()
+	defer fr.mu.Unlock()
+	fr.advertisedAddr = ip.To4()
+}
+
+// withGatewayAddress makes the relay support Teardown (RFC 7450 section 5.1.4.5).
+func withGatewayAddress() fakeRelayOption {
+	return func(fr *fakeRelay) { fr.gFlag = true }
+}
+
+// withRebinding makes every Query after the first report another gateway port,
+// under another MAC, as after a NAT rebinding.
+func withRebinding() fakeRelayOption {
+	return func(fr *fakeRelay) { fr.rebinds = true }
+}
+
+// withLastNonceOnly makes the relay ignore any Update without the nonce of the last
+// Request, as Linux before 7.4 does.
+func withLastNonceOnly() fakeRelayOption {
+	return func(fr *fakeRelay) { fr.lastNonceOnly = true }
+}
+
 // withLostDiscoveries makes the relay ignore the first n Relay Discoveries.
 func withLostDiscoveries(n int64) fakeRelayOption {
 	return func(fr *fakeRelay) { fr.dropDiscoveries.Store(n) }
@@ -146,11 +217,16 @@ func withQueryDelay(d time.Duration) fakeRelayOption {
 	return func(fr *fakeRelay) { fr.queryDelay = d }
 }
 
-// sendAfter writes b to addr after d, or at once when d is zero. A delayed send
-// is dropped if the relay closes first.
-func (fr *fakeRelay) sendAfter(d time.Duration, b []byte, addr *net.UDPAddr) {
+// withBeforeAnswer runs f before each answer to msg, a Discovery or a Request.
+func withBeforeAnswer(f func(fr *fakeRelay, gateway *net.UDPAddr, msg []byte)) fakeRelayOption {
+	return func(fr *fakeRelay) { fr.beforeAnswer = f }
+}
+
+// sendAfter writes b to addr from conn after d, or at once when d is zero. A
+// delayed send is dropped if the relay closes first.
+func (fr *fakeRelay) sendAfter(d time.Duration, conn *net.UDPConn, b []byte, addr *net.UDPAddr) {
 	if d == 0 {
-		_, _ = fr.conn.WriteToUDP(b, addr)
+		_, _ = conn.WriteToUDP(b, addr)
 		return
 	}
 	fr.wg.Add(1)
@@ -159,7 +235,7 @@ func (fr *fakeRelay) sendAfter(d time.Duration, b []byte, addr *net.UDPAddr) {
 		select {
 		case <-fr.done:
 		case <-time.After(d):
-			_, _ = fr.conn.WriteToUDP(b, addr)
+			_, _ = conn.WriteToUDP(b, addr)
 		}
 	}()
 }
@@ -187,9 +263,17 @@ func newFakeRelay(t *testing.T, opts ...fakeRelayOption) *fakeRelay {
 	if fr.ipv6 {
 		network = "udp6"
 	}
-	conn, err := net.ListenUDP(network, &net.UDPAddr{IP: fr.loopback()})
+	listen := &net.UDPAddr{IP: fr.loopback()}
+	if fr.listenAddr != nil {
+		listen = fr.listenAddr
+	}
+	conn, err := net.ListenUDP(network, listen)
 	if err != nil && fr.ipv6 {
 		t.Skipf("no IPv6 loopback: %v", err)
+	}
+	if err != nil && fr.listenAddr != nil {
+		// 127.0.0.2 is configured on Linux and not on a stock macOS; CI is Linux.
+		t.Skipf("cannot listen on %s: %v", listen, err)
 	}
 	if err != nil {
 		t.Fatalf("fake relay listen: %v", err)
@@ -211,6 +295,9 @@ func (fr *fakeRelay) Addr() net.UDPAddr {
 
 // loopback is the address the relay listens on.
 func (fr *fakeRelay) loopback() net.IP {
+	if fr.listenAddr != nil {
+		return fr.listenAddr.IP
+	}
 	if fr.ipv6 {
 		return net.IPv6loopback
 	}
@@ -274,6 +361,9 @@ func (fr *fakeRelay) serve() {
 			if fr.dropDiscoveries.Add(-1) >= 0 {
 				continue
 			}
+			if fr.beforeAnswer != nil {
+				fr.beforeAnswer(fr, addr, msg)
+			}
 			fr.handleDiscovery(msg, addr)
 		case m.RequestType:
 			fr.requests.Add(1)
@@ -283,11 +373,50 @@ func (fr *fakeRelay) serve() {
 			if fr.dropRequests.Add(-1) >= 0 {
 				continue
 			}
+			fr.lastNonce = msg[4:8]
+			if fr.beforeAnswer != nil {
+				fr.beforeAnswer(fr, addr, msg)
+			}
 			fr.handleRequest(msg, addr)
 		case m.MembershipUpdateType:
-			fr.handleUpdate(msg)
+			if !fr.lastNonceOnly || bytes.Equal(msg[8:12], fr.lastNonce) {
+				fr.handleUpdate(msg)
+			}
+		case m.TeardownType:
+			fr.mu.Lock()
+			fr.teardowns = append(fr.teardowns, msg)
+			fr.mu.Unlock()
 		}
 	}
+}
+
+// waitTeardowns returns the Teardowns that have arrived, once there are want of
+// them, and the one RFC 7450 section 5.1.7 specifies for the last Query: type 7,
+// Reserved, then its MAC and nonce, port and address.
+func (fr *fakeRelay) waitTeardowns(want int) (got [][]byte, spec []byte) {
+	fr.t.Helper()
+	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(time.Millisecond) {
+		fr.mu.Lock()
+		got = append([][]byte(nil), fr.teardowns...)
+		spec = append([]byte{0x07, 0x00}, fr.gatewayFields...)
+		fr.mu.Unlock()
+		if len(got) >= want {
+			return got, spec
+		}
+		if time.Now().After(deadline) {
+			fr.t.Fatalf("%d Teardowns arrived, want %d", len(got), want)
+		}
+	}
+}
+
+// waitUpdates waits until want Membership Updates have arrived.
+func (fr *fakeRelay) waitUpdates(want int) {
+	fr.t.Helper()
+	waitFor(fr.t, 10*time.Second, func() bool {
+		fr.mu.Lock()
+		defer fr.mu.Unlock()
+		return len(fr.updates) >= want
+	}, "a Membership Update")
 }
 
 // handleDiscovery answers a Relay Discovery with a Relay Advertisement echoing
@@ -299,7 +428,13 @@ func (fr *fakeRelay) handleDiscovery(msg []byte, addr *net.UDPAddr) {
 	// [0]=V/Type [1..3]=reserved [4..7]=nonce
 	adv := []byte{0x02, 0, 0, 0}
 	adv = append(adv, msg[4:8]...)
+	fr.mu.Lock()
 	adv = append(adv, fr.advertisedAddr...) // relay address
+	fr.mu.Unlock()
+	from := fr.conn
+	if fr.advertiser != nil {
+		from = fr.advertiser
+	}
 
 	// Counted before the reply is sent, not after. The client observes the
 	// packet, so a counter bumped afterwards can still read stale to a test that
@@ -310,7 +445,7 @@ func (fr *fakeRelay) handleDiscovery(msg []byte, addr *net.UDPAddr) {
 	if len(fr.advertDelays) > 0 {
 		delay = fr.advertDelays[min(int(n), len(fr.advertDelays))-1]
 	}
-	fr.sendAfter(delay, adv, addr)
+	fr.sendAfter(delay, from, adv, addr)
 }
 
 // requestArrivals returns when each Request arrived, lost ones included.
@@ -340,8 +475,27 @@ func (fr *fakeRelay) handleRequest(msg []byte, addr *net.UDPAddr) {
 	// client-side effect of the Query -- e.g. that it refreshed lastAnyMessage
 	// -- is relying on the send that follows, which over loopback UDP is
 	// effectively immediate but is not what the count itself proves.
-	fr.queried.Add(1)
-	fr.sendAfter(fr.queryDelay, fr.buildQuery(nonce), addr)
+	nth := fr.queried.Add(1)
+	query := fr.buildQuery(nonce)
+	if fr.gFlag {
+		query[1] |= 0x01
+		port := uint16(addr.Port)
+		if fr.rebinds && nth > 1 {
+			port++
+			query[2] ^= 0xff // the MAC covers the endpoint
+		}
+		query = binary.BigEndian.AppendUint16(query, port)
+		// An IPv4 address goes in the IPv4-compatible form, ::a.b.c.d (section 5.1.4.9.2).
+		if ip4 := addr.IP.To4(); ip4 != nil {
+			query = append(append(query, make([]byte, 12)...), ip4...)
+		} else {
+			query = append(query, addr.IP.To16()...)
+		}
+		fr.mu.Lock()
+		fr.gatewayFields = append(append([]byte(nil), query[2:12]...), query[len(query)-18:]...)
+		fr.mu.Unlock()
+	}
+	fr.sendAfter(fr.queryDelay, fr.conn, query, addr)
 }
 
 func (fr *fakeRelay) handleUpdate(msg []byte) {
@@ -355,13 +509,10 @@ func (fr *fakeRelay) handleUpdate(msg []byte) {
 	}
 }
 
-// buildQuery lays out a Membership Query the way DecodeMembershipQueryMessage
-// reads it: a 2-byte field it treats as flags (and which carries the header),
+// buildQuery lays out a Membership Query without the G flag: the 2-byte header,
 // a 6-byte response MAC, a 4-byte nonce, then the encapsulated IGMPv3 query.
-// Bit 0x2 of the flags word must stay clear or the decoder reserves 18 trailing
-// bytes for a gateway address that is not there.
 func (fr *fakeRelay) buildQuery(nonce []byte) []byte {
-	out := []byte{0x04, 0x00}                             // header, doubles as flags
+	out := []byte{0x04, 0x00}                             // header, no flags
 	out = append(out, 0x02, 0x00, 0x5e, 0x01, 0x02, 0x03) // response MAC
 	out = append(out, nonce...)
 	out = append(out, fr.encapsulatedIGMPQuery()...)
@@ -408,11 +559,9 @@ func (fr *fakeRelay) encapsulatedIGMPQuery() []byte {
 // THE CHECK BELOW IS NOT A HANDSHAKE CHECK, whatever its message says. fr.gateway
 // is set the moment the relay sees any datagram from a gateway — leg 1 of 5 — so
 // this passes while Gateway.Open is still parked waiting for the Membership
-// Query. Open's read loop fails on the first unexpected type, and Multicast Data
-// is type 6, so calling this too early kills the tunnel with "invalid response:
-// 6" and the caller then sees a bare net.ErrClosed on its first read. That is
-// BLO-42175, a 1-in-3 flake. Callers must gate themselves: waitTunnelReady for
-// ManagedConn, mc.waitTunnel for MulticastConn.
+// Query, and Open ignores Multicast Data: what is sent too early is lost.
+// Callers must gate themselves: waitTunnelReady for ManagedConn, mc.waitTunnel
+// for MulticastConn.
 //
 // Tightening the check here was considered and not done. A relay-side
 // "handshake complete" flag would key on handleUpdate — leg 5 — and the gateway
