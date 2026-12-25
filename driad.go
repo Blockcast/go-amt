@@ -136,11 +136,11 @@ func DiscoverRelay(ctx context.Context, config DRIADConfig) (*net.UDPAddr, error
 // when that relay is down even though the source listed others; a caller that
 // walks the whole slice gets precedence-respecting failover.
 //
-// That failover is connect-time only. RelayManager.Open walks these candidates
-// until one completes a handshake; once a tunnel is up, a relay that dies
-// mid-session is retried by reconnectWithBackoff against the same address
-// rather than falling through to the next candidate. A caller that needs the
-// steady state to move relays has to re-run discovery itself.
+// RelayManager.Open walks these candidates until one completes a handshake. A
+// relay that dies once the tunnel is up is first retried at the same address;
+// after rediscoverAfter failed attempts, and after each one that follows,
+// reconnectWithBackoff runs discovery again and walks the other candidates.
+// Gateway has one relay and stays with it.
 func DiscoverRelays(ctx context.Context, config DRIADConfig) ([]*net.UDPAddr, error) {
 	if !config.SourceAddr.IsValid() {
 		return nil, fmt.Errorf("invalid source address")

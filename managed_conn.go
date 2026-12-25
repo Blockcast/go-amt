@@ -63,9 +63,9 @@ type ManagedConn struct {
 	DNSServers []string
 	// DoHServers overrides the validating DNS-over-HTTPS resolvers DRIAD
 	// queries; empty means the built-in list (see DRIADConfig.DoHServers).
-	// Discovery runs once per source: while a relay manager is open for
-	// SrcAddr, a later conn for that source uses its relay, which the first
-	// conn's resolvers found.
+	// While a relay manager is open for SrcAddr, a later conn for that source
+	// uses its relay, which the first conn's resolvers found. They are asked
+	// again when that relay stops answering.
 	DoHServers []string
 
 	// Internal state
