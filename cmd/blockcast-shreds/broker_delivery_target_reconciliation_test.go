@@ -9,6 +9,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"math/big"
 	"net"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -296,8 +298,23 @@ func TestListenAndScoreStartsEmptyThenServesGrantedTarget(t *testing.T) {
 	defer sender.Close()
 
 	// The authoritative empty startup snapshot must not forward anything.
-	if _, err := sender.Write([]byte("before-grant")); err != nil {
-		t.Fatal(err)
+	// The HTTP endpoint answers before the feed socket is bound, and a write to
+	// the unbound port fails the next one: two good writes in a row mean it is.
+	for ok := 0; ok < 2; time.Sleep(10 * time.Millisecond) {
+		select {
+		case err := <-finished:
+			t.Fatalf("receiver exited before its feed socket was bound: %v", err)
+		default:
+		}
+		_, err := sender.Write([]byte("before-grant"))
+		switch {
+		case err == nil:
+			ok++
+		case errors.Is(err, syscall.ECONNREFUSED) && time.Now().Before(readyDeadline):
+			ok = 0
+		default:
+			t.Fatal(err)
+		}
 	}
 	if err := destination.SetReadDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
 		t.Fatal(err)
@@ -311,29 +328,25 @@ func TestListenAndScoreStartsEmptyThenServesGrantedTarget(t *testing.T) {
 	read.Targets = []broker.DeliveryTarget{{TargetID: grantA, Addr: destination.LocalAddr().String()}}
 	mu.Unlock()
 
-	// Drive the real loop until its next broker poll has installed the grant.
-	time.Sleep(100 * time.Millisecond)
-	mu.RLock()
-	if reads <= startupReads {
-		mu.RUnlock()
-		t.Fatal("receiver did not poll broker after startup")
-	}
-	mu.RUnlock()
-	if err := destination.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	for i := 0; i < 100; i++ {
+	// Drive the real loop until its next broker poll has installed the grant. A
+	// packet handled before that is dropped, so every try gets its own deadline.
+	for grantDeadline := time.Now().Add(10 * time.Second); ; {
 		if _, err := sender.Write([]byte("after-grant")); err != nil {
+			t.Fatal(err)
+		}
+		if err := destination.SetReadDeadline(time.Now().Add(20 * time.Millisecond)); err != nil {
 			t.Fatal(err)
 		}
 		n, _, err := destination.ReadFromUDP(buffer)
 		if err == nil && string(buffer[:n]) == "after-grant" {
 			break
 		}
-		if i == 99 {
-			t.Fatalf("granted target never received a packet: %v", err)
+		if time.Now().After(grantDeadline) {
+			mu.RLock()
+			polls := reads - startupReads
+			mu.RUnlock()
+			t.Fatalf("granted target never received a packet, %d broker polls after startup: %v", polls, err)
 		}
-		time.Sleep(10 * time.Millisecond)
 	}
 
 	close(stop)
