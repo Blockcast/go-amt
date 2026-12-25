@@ -80,9 +80,19 @@ func TestMoveToTunnelInPlaceNoGap(t *testing.T) {
 	go collect(mc, &mu, &got, &stopRead)
 	defer stopRead.Store(true)
 
+	time.Sleep(100 * time.Millisecond) // let native deliver first
+
+	// The relay stays silent for hold, so a move that drops native before the
+	// tunnel delivers leaves a gap of about hold, well over maxAllowed.
+	const hold, maxAllowed = 2 * time.Second, time.Second
 	stop, fed := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(fed)
+		select {
+		case <-stop:
+			return
+		case <-time.After(hold):
+		}
 		feedRelay(fr, stop)
 	}()
 	// SendData reports through t, so the feeder must be gone before the test ends.
@@ -90,13 +100,10 @@ func TestMoveToTunnelInPlaceNoGap(t *testing.T) {
 		close(stop)
 		<-fed
 	}()
-	time.Sleep(100 * time.Millisecond)
 
-	start := time.Now()
 	if err := mc.MoveToTunnel(5 * time.Second); err != nil {
 		t.Fatalf("MoveToTunnel: %v", err)
 	}
-	firstData := time.Since(start)
 	if !mc.IsUsingTunnel() {
 		t.Fatal("IsUsingTunnel false after a successful move")
 	}
@@ -117,9 +124,9 @@ func TestMoveToTunnelInPlaceNoGap(t *testing.T) {
 	if !sawNative || !sawTunnel {
 		t.Fatalf("native=%v tunnel=%v over %d datagrams; the channel did not carry both paths", sawNative, sawTunnel, len(got))
 	}
-	// Cadence is 10ms; allow the tunnel's first-data time plus scheduling slack.
-	if limit := firstData + 100*time.Millisecond; maxGap > limit {
-		t.Fatalf("gap %s exceeds first-data time %s + slack", maxGap, firstData)
+	// Cadence is 10ms; a starved host stalls readers for several hundred ms.
+	if maxGap > maxAllowed {
+		t.Fatalf("gap %s exceeds %s", maxGap, maxAllowed)
 	}
 }
 
