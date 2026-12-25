@@ -287,6 +287,41 @@ func TestReconnectReportsNoSubscriptionActive(t *testing.T) {
 		assertNoneActive(t, fr, rm, 3)
 		within(t, 5*time.Second, "the reconnect", done)
 	})
+
+	t.Run("a batch was about to move it on when the attempt failed", func(t *testing.T) {
+		var fr *fakeRelay
+		var rm *RelayManager
+		var late *Subscription
+		var batch <-chan struct{}
+		var sent atomic.Int32
+		fr, rm = newHookedManager(t, &hookTransport{onSend: func(b []byte) error {
+			if !isJoinRecord(b) || sent.Add(1) > 1 {
+				return nil
+			}
+			late, _ = rm.Subscribe(lifecycleKey(1), SubscriptionCallbacks{})
+			rm.subMu.Lock() // stops the batch behind its state check
+			batch = inBackground(func() { _ = rm.sendBatchedMembershipUpdate() })
+			time.Sleep(50 * time.Millisecond)
+			return errors.New("send failed")
+		}})
+		rm.config.InitialBackoff = time.Hour
+		mustOpen(t, rm)
+		rm.joinPending.Store(true) // keep the joins for the batches here
+		if _, err := rm.Subscribe(lifecycleKey(0), SubscriptionCallbacks{}); err != nil {
+			t.Fatalf("Subscribe: %v", err)
+		}
+
+		done := inBackground(rm.reconnectWithBackoff)
+		waitFor(t, 2*time.Second, func() bool { return rm.reconnectCount.Load() == 1 }, "the backoff")
+		rm.subMu.Unlock()
+		within(t, 2*time.Second, "the batch", batch)
+		if state := late.State(); state == SubscriptionStateActive {
+			t.Errorf("subscription is Active with no read loop, manager %v", rm.State())
+		}
+		fr.waitTeardowns(2) // the old tunnel's and the failed attempt's
+		_ = rm.Close()
+		within(t, 2*time.Second, "the reconnect", done)
+	})
 }
 
 // TestReconnectRunsOnce: both loops can ask for a reconnect. A second one must
@@ -951,6 +986,35 @@ func TestSubscribeBeforeOpenFails(t *testing.T) {
 	}
 }
 
+// registeredManager is the registry's manager for fr, with the config that made
+// it. Its transport does not open while down is set.
+func registeredManager(t *testing.T, fr *fakeRelay, down *atomic.Bool, pause time.Duration) (*RelayManager, *RelayManagerConfig) {
+	t.Helper()
+	cfg := DefaultRelayManagerConfig(fr.Addr())
+	cfg.InitialBackoff, cfg.MaxBackoff = pause, pause
+	cfg.TransportConfig.Timeout = 2 * time.Second
+	cfg.TransportFactory = func(tc TransportConfig) (Transport, error) {
+		transport, err := CreatePlatformTransport(tc)
+		return &hookTransport{Transport: transport, onOpen: func(context.Context) error {
+			if down.Load() {
+				return errors.New("relay down")
+			}
+			return nil
+		}}, err
+	}
+	rm, err := GetOrCreateRelayManager(fr.Addr(), &cfg)
+	if err != nil {
+		t.Fatalf("GetOrCreateRelayManager: %v", err)
+	}
+	t.Cleanup(func() { _ = CloseRelayManager(fr.Addr()); _ = rm.Close() })
+	return rm, &cfg
+}
+
+func waitFailedAttempts(t *testing.T, rm *RelayManager, n uint64) {
+	t.Helper()
+	waitFor(t, 5*time.Second, func() bool { return rm.reconnectCount.Load() >= n }, fmt.Sprintf("failed attempt %d", n))
+}
+
 // TestCallerDuringAReconnectGetsNoSecondManager: a caller that arrives while the
 // registered manager reconnects waits for it, or gets an error. A second manager
 // would leave the first running where CloseRelayManager cannot reach it.
@@ -958,28 +1022,10 @@ func TestCallerDuringAReconnectGetsNoSecondManager(t *testing.T) {
 	// The second Advertisement is late, so the first reconnect is seen mid-handshake.
 	fr := newFakeRelay(t, withQueryIntervalCode(0x7f), withAdvertisementDelays(0, 300*time.Millisecond, 0))
 	var down atomic.Bool
-	h := &hookTransport{onOpen: func(context.Context) error {
-		if down.Load() {
-			return errors.New("relay down")
-		}
-		return nil
-	}}
-	cfg := DefaultRelayManagerConfig(fr.Addr())
-	cfg.InitialBackoff, cfg.MaxBackoff = 10*time.Millisecond, 10*time.Millisecond
-	cfg.TransportConfig.Timeout = 2 * time.Second
-	cfg.TransportFactory = func(tc TransportConfig) (Transport, error) {
-		var err error
-		h.Transport, err = CreatePlatformTransport(tc)
-		return h, err
-	}
-	rm, err := GetOrCreateRelayManager(fr.Addr(), &cfg)
-	if err != nil {
-		t.Fatalf("GetOrCreateRelayManager: %v", err)
-	}
-	t.Cleanup(func() { _ = CloseRelayManager(fr.Addr()); _ = rm.Close() })
+	rm, cfg := registeredManager(t, fr, &down, 10*time.Millisecond)
 	getSame := func(when string) {
 		t.Helper()
-		got, err := GetOrCreateRelayManager(fr.Addr(), &cfg)
+		got, err := GetOrCreateRelayManager(fr.Addr(), cfg)
 		if err != nil || got != rm || got.State() != RelayStateActive {
 			t.Fatalf("%s: got %p (%v), want the Active %p", when, got, err, rm)
 		}
@@ -992,7 +1038,7 @@ func TestCallerDuringAReconnectGetsNoSecondManager(t *testing.T) {
 
 	down.Store(true)
 	done = inBackground(rm.reconnectWithBackoff)
-	waitFor(t, 2*time.Second, func() bool { return rm.reconnectCount.Load() > 0 }, "a failed attempt")
+	waitFailedAttempts(t, rm, 1)
 	mc := &ManagedConn{RelayAddr: fr.Addr(), SrcAddr: testHarnessSource, GroupAddr: testHarnessGroup,
 		GroupPort: testHarnessPort, Mode: AMTModeTunnel, RelayHandshakeTimeout: MinRelayHandshakeTimeout}
 	t.Cleanup(func() { _ = mc.Close() })
@@ -1007,4 +1053,212 @@ func TestCallerDuringAReconnectGetsNoSecondManager(t *testing.T) {
 	down.Store(false)
 	within(t, 5*time.Second, "the recovery", done)
 	getSame("after the relay is back")
+}
+
+// TestCallerCutsTheBackoffShort: a backoff sleep can outlast what a caller waits.
+// A caller gets one attempt out of it, not one after the other.
+func TestCallerCutsTheBackoffShort(t *testing.T) {
+	fr := newFakeRelay(t, withQueryIntervalCode(0x7f))
+	var down atomic.Bool
+	rm, cfg := registeredManager(t, fr, &down, time.Hour)
+	down.Store(true)
+	done := inBackground(rm.reconnectWithBackoff)
+	waitFailedAttempts(t, rm, 1)
+
+	impatient := *cfg
+	impatient.TransportConfig.Timeout = 200 * time.Millisecond
+	if _, err := GetOrCreateRelayManager(fr.Addr(), &impatient); err == nil {
+		t.Error("got a manager while the relay was down")
+	}
+	waitFailedAttempts(t, rm, 2)
+	if n := rm.reconnectCount.Load(); n != 2 {
+		t.Errorf("%d failed attempts, want the first and one for the caller", n)
+	}
+
+	down.Store(false)
+	if got, err := GetOrCreateRelayManager(fr.Addr(), cfg); err != nil || got != rm {
+		t.Fatalf("got %p (%v) with the relay back, want %p", got, err, rm)
+	}
+	within(t, 2*time.Second, "the reconnect", done)
+}
+
+// TestCloseRelayManagerEndsTheWait: who waits for a manager that is closed gets an
+// error, and does not open the relay again.
+func TestCloseRelayManagerEndsTheWait(t *testing.T) {
+	for _, late := range []bool{false, true} {
+		t.Run(fmt.Sprintf("late=%v", late), func(t *testing.T) {
+			fr := newFakeRelay(t, withQueryIntervalCode(0x7f))
+			var down atomic.Bool
+			rm, cfg := registeredManager(t, fr, &down, time.Hour)
+			down.Store(true)
+			done := inBackground(rm.reconnectWithBackoff)
+			waitFailedAttempts(t, rm, 1)
+
+			registryMu.Lock() // stops the caller before it opens a new one
+			unlock := sync.OnceFunc(registryMu.Unlock)
+			defer unlock()
+			var err error
+			waiting := inBackground(func() { _, err = GetOrCreateRelayManager(fr.Addr(), cfg) })
+			waitFailedAttempts(t, rm, 2) // the caller's
+			down.Store(false)
+			if late {
+				_ = rm.Close()                    // ends the wait to replace it
+				time.Sleep(50 * time.Millisecond) // let the caller reach registryMu
+			}
+			_ = CloseRelayManager(fr.Addr())
+			unlock()
+			within(t, 2*time.Second, "the caller", waiting)
+			if err == nil {
+				t.Error("the caller opened the relay again")
+			}
+			within(t, 2*time.Second, "the reconnect", done)
+		})
+	}
+}
+
+// driadManager is the manager ManagedConn uses for driadTestSource, whose DNS
+// lists relays in this order. A relay does not open while its down is set.
+func driadManager(t *testing.T, down []atomic.Bool, relays ...*fakeRelay) *RelayManager {
+	t.Helper()
+	records := make([]string, len(relays))
+	for i, fr := range relays {
+		family := 1
+		if fr.ipv6 {
+			family = 2
+		}
+		records[i] = fmt.Sprintf("1.95.25.69.in-addr.arpa. 300 IN AMTRELAY %d 0 %d %s", i, family, fr.loopback())
+	}
+	resolver, _ := startFakeDRIADResolver(t, records...)
+
+	cfg := DefaultRelayManagerConfigWithDRIAD(driadTestSource)
+	cfg.DNSServers = []string{resolver}
+	cfg.InitialBackoff, cfg.MaxBackoff = time.Millisecond, time.Millisecond
+	cfg.TransportFactory = func(tc TransportConfig) (Transport, error) {
+		for i, fr := range relays {
+			if tc.RelayAddr.IP.Equal(fr.loopback()) {
+				tc.RelayAddr = fr.Addr() // DRIAD only knows the default port
+				transport, err := CreatePlatformTransport(tc)
+				return &hookTransport{Transport: transport, onOpen: func(context.Context) error {
+					if down[i].Load() {
+						return errors.New("relay down")
+					}
+					return nil
+				}}, err
+			}
+		}
+		return nil, fmt.Errorf("unexpected relay %v", tc.RelayAddr)
+	}
+	key := net.UDPAddr{IP: driadTestSource.AsSlice(), Port: m.DefaultPort}
+	rm, err := GetOrCreateRelayManager(key, &cfg)
+	if err != nil {
+		t.Fatalf("GetOrCreateRelayManager: %v", err)
+	}
+	t.Cleanup(func() { _ = CloseRelayManager(key); _ = rm.Close() })
+	return rm
+}
+
+// TestReconnectMovesToAnotherDRIADRelay: when the relay is gone for good, the same
+// manager goes on at another one that DRIAD lists, with its subscriptions.
+func TestReconnectMovesToAnotherDRIADRelay(t *testing.T) {
+	t.Run("IPv4", func(t *testing.T) { testReconnectMoves(t, withListenAddress(net.IPv4(127, 0, 0, 2))) })
+	t.Run("IPv6", func(t *testing.T) { testReconnectMoves(t, withIPv6()) })
+}
+
+func testReconnectMoves(t *testing.T, elsewhere fakeRelayOption) {
+	gone := newFakeRelay(t, withGatewayAddress(), withQueryIntervalCode(0x7f))
+	next := newFakeRelay(t, elsewhere, withGatewayAddress(), withQueryIntervalCode(0x7f))
+	down := make([]atomic.Bool, 2)
+	rm := driadManager(t, down, gone, next)
+	open := func() *ManagedConn {
+		t.Helper()
+		mc := &ManagedConn{SrcAddr: driadTestSource, GroupAddr: testHarnessGroup, GroupPort: testHarnessPort, EnableDRIAD: true}
+		t.Cleanup(func() { _ = mc.Close() })
+		if err := mc.Open(); err != nil || mc.RelayManager() != rm {
+			t.Fatalf("Open: %v, manager %p, want %p", err, mc.RelayManager(), rm)
+		}
+		return mc
+	}
+	before := open()
+	active := func() bool { return before.Subscription().State() == SubscriptionStateActive }
+	waitFor(t, 2*time.Second, active, "the subscription to be Active")
+
+	down[0].Store(true)
+	done := inBackground(rm.reconnectWithBackoff)
+	for stop := false; !stop; before.Stats() { // the race detector watches it
+		select {
+		case <-done:
+			stop = true
+		case <-time.After(time.Millisecond):
+		}
+		if rm.reconnectCount.Load() > rediscoverAfter {
+			t.Fatal("still not at the other relay")
+		}
+	}
+	if n := rm.reconnectCount.Load(); n != rediscoverAfter {
+		t.Errorf("%d failed attempts, want %d", n, rediscoverAfter)
+	}
+	if got, _ := gone.waitTeardowns(1); len(got) != 1 {
+		t.Errorf("%d Teardowns at the relay left behind, want 1", len(got))
+	}
+	open()
+	if !active() {
+		t.Fatalf("subscription is %v after the move", before.Subscription().State())
+	}
+
+	if !next.ipv6 { // the old relay cannot reach that socket
+		next.mu.Lock()
+		gateway := next.gateway
+		next.mu.Unlock()
+		gone.mu.Lock()
+		gone.gateway = gateway
+		gone.mu.Unlock()
+		gone.SendData(driadTestSource, testHarnessGroup, 4321, testHarnessPort, []byte("gone"))
+	}
+	next.SendData(driadTestSource, testHarnessGroup, 4321, testHarnessPort, []byte("next"))
+	buf := make([]byte, 16)
+	var n int
+	within(t, 2*time.Second, "the data", inBackground(func() { n, _, _ = before.ReadFrom(buf) }))
+	if got := string(buf[:n]); got != "next" {
+		t.Errorf("read %q, want what the new relay sent", got)
+	}
+	if n := before.Stats().PacketsReceived; n != 1 {
+		t.Errorf("%d packets delivered, want none from the relay left behind", n)
+	}
+}
+
+// TestReconnectOutlastsAnOutage: with no other relay to move to, a DRIAD manager
+// goes on trying what it has.
+func TestReconnectOutlastsAnOutage(t *testing.T) {
+	for name, tc := range map[string]struct {
+		relays int
+		dns    bool
+	}{
+		"every relay is down":      {2, true},
+		"no other relay is listed": {1, true},
+		"DNS is down":              {2, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			relays := []*fakeRelay{
+				newFakeRelay(t, withQueryIntervalCode(0x7f)),
+				newFakeRelay(t, withListenAddress(net.IPv4(127, 0, 0, 2)), withQueryIntervalCode(0x7f)),
+			}[:tc.relays]
+			down := make([]atomic.Bool, 2)
+			rm := driadManager(t, down, relays...)
+			if !tc.dns {
+				rm.config.DNSServers = []string{"127.0.0.1:1"}
+			}
+			down[0].Store(true)
+			down[1].Store(true)
+			done := inBackground(rm.reconnectWithBackoff)
+			waitFailedAttempts(t, rm, 2*rediscoverAfter)
+			if state := rm.State(); state == RelayStateActive || state == RelayStateError {
+				t.Errorf("state = %v during the outage", state)
+			}
+			down[0].Store(false)
+			within(t, 5*time.Second, "the reconnect", done)
+			if state := rm.State(); state != RelayStateActive {
+				t.Errorf("state = %v with the relay back, want Active", state)
+			}
+		})
+	}
 }

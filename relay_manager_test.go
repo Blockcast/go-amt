@@ -475,7 +475,7 @@ func TestRelayManagerOpenFallsOverToNextDRIADCandidate(t *testing.T) {
 	if !slices.Equal(tried, want) {
 		t.Fatalf("relays tried = %v, want %v (lowest precedence first, then the next candidate)", tried, want)
 	}
-	if got := rm.config.RelayAddr.IP.String(); got != fr.Addr().IP.String() {
+	if got := rm.config.TransportConfig.RelayAddr.IP.String(); got != fr.Addr().IP.String() {
 		t.Fatalf("manager settled on relay %s, want the reachable one %s", got, fr.Addr().IP)
 	}
 	if rm.State() != RelayStateActive {

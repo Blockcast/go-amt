@@ -329,10 +329,11 @@ type RelayManagerConfig struct {
 	// races the running readLoop.
 	//
 	// Open calls it once per relay candidate it tries, so a DRIAD config whose
-	// first relay is unreachable calls it again for the next one. Reconnection
-	// reuses the Transport that succeeded through its Close/Open methods rather
-	// than building a new one, so a decorator installed here observes every
-	// generation, including the reconnect handshake.
+	// first relay is unreachable calls it again for the next one. Reconnection to
+	// the same relay reuses the Transport that succeeded through its Close/Open
+	// methods rather than building a new one; one that moves to another relay
+	// DRIAD found calls this again, from its own goroutine. So a decorator
+	// installed here observes every generation, including the reconnect handshake.
 	TransportFactory func(TransportConfig) (Transport, error)
 }
 
@@ -401,7 +402,8 @@ type RelayManager struct {
 	ctx             context.Context
 	cancel          atomic.Pointer[context.CancelFunc] // Close reads it before it takes mu
 	mu              sync.RWMutex
-	reconnectMu     sync.Mutex // orders a reconnect's restore before the next one's suspend
+	reconnectMu     sync.Mutex    // orders a reconnect's restore before the next one's suspend
+	wake            chan struct{} // ends a reconnect's backoff sleep, the current or the next
 	handshakeMu     sync.Mutex
 	receiveMu       sync.Mutex
 	queryMu         sync.Mutex // keeps a Teardown out of a Query's answer
@@ -448,6 +450,7 @@ func NewRelayManager(config RelayManagerConfig) *RelayManager {
 		subscriptions: xsync.NewMapOf[SubscriptionKey, *Subscription](),
 		pendingJoins:  xsync.NewMapOf[SubscriptionKey, *Subscription](),
 		intervalTime:  config.KeepaliveInterval,
+		wake:          make(chan struct{}, 1),
 		reportRetransmitDelay: func() time.Duration {
 			return rand.N(unsolicitedReportInterval)
 		},
@@ -486,33 +489,9 @@ func (rm *RelayManager) Open(ctx context.Context) error {
 		cancel() // that Close may have come before the Store
 	}
 
-	// Perform DRIAD discovery if enabled and no relay address provided
-	candidates := []net.UDPAddr{rm.config.RelayAddr}
-	if len(rm.config.RelayAddr.IP) == 0 && rm.config.EnableDRIAD {
-		if !rm.config.SourceAddr.IsValid() {
-			return fmt.Errorf("DRIAD enabled but no source address provided")
-		}
-
-		discovered, err := DiscoverRelays(ctx, DRIADConfig{
-			SourceAddr: rm.config.SourceAddr,
-			DoHServers: rm.config.DoHServers,
-			DNSServers: rm.config.DNSServers,
-			Timeout:    rm.config.DNSTimeout,
-
-			AllowUnauthenticated: rm.config.DRIADAllowUnauthenticated,
-		})
-		if err != nil {
-			return fmt.Errorf("DRIAD discovery failed: %w", err)
-		}
-
-		candidates = candidates[:0]
-		for _, relay := range discovered {
-			candidates = append(candidates, *relay)
-		}
-	}
-
-	if len(candidates) == 0 || len(candidates[0].IP) == 0 {
-		return fmt.Errorf("no relay address provided and DRIAD discovery not enabled")
+	candidates, err := rm.relayCandidates()
+	if err != nil {
+		return err
 	}
 
 	// Try the relays in order. A source that publishes several AMTRELAY records
@@ -545,13 +524,43 @@ func (rm *RelayManager) Open(ctx context.Context) error {
 	return lastErr
 }
 
+// relayCandidates lists the relays to try, in order: the configured one or, when
+// none is, those that DRIAD discovers.
+func (rm *RelayManager) relayCandidates() ([]net.UDPAddr, error) {
+	candidates := []net.UDPAddr{rm.config.RelayAddr}
+	if len(rm.config.RelayAddr.IP) == 0 && rm.config.EnableDRIAD {
+		if !rm.config.SourceAddr.IsValid() {
+			return nil, fmt.Errorf("DRIAD enabled but no source address provided")
+		}
+
+		discovered, err := DiscoverRelays(rm.ctx, DRIADConfig{
+			SourceAddr: rm.config.SourceAddr,
+			DoHServers: rm.config.DoHServers,
+			DNSServers: rm.config.DNSServers,
+			Timeout:    rm.config.DNSTimeout,
+
+			AllowUnauthenticated: rm.config.DRIADAllowUnauthenticated,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("DRIAD discovery failed: %w", err)
+		}
+
+		candidates = candidates[:0]
+		for _, relay := range discovered {
+			candidates = append(candidates, *relay)
+		}
+	}
+
+	if len(candidates) == 0 || len(candidates[0].IP) == 0 {
+		return nil, fmt.Errorf("no relay address provided and DRIAD discovery not enabled")
+	}
+	return candidates, nil
+}
+
 // openRelay brings up transport and protocol against one relay and runs the
 // handshake. Everything it allocates is released again on failure so the next
 // candidate starts clean.
 func (rm *RelayManager) openRelay(relayAddr net.UDPAddr) error {
-	rm.config.RelayAddr = relayAddr
-	rm.config.TransportConfig.RelayAddr = relayAddr
-
 	opened := false
 	defer func() {
 		if opened {
@@ -567,30 +576,8 @@ func (rm *RelayManager) openRelay(relayAddr net.UDPAddr) error {
 		}
 	}()
 
-	// Create transport
-	newTransport := rm.config.TransportFactory
-	if newTransport == nil {
-		newTransport = CreatePlatformTransport
-	}
-	transport, err := newTransport(rm.config.TransportConfig)
-	if err != nil {
-		return fmt.Errorf("failed to create transport: %w", err)
-	}
-	rm.transport = transport
-
-	// Create protocol
-	protocol, err := DefaultProtocol()
-	if err != nil {
-		return fmt.Errorf("failed to create protocol: %w", err)
-	}
-	rm.protocol = protocol
-
-	// Initialize protocol
-	if err := rm.protocol.Initialize(
-		relayAddr.IP.String(),
-		uint16(relayAddr.Port),
-	); err != nil {
-		return fmt.Errorf("failed to initialize protocol: %w", err)
+	if err := rm.setRelay(relayAddr); err != nil {
+		return err
 	}
 
 	// Open transport
@@ -604,6 +591,41 @@ func (rm *RelayManager) openRelay(relayAddr net.UDPAddr) error {
 	}
 
 	opened = true
+	return nil
+}
+
+// setRelay points transport and protocol at relayAddr. The transport is a new one,
+// not open yet; the caller holds mu and has closed the last.
+func (rm *RelayManager) setRelay(relayAddr net.UDPAddr) error {
+	// Create transport
+	cfg := rm.config.TransportConfig
+	cfg.RelayAddr = relayAddr
+	newTransport := rm.config.TransportFactory
+	if newTransport == nil {
+		newTransport = CreatePlatformTransport
+	}
+	transport, err := newTransport(cfg)
+	if err != nil {
+		return fmt.Errorf("failed to create transport: %w", err)
+	}
+	rm.config.TransportConfig, rm.transport = cfg, transport
+
+	// Create protocol
+	if rm.protocol == nil {
+		protocol, err := DefaultProtocol()
+		if err != nil {
+			return fmt.Errorf("failed to create protocol: %w", err)
+		}
+		rm.protocol = protocol
+	}
+
+	// Initialize protocol
+	if err := rm.protocol.Initialize(
+		relayAddr.IP.String(),
+		uint16(relayAddr.Port),
+	); err != nil {
+		return fmt.Errorf("failed to initialize protocol: %w", err)
+	}
 	return nil
 }
 
@@ -999,6 +1021,8 @@ func (rm *RelayManager) Stats() RelayManagerStats {
 		Decap:             rm.decap.stats(),
 	}
 
+	rm.mu.RLock() // a reconnect may replace the transport
+	defer rm.mu.RUnlock()
 	if rm.transport != nil {
 		stats.TransportType = rm.transport.Type()
 	}
@@ -1525,6 +1549,10 @@ func (rm *RelayManager) keepaliveLoop(ctx context.Context, generation uint64) {
 	}
 }
 
+// rediscoverAfter is how many attempts a reconnect makes at its relay before it
+// also tries the others that DRIAD lists.
+const rediscoverAfter = 3
+
 // reconnectWithBackoff attempts to reconnect with exponential backoff
 func (rm *RelayManager) reconnectWithBackoff() {
 	// The loops run only in Active, so in any other state this is a second trigger.
@@ -1541,27 +1569,20 @@ func (rm *RelayManager) reconnectWithBackoff() {
 	b.MaxInterval = rm.config.MaxBackoff
 	b.Multiplier = rm.config.BackoffMultiplier
 	b.MaxElapsedTime = 0 // Retry forever
+	b.Reset()
 
-	suspend := func() {
+	// The next tunnel joins from a new port. Silence does not mean the relay
+	// dropped this one: when the source resumes it would send to both.
+	giveUpTunnel := func() {
+		rm.sendTeardown()
+		// After it, as no join can make a subscription Active any more.
 		rm.subscriptions.Range(func(key SubscriptionKey, sub *Subscription) bool {
 			sub.setState(SubscriptionStateSuspended)
 			return true
 		})
 	}
 
-	operation := func() error {
-		select {
-		case <-rm.ctx.Done():
-			return backoff.Permanent(rm.ctx.Err())
-		default:
-		}
-
-		// The next tunnel joins from a new port. Silence does not mean the relay
-		// dropped this one: when the source resumes it would send to both.
-		rm.sendTeardown()
-
-		suspend()
-
+	connect := func(relay net.UDPAddr) error {
 		// Close the transport and wait for the old reader before reopening it.
 		// Otherwise a receive blocked in the old generation can consume the new
 		// generation's handshake response after the socket is reopened.
@@ -1571,6 +1592,9 @@ func (rm *RelayManager) reconnectWithBackoff() {
 		// Under mu, a Close has either cancelled ctx or will close the new socket.
 		rm.mu.Lock()
 		err := rm.ctx.Err()
+		if err == nil && relay.String() != rm.config.TransportConfig.RelayAddr.String() {
+			err = rm.setRelay(relay)
+		}
 		if err == nil {
 			err = rm.transport.Open(rm.ctx)
 		}
@@ -1588,15 +1612,55 @@ func (rm *RelayManager) reconnectWithBackoff() {
 		return rm.sendBatchedMembershipUpdate()
 	}
 
-	notify := func(err error, duration time.Duration) {
+	attempt := func(relay net.UDPAddr) bool {
+		if connect(relay) == nil {
+			return true
+		}
 		// The failed handshake left its own state behind. In Querying a join would
 		// be sent, and its subscription made Active with no read loop running.
 		rm.setState(RelayStateReconnecting)
-		suspend() // a batch may have run while this attempt still looked good
+		giveUpTunnel()
 		rm.reconnectCount.Add(1)
+		return false
 	}
 
-	if err := backoff.RetryNotify(operation, b, notify); err != nil {
+	// Only DRIAD can list others than failed.
+	attemptOthers := func(failed net.UDPAddr) bool {
+		candidates, err := rm.relayCandidates()
+		if err != nil && rm.ctx.Err() == nil {
+			slog.Warn("amt: relay does not answer, and no other was found",
+				"relay", failed.String(), "error", err)
+		}
+		for _, relay := range candidates {
+			if relay.String() != failed.String() && attempt(relay) {
+				slog.Warn("amt: relay does not answer, moved to another",
+					"relay", failed.String(), "new", relay.String())
+				return true
+			}
+		}
+		return false
+	}
+
+	retry := func() error {
+		if err := rm.ctx.Err(); err != nil {
+			return err
+		}
+		giveUpTunnel()
+		for attempts := 1; ; attempts++ {
+			relay := rm.config.TransportConfig.RelayAddr
+			if attempt(relay) || attempts >= rediscoverAfter && attemptOthers(relay) {
+				return nil
+			}
+			select {
+			case <-rm.ctx.Done():
+				return rm.ctx.Err()
+			case <-rm.wake:
+			case <-time.After(b.NextBackOff()):
+			}
+		}
+	}
+
+	if err := retry(); err != nil {
 		// Under mu, a Subscribe has either stored its subscription or will find Error.
 		rm.mu.Lock()
 		failed := rm.setState(RelayStateError)
@@ -1643,10 +1707,11 @@ var (
 )
 
 // GetOrCreateRelayManager returns the RelayManager registered for the relay
-// address, or opens and registers one. A registered one that is reconnecting is
-// waited for, as long as one handshake may take, and then returned if it is
-// Active again, or else reported as an error. It is replaced only once it is
-// Closed or in Error.
+// address, or opens and registers one. A registered one that is reconnecting makes
+// its next attempt at once and is waited for, as long as one handshake may take. It
+// is returned if it is Active again, and else, or if CloseRelayManager removes it
+// meanwhile, the result is an error. It is replaced only once it is Closed or in
+// Error.
 func GetOrCreateRelayManager(relayAddr net.UDPAddr, config *RelayManagerConfig) (*RelayManager, error) {
 	key := relayAddr.String()
 	cfg := DefaultRelayManagerConfig(relayAddr)
@@ -1654,6 +1719,7 @@ func GetOrCreateRelayManager(relayAddr net.UDPAddr, config *RelayManagerConfig) 
 		cfg = *config
 	}
 
+	var awaited *RelayManager
 	// Not under registryMu, which every other relay's caller needs.
 	for deadline := time.Now().Add(handshakeBudget(cfg.TransportConfig)); ; time.Sleep(10 * time.Millisecond) {
 		rm, ok := relayManagerRegistry.Load(key)
@@ -1666,6 +1732,13 @@ func GetOrCreateRelayManager(relayAddr net.UDPAddr, config *RelayManagerConfig) 
 		}
 		if state == RelayStateClosed || state == RelayStateError {
 			break
+		}
+		if rm != awaited { // once per caller, or failing attempts would follow each other without a pause
+			awaited = rm
+			select {
+			case rm.wake <- struct{}{}:
+			default:
+			}
 		}
 		if time.Now().After(deadline) {
 			return nil, fmt.Errorf("relay %s is reconnecting: %s", key, state)
@@ -1683,6 +1756,8 @@ func GetOrCreateRelayManager(relayAddr net.UDPAddr, config *RelayManagerConfig) 
 		}
 		// Clean up closed/errored manager
 		relayManagerRegistry.Delete(key)
+	} else if awaited != nil {
+		return nil, fmt.Errorf("relay %s was closed while reconnecting", key)
 	}
 
 	// Create new manager
