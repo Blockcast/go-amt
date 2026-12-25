@@ -2,8 +2,10 @@ package amt
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"net"
+	"sync/atomic"
 	"time"
 
 	m "github.com/blockcast/go-amt/messages"
@@ -229,6 +231,40 @@ func fromRelay(msg []byte, from net.Addr, relays ...net.Addr) bool {
 		}
 	}
 	return !known
+}
+
+// senderDrops counts the messages a connection dropped for their sender, see
+// fromRelay, and keeps the last such sender. They are counted and not logged one
+// by one: anyone can send them.
+type senderDrops struct {
+	count atomic.Uint64
+	last  atomic.Pointer[net.UDPAddr]
+}
+
+// fromRelay is fromRelay, counting what it refuses.
+func (d *senderDrops) fromRelay(msg []byte, from net.Addr, relays ...net.Addr) bool {
+	if fromRelay(msg, from, relays...) {
+		return true
+	}
+	// Nothing but a *net.UDPAddr is refused. Copied: a Transport may reuse it.
+	d.last.Store(net.UDPAddrFromAddrPort(from.(*net.UDPAddr).AddrPort()))
+	d.count.Add(1)
+	return false
+}
+
+func (d *senderDrops) load() (uint64, *net.UDPAddr) {
+	return d.count.Load(), d.last.Load()
+}
+
+// explain adds to a handshake's err what was dropped since the count was since:
+// a path that rewrites the relay's address or port otherwise ends in a bare
+// timeout.
+func (d *senderDrops) explain(err error, since uint64) error {
+	n, from := d.load()
+	if n == since {
+		return err
+	}
+	return fmt.Errorf("%w (dropped %d messages not from the relay's address and port, one from %v)", err, n-since, from)
 }
 
 // namedRelay returns the address in a Relay Advertisement as it is, with the

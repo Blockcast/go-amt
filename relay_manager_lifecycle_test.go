@@ -1235,6 +1235,8 @@ func testReconnectMoves(t *testing.T, elsewhere fakeRelayOption) {
 	active := func() bool { return before.Subscription().State() == SubscriptionStateActive }
 	waitFor(t, 2*time.Second, active, "the subscription to be Active")
 
+	rm.drops.count.Store(5) // at the first relay
+	drops := uint64(5)
 	down[0].Store(true)
 	done := inBackground(rm.reconnectWithBackoff)
 	for stop := false; !stop; before.Stats() { // the race detector watches it
@@ -1266,6 +1268,7 @@ func testReconnectMoves(t *testing.T, elsewhere fakeRelayOption) {
 		gone.gateway = gateway
 		gone.mu.Unlock()
 		gone.SendData(driadTestSource, testHarnessGroup, 4321, testHarnessPort, []byte("gone"))
+		drops++ // it is not the relay any more
 	}
 	next.SendData(driadTestSource, testHarnessGroup, 4321, testHarnessPort, []byte("next"))
 	buf := make([]byte, 16)
@@ -1277,6 +1280,8 @@ func testReconnectMoves(t *testing.T, elsewhere fakeRelayOption) {
 	if n := before.Stats().PacketsReceived; n != 1 {
 		t.Errorf("%d packets delivered, want none from the relay left behind", n)
 	}
+	waitFor(t, 2*time.Second, func() bool { return before.Stats().SenderDrops == drops },
+		fmt.Sprintf("SenderDrops to go on from the first relay's 5 to %d", drops))
 }
 
 // TestReconnectReturnsToItsRelayFirst: after an outage of every relay, the one the

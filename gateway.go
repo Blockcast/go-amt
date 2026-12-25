@@ -90,6 +90,7 @@ type Gateway struct {
 	// relayNamed is the address in the last accepted Relay Advertisement, whether
 	// or not relayDest took it; see fromRelay. Atomic as relayDest is.
 	relayNamed atomic.Pointer[net.UDPAddr]
+	drops      senderDrops
 	// keepaliveStop wakes the keepalive goroutine out of its sleep;
 	// keepaliveDone is closed when it has returned. Both are nil until
 	// startKeepalive runs. stopKeepalive joins on keepaliveDone so the Rust
@@ -146,7 +147,7 @@ func (g *Gateway) adoptAdvertisedRelay(data []byte) {
 
 // fromRelay reports whether msg may have come from this gateway's relay.
 func (g *Gateway) fromRelay(msg []byte, from net.Addr) bool {
-	return fromRelay(msg, from, g.RelayAddr, g.dest(), g.relayNamed.Load())
+	return g.drops.fromRelay(msg, from, g.RelayAddr, g.dest(), g.relayNamed.Load())
 }
 
 // Version returns the Rust library version.
@@ -495,6 +496,7 @@ func (g *Gateway) Open() (err error) {
 				resendAt = time.Now().Add(handshakeRetransmit + rand.N(handshakeRetransmit<<retries-handshakeRetransmit+1))
 				continue
 			}
+			err = g.drops.explain(err, 0)
 			if lastAdvErr != nil && !advertised {
 				return fmt.Errorf(
 					"error reading from connection after %d retransmissions: %w (last advertisement rejected: %v)",
@@ -617,6 +619,8 @@ func (g *Gateway) startKeepalive(relay string) {
 		// line every intervalTime forever, which is the kind of noise that gets
 		// logging filtered out precisely when it is needed.
 		var stalled bool
+		// droppedBefore is the drop count when the relay last had data for us.
+		droppedBefore := g.drops.count.Load()
 		for {
 			// SLEEP FIRST. This loop used to run its body immediately on
 			// start. At that instant the Rust gateway was in Discovering (set
@@ -648,8 +652,11 @@ func (g *Gateway) startKeepalive(relay string) {
 			if idle := time.Since(g.lastData.Load()); idle > g.intervalTime.Load() {
 				if !stalled {
 					stalled = true
+					dropped, from := g.drops.load()
+					dropped -= droppedBefore
 					slog.Warn("amt: no data from relay, re-sending discovery",
-						"relay", relay, "idle", idle)
+						"relay", relay, "idle", idle,
+						"dropped_for_sender", dropped, "sender", from)
 				}
 				// Reset and rediscover
 				g.handleMu.Lock()
@@ -662,6 +669,7 @@ func (g *Gateway) startKeepalive(relay string) {
 					stalled = false
 					slog.Info("amt: relay data resumed", "relay", relay)
 				}
+				droppedBefore = g.drops.count.Load()
 				loopErr = g.refreshMembership()
 			}
 			if loopErr != nil {
