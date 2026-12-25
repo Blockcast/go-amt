@@ -164,7 +164,7 @@ The library logs with Go's `slog`; its lines start with `amt:`. What they say ab
 | Session broker | routes, limits and error codes between `blockcast-shreds` and the broker in Network-Operator-Portal. Any change needs a new schema string | `TransportSchema = "gateway.transport.v3"` (`broker/transport.go:79`) |
 | Delivery targets | with `--broker-url` the receiver sends to the targets that the broker names. **Nothing is then sent to `--dest-ip-ports`,** but `--delivery-wal` still does not start without it. Only one feed is allowed, and without a first answer it does not start | `SenderTransportSchema = "sender.transport.v1"` (`broker/delivery_targets.go:50`) |
 | Heartbeat | what a receiver reports every 30 seconds: its version, packets and loss, per feed. Off without `--broker-url` | `HeartbeatSchema = "blockcast.shred-gw-heartbeat.v1"` (`broker/heartbeat.go:79`) |
-| Delivery records | records for billing. `--delivery-wal` with `--delivery-records` writes them to a file; `--delivery-collector` also sends them to magma | `service CDNILogService {` (`receiver/delivery/cdnilog/cdni_log.proto:427`) |
+| Delivery records | records for billing. `--delivery-wal` with `--delivery-records` writes them to a file; `--delivery-collector` also sends them to magma | `service CDNILogService {` (`receiver/delivery/cdnilog/cdni_log.proto:379`) |
 
 ## 4. Build, test, run
 

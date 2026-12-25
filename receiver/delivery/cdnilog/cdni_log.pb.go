@@ -1387,12 +1387,9 @@ func (x *RecordOutcome) GetObserved() map[string]string {
 
 // LogAck acknowledges receipt
 //
-// FIELD NUMBER AUTHORITY (BLO-29906). This message is checked in twice — here
-// and at trafficcontrol `traffic_router/core/src/main/proto/magma/cdn/
-// cdni_log.proto` — under the same `package magma.cdn`, so the two copies share
-// one field-number space. THIS FILE IS THE SOURCE OF TRUTH; the trafficcontrol
-// copy is a byte-identical mirror enforced by `make proto-check` there. Never
-// assign a number here without regenerating both copies.
+// FIELD NUMBERS. This copy is trimmed to what this module uses and is not the
+// source of the format. Never assign a number here, and never copy this file
+// back over the full one.
 //
 // History: 5 was independently assigned to `bool persisted` (magma, 2026-08-02,
 // 9b3e0dd3b) and to `repeated RecordOutcome outcomes` (trafficcontrol,
