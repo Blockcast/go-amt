@@ -250,26 +250,36 @@ func TestWASMResentRequestIsAnsweredTwice(t *testing.T) {
 }
 
 // The next Query joins, except after a leave sent while it was awaited: a relay may
-// have refused that one, so it goes out again. The next Request joins again.
+// have refused that one, so it goes out again, also with the answer to the one more
+// Request that follows a resent one. A join, or the next Request, joins again.
 func TestWASMQueryRepeatsALeave(t *testing.T) {
 	g := newWASMGateway(t)
 	// 12 bytes of AMT header, 24 of IPv4 and 8 of IGMPv3 precede the record type.
-	accept := func(when string, want byte) {
+	accept := func(when string, want byte, further ...[]byte) {
 		t.Helper()
 		q := g.query(1, 1)
-		g.handle(when, q, update(q))
+		g.handle(when, q, append([][]byte{update(q)}, further...)...)
 		if got := g.sent[0][44]; got != want {
 			t.Errorf("%s: record type %d, want %d", when, got, want)
+		}
+	}
+	send := func(join bool) {
+		t.Helper()
+		if err := g.SendMembershipUpdate(join); err != nil {
+			t.Fatal(err)
 		}
 	}
 
 	g.request()
 	accept("first Query", m.IGMPv3ModeIsInclude)
 	g.request()
-	if err := g.SendMembershipUpdate(false); err != nil {
-		t.Fatal(err)
-	}
-	accept("after a leave", m.IGMPv3BlockOldSources)
+	g.request()
+	send(false)
+	accept("after a leave", m.IGMPv3BlockOldSources, []byte{0x03})
+	accept("answer to the further Request", m.IGMPv3BlockOldSources)
+	send(true)
+	accept("after a join", m.IGMPv3ModeIsInclude)
+	send(false)
 	g.request()
 	accept("after the next Request", m.IGMPv3ModeIsInclude)
 }
