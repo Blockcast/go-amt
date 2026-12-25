@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"errors"
 	"net"
+	"slices"
 	"syscall/js"
 	"testing"
 
@@ -199,26 +200,40 @@ func TestWASMQueryReportingANewEndpointTearsTheOldTunnelDown(t *testing.T) {
 
 	gw := NewGatewayWASM(NewChromeUDPConn(), &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: m.DefaultPort},
 		net.ParseIP("192.0.2.2"), net.ParseIP("232.1.2.3"))
-	nonce := []byte{10, 11, 12, 13}
-	gw.requestNonce = nonce // the Request these Queries answer
-	old := append(append([]byte{1, 2, 3, 4, 5, 6}, nonce...), append([]byte{0xc3, 0x50}, net.ParseIP("2001:db8::7")...)...)
-	moved := append(append([]byte{6, 5, 4, 3, 2, 1}, nonce...), append([]byte{0xc3, 0x51}, net.ParseIP("2001:db8::7")...)...)
-	for i, tc := range []struct {
-		fields   []byte
-		teardown bool
-	}{{old, false}, {moved, true}, {moved, false}} {
-		sent = nil
-		if err := gw.handleMembershipQuery(append([]byte{0x04, 0x01}, tc.fields...)); err != nil {
-			t.Fatalf("Query %d: %v", i, err)
+	// query sends a Request and returns the Query answering it.
+	query := func(mac, port byte) []byte {
+		t.Helper()
+		if err := gw.SendRequest(); err != nil {
+			t.Fatal(err)
 		}
-		if tc.teardown {
-			if want := append([]byte{0x07, 0x00}, old...); len(sent) != 2 || !bytes.Equal(sent[0], want) {
-				t.Fatalf("Query %d sent %x\nwant the Teardown %x, then the Update", i, sent, want)
-			}
-		} else if len(sent) != 1 || sent[0][0] != byte(m.MembershipUpdateType) {
-			t.Fatalf("Query %d sent %x, want only the Update", i, sent)
+		return slices.Concat([]byte{0x04, 0x01, mac, 2, 3, 4, 5, 6}, gw.requestNonce, []byte{0xc3, port}, net.ParseIP("2001:db8::7"))
+	}
+	// handle checks that q is answered with want, compared up to the Update's report.
+	handle := func(when string, q []byte, want ...[]byte) {
+		t.Helper()
+		sent = nil
+		if err := gw.handleMembershipQuery(q); (err != nil) != (want == nil) {
+			t.Errorf("%s: %v", when, err)
+		}
+		if !slices.EqualFunc(sent, want, bytes.HasPrefix) {
+			t.Fatalf("%s: sent %x\nwant %x", when, sent, want)
 		}
 	}
+	update := func(q []byte) []byte { return append([]byte{0x05, 0x00}, q[2:12]...) }
+	teardown := func(q []byte) []byte { return append([]byte{0x07, 0x00}, q[2:]...) }
+
+	old := query(1, 1)
+	handle("first Query", old, update(old))
+	moved := query(2, 2)
+	sent = nil
+	if err := gw.SendMembershipUpdate(true); err != nil || !bytes.HasPrefix(sent[0], update(old)) {
+		t.Errorf("Update before the Query = %x, %v; want %x", sent, err, update(old))
+	}
+	handle("moved", moved, teardown(old), update(moved))
+	handle("late copy of the first Query", old)
+	stayed := query(3, 2)
+	handle("late copy after the next Request", old)
+	handle("stayed", stayed, update(stayed))
 }
 
 // The Teardown echoes the 18 bytes of the latest Query's gateway endpoint. When

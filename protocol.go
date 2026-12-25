@@ -20,7 +20,8 @@ type AMTProtocol interface {
 	// HandleAdvertisement processes an AMT Relay Advertisement response
 	HandleAdvertisement(data []byte) error
 
-	// CreateRequestMessage creates an AMT Request message
+	// CreateRequestMessage creates an AMT Request message. To retransmit it, send
+	// the same bytes again: the next call may choose a new nonce.
 	CreateRequestMessage(preferNative bool) ([]byte, error)
 
 	// HandleQuery processes an AMT Membership Query and returns IGMP data
@@ -88,7 +89,9 @@ type SourceSpecificLeaveReporter interface {
 }
 
 // RebindTeardownReporter builds the Teardown RFC 7450 section 5.2.3.7.1
-// requires when the relay reports a new gateway endpoint.
+// requires when the relay reports a new gateway endpoint. CGOProtocol does not
+// implement it: the Rust library reuses one nonce for every Request of a tunnel,
+// so a late copy of an old Query would pass for a new one and end the live tunnel.
 type RebindTeardownReporter interface {
 	// CreateRebindTeardownMessage returns the Teardown for the old endpoint,
 	// or nil when none is owed. Call it after HandleQuery and before the

@@ -808,16 +808,6 @@ func (g *Gateway) handleMembershipQuery(data []byte) error {
 		return fmt.Errorf("error decoding membership query: %w", err)
 	}
 
-	// Before any Update: the relay still sends to the old endpoint. Best effort,
-	// as a lost Teardown must not stop the membership being renewed.
-	teardown, err := rebindTeardown(g.handle)
-	if err != nil {
-		return err
-	}
-	if teardown != nil {
-		_, _ = g.conn.WriteTo(teardown, g.cm, g.dest())
-	}
-
 	if g.leave.Load() {
 		// No G flag: the relay does not support Teardown, so it gets a leave.
 		if !membershipQuery.HasGatewayAddress {

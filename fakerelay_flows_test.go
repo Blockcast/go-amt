@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -582,7 +583,9 @@ func TestReconnectTearsTheOldTunnelDown(t *testing.T) {
 
 // TestKeepaliveQueryReportingANewEndpointTearsTheOldTunnelDown: the relay still
 // sends to the old endpoint, so one Teardown naming it goes out ahead of the
-// Update (RFC 7450 section 5.2.3.7.1), and none while the endpoint stays put.
+// Update (RFC 7450 section 5.2.3.7.1). None follows while the endpoint stays put,
+// nor for a Query from before the move that arrives late: it would name the live
+// tunnel. The Rust library cannot tell that one, so with cgo there is none at all.
 func TestKeepaliveQueryReportingANewEndpointTearsTheOldTunnelDown(t *testing.T) {
 	for name, opts := range map[string][]fakeRelayOption{"ipv4": nil, "ipv6": {withIPv6()}} {
 		t.Run(name, func(t *testing.T) {
@@ -595,8 +598,13 @@ func TestKeepaliveQueryReportingANewEndpointTearsTheOldTunnelDown(t *testing.T) 
 				t.Fatalf("the handshake's Update: %v", err)
 			}
 			_, first := fr.waitTeardowns(0)
+			var want [][]byte
+			if !IsCGOAvailable() {
+				want = [][]byte{first}
+			}
 
-			for i := range 2 {
+			sendRequest := func() (nonce []byte) {
+				t.Helper()
 				request, err := rm.createRequest()
 				if err == nil {
 					err = rm.transport.Send(request)
@@ -604,14 +612,49 @@ func TestKeepaliveQueryReportingANewEndpointTearsTheOldTunnelDown(t *testing.T) 
 				if err != nil {
 					t.Fatalf("keepalive Request: %v", err)
 				}
-				if _, err := fr.WaitForUpdate(2 * time.Second); err != nil {
-					t.Fatalf("keepalive %d's Update: %v", i, err)
+				return request[4:8]
+			}
+			keepalive := func(when string) {
+				t.Helper()
+				nonce := sendRequest()
+				u, err := fr.WaitForUpdate(2 * time.Second)
+				if err != nil {
+					t.Fatalf("%s: the keepalive's Update: %v", when, err)
+				}
+				if !bytes.Equal(u[8:12], nonce) {
+					t.Errorf("%s: an Update with nonce %x, want only the one for %x", when, u[8:12], nonce)
 				}
 				// No waiting: a Teardown sent ahead of the Update is already here.
-				if got, _ := fr.waitTeardowns(0); len(got) != 1 || !bytes.Equal(got[0], first) {
-					t.Fatalf("after keepalive %d, Teardowns = %x\nwant one of %x", i, got, first)
+				if got, _ := fr.waitTeardowns(0); !slices.EqualFunc(got, want, bytes.Equal) {
+					t.Fatalf("%s: Teardowns = %x\nwant %x", when, got, want)
 				}
 			}
+			// answerLate sends the Query from before the move that answers nonce, and
+			// returns once the read loop is done with it: at the data behind it.
+			answerLate := func(nonce []byte) {
+				t.Helper()
+				fr.mu.Lock()
+				gateway := fr.gateway
+				fr.mu.Unlock()
+				query := slices.Concat([]byte{0x04, 0x01}, first[2:8], nonce, fr.encapsulatedIGMPQuery(), first[12:])
+				if _, err := fr.conn.WriteToUDP(query, gateway); err != nil {
+					t.Fatal(err)
+				}
+				before := rm.lastDataMessage.Load()
+				fr.SendData(testHarnessSource, testHarnessGroup, testHarnessPort, testHarnessPort, []byte("data"))
+				waitFor(t, 2*time.Second, func() bool { return rm.lastDataMessage.Load().After(before) }, "the data behind the late Query")
+			}
+
+			keepalive("endpoint moved")
+			keepalive("endpoint stayed")
+			answerLate(first[8:12])
+			keepalive("after a late copy of the first Query")
+
+			fr.dropRequests.Store(1)
+			unanswered := sendRequest()
+			keepalive("after an unanswered Request")
+			answerLate(unanswered)
+			keepalive("after the late answer to that Request")
 		})
 	}
 }
@@ -629,14 +672,14 @@ func (p queryHookProtocol) HandleQuery(data []byte) ([]byte, time.Duration, erro
 	return igmp, interval, err
 }
 
-// TestLeaveDuringAQueryKeepsTheRebindTeardown: the Rust library names the tunnel
-// of the last Update built, so a leave built before the Teardown is asked for
-// would answer the new Query and lose it. Pure Go cannot lose it that way.
+// TestLeaveDuringAQueryKeepsTheRebindTeardown: the Teardown names the tunnel of
+// the last Update built, so a leave built before the Teardown is asked for would
+// answer the new Query and lose it.
 func TestLeaveDuringAQueryKeepsTheRebindTeardown(t *testing.T) {
-	if !IsCGOAvailable() {
-		t.Skip("only the cgo protocol can lose the Teardown this way")
+	if IsCGOAvailable() {
+		t.Skip("the cgo protocol has no such Teardown to lose")
 	}
-	const typ = ProtocolTypeCGO
+	const typ = ProtocolTypePureGo
 	factory := protocolRegistry[typ]
 	t.Cleanup(func() { protocolRegistry[typ] = factory })
 	var after atomic.Pointer[func()]
