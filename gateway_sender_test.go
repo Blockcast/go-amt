@@ -90,6 +90,21 @@ func TestMulticastConnIgnoresOtherSenders(t *testing.T) {
 	}
 }
 
+// TestHandshakeErrorNamesTheDroppedSender for the cgo Gateway.
+func TestGatewayOpenErrorNamesTheDroppedSender(t *testing.T) {
+	fr, other := otherQuerySender(t)
+	addr := fr.Addr()
+	gw := &Gateway{
+		RelayAddr:  &addr,
+		GroupAddr:  net.ParseIP("232.0.0.1"),
+		SourceAddr: net.ParseIP("192.0.2.1"),
+		MTU:        1500,
+		Timeout:    300 * time.Millisecond,
+	}
+	t.Cleanup(gw.abortOpen)
+	wantSenderDrops(t, gw.Open(), other)
+}
+
 // TestRelayManagerFollowsAnAnycastRelay for the cgo Gateway, which discovers
 // again on the same socket: the relay it had can still send to it.
 func TestMulticastConnFollowsAnAnycastRelay(t *testing.T) {

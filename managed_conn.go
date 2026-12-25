@@ -919,6 +919,7 @@ func (mc *ManagedConn) Stats() *ManagedConnStats {
 		stats.ReconnectCount = rmStats.ReconnectCount
 		stats.TransportType = string(rmStats.TransportType)
 		stats.Decap = rmStats.Decap
+		stats.SenderDrops = rmStats.SenderDrops
 	}
 
 	return stats
@@ -935,6 +936,8 @@ type ManagedConnStats struct {
 	TransportType   string
 	// Decap is the relay's data path, shared by every ManagedConn to it.
 	Decap DecapStats
+	// SenderDrops is the relay's too, see RelayManagerStats.
+	SenderDrops uint64
 }
 
 // RelayManager returns the underlying RelayManager (for advanced use)

@@ -380,6 +380,9 @@ type RelayManagerStats struct {
 	TransportType     TransportType
 	ProtocolType      ProtocolType
 	Decap             DecapStats
+	// SenderDrops is how many messages were ignored because they did not come
+	// from the relay's address and port.
+	SenderDrops uint64
 }
 
 // RelayManager manages a shared AMT relay connection for multiple subscriptions
@@ -418,6 +421,7 @@ type RelayManager struct {
 	// went to and the one its Advertisement named; see fromRelay. Only
 	// performHandshake writes it, before the read loop of its generation starts.
 	relayAddrs []net.Addr
+	drops      senderDrops
 
 	// For batched IGMP
 	joinPending atomic.Bool
@@ -995,6 +999,7 @@ func (rm *RelayManager) Stats() RelayManagerStats {
 		TotalBytes:        totalBytes,
 		ReconnectCount:    rm.reconnectCount.Load(),
 		Decap:             rm.decap.stats(),
+		SenderDrops:       rm.drops.count.Load(),
 	}
 
 	if rm.transport != nil {
@@ -1049,6 +1054,7 @@ func (rm *RelayManager) performHandshake() error {
 	deadline := time.Now().Add(budget)
 	resendAt := time.Now().Add(handshakeRetransmit)
 	advertised := false
+	droppedBefore := rm.drops.count.Load()
 	// lastRejected is why the last answer in this leg was not accepted, for the error.
 	var lastRejected error
 
@@ -1078,13 +1084,14 @@ func (rm *RelayManager) performHandshake() error {
 				resendAt = time.Now().Add(handshakeRetransmit + rand.N(handshakeRetransmit<<retries-handshakeRetransmit+1))
 				continue
 			}
+			err = rm.drops.explain(err, droppedBefore)
 			if lastRejected != nil {
 				err = fmt.Errorf("%w (last answer rejected: %v)", err, lastRejected)
 			}
 			return fmt.Errorf("failed to receive response in %v after %d retransmissions: %w", rm.State(), retransmitted, err)
 		}
 		// Without data there is no type byte: buffer[0] is an earlier message's.
-		if n == 0 || !fromRelay(buffer[:n], from, rm.relayAddrs...) {
+		if n == 0 || !rm.drops.fromRelay(buffer[:n], from, rm.relayAddrs...) {
 			continue
 		}
 
@@ -1363,7 +1370,7 @@ func (rm *RelayManager) readLoop(ctx context.Context, generation uint64) {
 		}
 
 		// Without data there is no type byte: buffer[0] is an earlier message's.
-		if n == 0 || !fromRelay(buffer[:n], from, rm.relayAddrs...) {
+		if n == 0 || !rm.drops.fromRelay(buffer[:n], from, rm.relayAddrs...) {
 			continue
 		}
 
@@ -1488,6 +1495,8 @@ func (rm *RelayManager) keepaliveLoop(ctx context.Context, generation uint64) {
 	defer rm.loopsWG.Done()
 	ticker := time.NewTicker(rm.intervalTime)
 	defer ticker.Stop()
+	// droppedBefore is the drop count at the last tick with current data.
+	droppedBefore := rm.drops.count.Load()
 
 	for {
 		if !rm.generationActive(generation) {
@@ -1505,9 +1514,14 @@ func (rm *RelayManager) keepaliveLoop(ctx context.Context, generation uint64) {
 			if time.Since(rm.lastDataMessage.Load()) > rm.intervalTime*2 {
 				// No data received: reconnectWithBackoff is the only recovery
 				// path so the reader is stopped before the handshake begins.
+				if dropped, from := rm.drops.load(); dropped > droppedBefore {
+					slog.Warn("amt: no data from relay, reconnecting",
+						"dropped_for_sender", dropped-droppedBefore, "sender", from)
+				}
 				go rm.reconnectWithBackoff()
 				return
 			} else {
+				droppedBefore = rm.drops.count.Load()
 				// Send keepalive request
 				request, err := rm.createRequest()
 				if err != nil {

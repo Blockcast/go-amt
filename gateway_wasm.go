@@ -38,6 +38,13 @@ type GatewayWASM struct {
 	// Under anycast discovery it is not RelayAddr. This gateway keeps sending
 	// there all the same: the browser app opens one socket per destination.
 	relay net.Addr
+	drops senderDrops
+}
+
+// SenderDrops returns how many Multicast Data messages ReadPacket ignored
+// because of their sender, and the last such sender, nil when there is none.
+func (g *GatewayWASM) SenderDrops() (uint64, *net.UDPAddr) {
+	return g.drops.load()
 }
 
 // NewGatewayWASM creates a new WASM AMT gateway
@@ -170,7 +177,7 @@ func (g *GatewayWASM) ReadPacket(buf []byte) (payload []byte, sourceIP net.IP, e
 		if relay == nil {
 			relay = g.RelayAddr
 		}
-		if !fromRelay(buf[:n], from, relay) {
+		if !g.drops.fromRelay(buf[:n], from, relay) {
 			break
 		}
 		g.lastData = time.Now()

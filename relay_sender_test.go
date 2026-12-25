@@ -252,6 +252,44 @@ func TestHandshakeErrorNamesTheRejectedAnswer(t *testing.T) {
 	}
 }
 
+// otherQuerySender makes a relay whose own Queries never arrive: each Request is
+// answered twice from another address instead.
+func otherQuerySender(t *testing.T) (fr, other *fakeRelay) {
+	t.Helper()
+	other = newFakeRelay(t)
+	fr = newFakeRelay(t, withQueryDelay(time.Hour), withBeforeAnswer(func(fr *fakeRelay, gateway *net.UDPAddr, msg []byte) {
+		if m.MessageType(msg[0]) == m.RequestType {
+			for range 2 {
+				_, _ = other.conn.WriteToUDP(fr.buildQuery(msg[4:8]), gateway)
+			}
+		}
+	}))
+	return fr, other
+}
+
+// wantSenderDrops fails unless err is the timeout of a handshake that dropped
+// the two Queries from other.
+func wantSenderDrops(t *testing.T, err error, other *fakeRelay) {
+	t.Helper()
+	want := "dropped 2 messages not from the relay's address and port, one from " + other.conn.LocalAddr().String()
+	if !errors.Is(err, os.ErrDeadlineExceeded) || !strings.Contains(err.Error(), want) {
+		t.Errorf("Open = %v\nwant a timeout that says %q", err, want)
+	}
+}
+
+func TestHandshakeErrorNamesTheDroppedSender(t *testing.T) {
+	fr, other := otherQuerySender(t)
+	cfg := DefaultRelayManagerConfig(fr.Addr())
+	cfg.TransportConfig.Timeout = 300 * time.Millisecond
+	rm := NewRelayManager(cfg)
+	t.Cleanup(func() { _ = rm.Close() })
+	rm.drops.count.Store(5) // from earlier: the error counts its own handshake only
+	wantSenderDrops(t, rm.Open(t.Context()), other)
+	if got := rm.Stats().SenderDrops; got != 7 {
+		t.Errorf("SenderDrops = %d, want 7", got)
+	}
+}
+
 // readdressedTransport makes the relay behind it one that is discovered at
 // discovered and whose messages arrive from seenAt.
 type readdressedTransport struct {

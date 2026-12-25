@@ -61,7 +61,7 @@ https://github.com/Blockcast/docs-vault/wiki/go-amt#2-where-it-sits
 |---|---|---|
 | `MulticastConn` | one group, as a `net.PacketConn`. Blockcast's multicast sender and receiver use this one | `type MulticastConn struct {` (`conn.go:35`) |
 | `ManagedConn` | the same, and it also works without cgo. `blockcast-shreds`, `txfeed-sub` and the phones use it | `type ManagedConn struct {` (`managed_conn.go:26`) |
-| `RelayManager` | one tunnel to one relay. All `ManagedConn` of a process that name the same relay share it | `one per relay address` (`relay_manager.go:1613`) |
+| `RelayManager` | one tunnel to one relay. All `ManagedConn` of a process that name the same relay share it | `one per relay address` (`relay_manager.go:1641`) |
 | `DiscoverRelays` | finds the relays of a multicast source in DNS (3.4) | `func DiscoverRelays(ctx context.Context, config DRIADConfig)` (`driad.go:144`) |
 | `SetForcedReceiveBuffer` | raises a socket's receive buffer, and says so if the kernel gave less | `func SetForcedReceiveBuffer(fd int, bytes int) error` (`sockbuf_linux.go:20`) |
 | `WriteSegments`, `EnableGRO` | many datagrams in one system call, to send and to receive. On `ErrSegmentsUnsupported` or `ErrGROUnsupported`, go on without. After `EnableGRO`, one read slot can hold several datagrams: split it with `SegmentSize` | `func SegmentSize(oob []byte) int` (`gro.go:67`) |
@@ -234,8 +234,8 @@ look at this one and all others yourself.
 **Is your change in a program?** `go version -m <program> | grep go-amt` prints a version like `v0.5.1-0.<date>-<commit>`, or a tag. Then,
 in this repo: `git merge-base --is-ancestor <your commit> <that commit or tag> && echo yes`.
 
-**See a tunnel in the log:** `amt: starting relay handshake` (`gateway.go:357`), in auto mode after 10 seconds or more without a
-native packet, then `amt: relay handshake complete` (`gateway.go:489`) or `amt: relay handshake failed` (`gateway.go:331`). **An IPv6
+**See a tunnel in the log:** `amt: starting relay handshake` (`gateway.go:425`), in auto mode after 10 seconds or more without a
+native packet, then `amt: relay handshake complete` (`gateway.go:558`) or `amt: relay handshake failed` (`gateway.go:399`). **An IPv6
 tunnel and a `ManagedConn` log none of the three,** so there an empty log proves nothing. In code, ask
 `func (mc *ManagedConn) Stats()` (`managed_conn.go:901`), or on a `MulticastConn` `IsUsingTunnel()`: it has no `Stats`.
 
