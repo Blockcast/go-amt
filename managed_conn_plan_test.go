@@ -84,16 +84,16 @@ func TestPlanManagedOpenRejectsTheOutageConfigurations(t *testing.T) {
 
 func TestPlanManagedOpen(t *testing.T) {
 	tests := []struct {
-		name          string
-		mode          AMTMode
-		hasRelay      bool
-		enableDRIAD   bool
-		timeout       time.Duration
-		wantDRIAD     bool
-		wantNative    bool
-		wantProbe     bool
-		wantTunnel    bool
-		wantWindowMin time.Duration
+		name        string
+		mode        AMTMode
+		hasRelay    bool
+		enableDRIAD bool
+		timeout     time.Duration
+		wantDRIAD   bool
+		wantNative  bool
+		wantProbe   bool
+		wantTunnel  bool
+		wantWindow  time.Duration
 	}{
 		{
 			name:       "no relay, no DRIAD: native only, nothing to fall back to",
@@ -102,11 +102,35 @@ func TestPlanManagedOpen(t *testing.T) {
 			wantNative: true,
 		},
 		{
-			name:        "DRIAD with no relay address: discovery decides, no native attempt",
+			name:        "DRIAD with no relay address: native first, then discover a relay",
 			mode:        AMTModeAuto,
 			enableDRIAD: true,
 			timeout:     30 * time.Second,
 			wantDRIAD:   true,
+			wantNative:  true, wantProbe: true, wantTunnel: true,
+			wantWindow: 30 * time.Second,
+		},
+		{
+			name:        "DRIAD in tunnel mode goes straight to discovery",
+			mode:        AMTModeTunnel,
+			enableDRIAD: true,
+			wantDRIAD:   true,
+			wantTunnel:  true,
+		},
+		{
+			name:       "a configured window below the signalling floor is honoured",
+			mode:       AMTModeAuto,
+			hasRelay:   true,
+			timeout:    2 * time.Second,
+			wantNative: true, wantProbe: true, wantTunnel: true,
+			wantWindow: 2 * time.Second,
+		},
+		{
+			name:       "an unset window keeps the signalling floor",
+			mode:       AMTModeAuto,
+			hasRelay:   true,
+			wantNative: true, wantProbe: true, wantTunnel: true,
+			wantWindow: MinUsefulProbeWindow,
 		},
 		{
 			name:        "explicit relay wins over DRIAD",
@@ -115,7 +139,7 @@ func TestPlanManagedOpen(t *testing.T) {
 			enableDRIAD: true,
 			timeout:     30 * time.Second,
 			wantNative:  true, wantProbe: true, wantTunnel: true,
-			wantWindowMin: MinUsefulProbeWindow,
+			wantWindow: 30 * time.Second,
 		},
 		{
 			name:       "AMTModeNative keeps the join and never tunnels",
@@ -137,7 +161,7 @@ func TestPlanManagedOpen(t *testing.T) {
 			hasRelay:   true,
 			timeout:    60 * time.Second,
 			wantNative: true, wantProbe: true, wantTunnel: true,
-			wantWindowMin: 60 * time.Second,
+			wantWindow: 60 * time.Second,
 		},
 	}
 
@@ -157,8 +181,8 @@ func TestPlanManagedOpen(t *testing.T) {
 			if got.Probe.TunnelOnFailure != tc.wantTunnel {
 				t.Errorf("Probe.TunnelOnFailure = %v, want %v", got.Probe.TunnelOnFailure, tc.wantTunnel)
 			}
-			if tc.wantWindowMin > 0 && got.Probe.Window < tc.wantWindowMin {
-				t.Errorf("Probe.Window = %v, want >= %v", got.Probe.Window, tc.wantWindowMin)
+			if got.Probe.Window != tc.wantWindow {
+				t.Errorf("Probe.Window = %v, want %v", got.Probe.Window, tc.wantWindow)
 			}
 		})
 	}
@@ -175,17 +199,5 @@ func TestManagedTunnelHandshakeBoundIsFiltered(t *testing.T) {
 	}
 	if got := gatewayOpenTimeout(30 * time.Second); got != 30*time.Second {
 		t.Errorf("gatewayOpenTimeout(30s) = %v, want it honoured", got)
-	}
-}
-
-// BLO-61108: Auto + DRIAD with no pinned relay should still try native SSM
-// before discovering a relay (C1 §2, SSM-first). Fails today by design; the
-// post-12-11 fix flips it. Skipped-by-flag is avoided on purpose so CI shows red.
-// The fix must also flip the TestPlanManagedOpen row "DRIAD with no relay
-// address: discovery decides, no native attempt" (same inputs, opposite want).
-func TestPlanManagedOpenAutoDRIADAttemptsNative(t *testing.T) {
-	p := planManagedOpen(AMTModeAuto, false, true, time.Second)
-	if !p.AttemptNative || !p.UseDRIAD || !p.Probe.Probe || !p.Probe.TunnelOnFailure {
-		t.Fatalf("Auto+DRIAD+no relay must probe native first, then fall back to DRIAD tunnel; got %+v", p)
 	}
 }

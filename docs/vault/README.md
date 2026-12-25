@@ -84,10 +84,10 @@ So there are two IPv4 tunnels, `Gateway` and `RelayManager`. A fix in one does n
 | `IFace`, `SrcAddr` | set both. A `MulticastConn` with a relay and no `IFace` can panic. A `ManagedConn` without `SrcAddr` does not open | `AMT source and group must be addresses of one family` (`managed_conn.go:273`) |
 | `RelayAddr` | the relay. Unset means native only. So does a relay of the other IP family than the group | `return (relay.IP.To4() != nil) == group.Is4()` (`amtmode.go:19`) |
 | `Mode` | unset is `AMTModeAuto`: native first, then the tunnel. `AMTModeNative` never tunnels. `AMTModeTunnel` never tries native, but does if there is no relay | `AMTModeAuto AMTMode = iota` (`amtmode.go:54`) |
-| `ProbeWindow` | how long to wait for a native packet. **Anything below 10 seconds becomes 10 seconds**, unset too | `if window < MinUsefulProbeWindow {` (`amtmode.go:157`) |
+| `ProbeWindow` | how long to wait for a native packet. **Anything below 10 seconds becomes 10 seconds**, unset too. `ManagedConn` (and so phones) keeps a set value of 1 second or more | `if window < MinUsefulProbeWindow {` (`amtmode.go:157`) |
 | `RelayHandshakeTimeout` | how long the relay may take to answer. **Below 2 seconds counts as unset**, and unset is 10 seconds | `if timeout < MinRelayHandshakeTimeout {` (`amtmode.go:100`) |
 | `Timeout` | deprecated. It fills whichever of the two above is unset | `if probeWindow == 0 {` (`amtmode.go:31`) |
-| `EnableDRIAD` | find the relay in DNS. Used only when no usable `RelayAddr` is set. Then native is **not** tried, whatever `Mode` says | `return managedPlan{UseDRIAD: true}` (`amtmode.go:215`) |
+| `EnableDRIAD` | find the relay in DNS. Used only when no usable `RelayAddr` is set. It counts as a relay, so `Mode` applies: native first in auto, only native in `AMTModeNative`, only the tunnel in `AMTModeTunnel` | `planProbe(mode, hasRelay \|\| enableDRIAD, probeWindow)` (`amtmode.go:219`) |
 | the same, on the real `MulticastConn` | `Open` fails, unless a `RelayAddr` is set too | `EnableDRIAD is only supported by the managed mobile path` (`conn.go:132`) |
 | `Filter` | a packet filter on the native Linux socket. Refused when the plan could end in a tunnel, and on phones. macOS ignores it | `Filter requires AMTModeNative or no relay` (`amtmode.go:25`) |
 | `RcvBufBytes`, `SndBufBytes` | the socket buffers. Without `CAP_NET_ADMIN` the kernel's `rmem_max` or `wmem_max` is the limit, and a warning is logged | `slog.Warn("amt: udp receive buffer clamped",` (`sockbuf.go:63`) |

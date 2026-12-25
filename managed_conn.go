@@ -103,7 +103,7 @@ type ManagedConn struct {
 
 // Open initializes the connection, trying native multicast first, then AMT relay
 //
-// Open can take seconds to return — up to MinUsefulProbeWindow proving the
+// Open can take seconds to return — the probe window proving the
 // native join, plus the relay handshake — but it holds mc.mu only for short
 // sections at each end. That split is deliberate: when the probe window ran
 // inside the exclusive lock, Close() had to wait the whole window out with no
