@@ -110,7 +110,9 @@ type DataPacket struct {
 
 // SubscriptionCallbacks defines callbacks for subscription events. They may run on
 // the read loop, which RelayManager.Close waits for, so none of them may call Close
-// directly.
+// directly. Nor may they ask GetOrCreateRelayManager, which ManagedConn's Open and
+// MoveToTunnel call, for their own relay: during a reconnect it waits, and the
+// reconnect waits for them.
 type SubscriptionCallbacks struct {
 	// OnPacket is called when data is received for this subscription
 	OnPacket func(data []byte, src net.Addr) error
@@ -1016,6 +1018,14 @@ const (
 	handshakeRetransmit = time.Second
 )
 
+// handshakeBudget is how long one handshake may take.
+func handshakeBudget(tc TransportConfig) time.Duration {
+	if tc.Timeout > 0 {
+		return tc.Timeout
+	}
+	return handshakeTimeout
+}
+
 // performHandshake performs the AMT discovery handshake
 func (rm *RelayManager) performHandshake() error {
 	rm.handshakeMu.Lock()
@@ -1042,11 +1052,7 @@ func (rm *RelayManager) performHandshake() error {
 	// retries drives the back-off and restarts with the Request leg;
 	// retransmitted counts every resend, for the error.
 	retries, retransmitted := 0, 0
-	budget := rm.config.TransportConfig.Timeout
-	if budget <= 0 {
-		budget = handshakeTimeout
-	}
-	deadline := time.Now().Add(budget)
+	deadline := time.Now().Add(handshakeBudget(rm.config.TransportConfig))
 	resendAt := time.Now().Add(handshakeRetransmit)
 	advertised := false
 	// lastRejected is why the last answer in this leg was not accepted, for the error.
@@ -1536,6 +1542,13 @@ func (rm *RelayManager) reconnectWithBackoff() {
 	b.Multiplier = rm.config.BackoffMultiplier
 	b.MaxElapsedTime = 0 // Retry forever
 
+	suspend := func() {
+		rm.subscriptions.Range(func(key SubscriptionKey, sub *Subscription) bool {
+			sub.setState(SubscriptionStateSuspended)
+			return true
+		})
+	}
+
 	operation := func() error {
 		select {
 		case <-rm.ctx.Done():
@@ -1547,12 +1560,7 @@ func (rm *RelayManager) reconnectWithBackoff() {
 		// dropped this one: when the source resumes it would send to both.
 		rm.sendTeardown()
 
-		// Suspend all subscriptions. In each attempt, as a join sent while the last
-		// one backed off made its subscription Active.
-		rm.subscriptions.Range(func(key SubscriptionKey, sub *Subscription) bool {
-			sub.setState(SubscriptionStateSuspended)
-			return true
-		})
+		suspend()
 
 		// Close the transport and wait for the old reader before reopening it.
 		// Otherwise a receive blocked in the old generation can consume the new
@@ -1581,6 +1589,10 @@ func (rm *RelayManager) reconnectWithBackoff() {
 	}
 
 	notify := func(err error, duration time.Duration) {
+		// The failed handshake left its own state behind. In Querying a join would
+		// be sent, and its subscription made Active with no read loop running.
+		rm.setState(RelayStateReconnecting)
+		suspend() // a batch may have run while this attempt still looked good
 		rm.reconnectCount.Add(1)
 	}
 
@@ -1630,14 +1642,33 @@ var (
 	registryMu           sync.Mutex
 )
 
-// GetOrCreateRelayManager returns an existing or creates a new RelayManager for the relay address
+// GetOrCreateRelayManager returns the RelayManager registered for the relay
+// address, or opens and registers one. A registered one that is reconnecting is
+// waited for, as long as one handshake may take, and then returned if it is
+// Active again, or else reported as an error. It is replaced only once it is
+// Closed or in Error.
 func GetOrCreateRelayManager(relayAddr net.UDPAddr, config *RelayManagerConfig) (*RelayManager, error) {
 	key := relayAddr.String()
+	cfg := DefaultRelayManagerConfig(relayAddr)
+	if config != nil {
+		cfg = *config
+	}
 
-	// Fast path: check if exists
-	if rm, ok := relayManagerRegistry.Load(key); ok {
-		if rm.State() == RelayStateActive || rm.State() == RelayStateReconnecting {
+	// Not under registryMu, which every other relay's caller needs.
+	for deadline := time.Now().Add(handshakeBudget(cfg.TransportConfig)); ; time.Sleep(10 * time.Millisecond) {
+		rm, ok := relayManagerRegistry.Load(key)
+		if !ok {
+			break
+		}
+		state := rm.State()
+		if state == RelayStateActive {
 			return rm, nil
+		}
+		if state == RelayStateClosed || state == RelayStateError {
+			break
+		}
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("relay %s is reconnecting: %s", key, state)
 		}
 	}
 
@@ -1647,19 +1678,14 @@ func GetOrCreateRelayManager(relayAddr net.UDPAddr, config *RelayManagerConfig) 
 
 	// Double-check after acquiring lock
 	if rm, ok := relayManagerRegistry.Load(key); ok {
-		if rm.State() == RelayStateActive || rm.State() == RelayStateReconnecting {
-			return rm, nil
+		if state := rm.State(); state != RelayStateClosed && state != RelayStateError {
+			return rm, nil // registered since the check above
 		}
 		// Clean up closed/errored manager
 		relayManagerRegistry.Delete(key)
 	}
 
 	// Create new manager
-	cfg := DefaultRelayManagerConfig(relayAddr)
-	if config != nil {
-		cfg = *config
-	}
-
 	rm := NewRelayManager(cfg)
 	if err := rm.Open(context.Background()); err != nil {
 		return nil, err
