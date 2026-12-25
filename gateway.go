@@ -608,6 +608,9 @@ func (g *Gateway) startKeepalive(relay string) {
 	g.lastData.Store(time.Now())
 	stop, done := make(chan struct{}), make(chan struct{})
 	g.keepaliveStop, g.keepaliveDone = stop, done
+	// droppedBefore is the drop count at the last wake-up that found new data,
+	// and dataBefore when that data came.
+	droppedBefore, dataBefore := g.drops.count.Load(), g.lastData.Load()
 
 	// `loopErr` is deliberately local: Open's named return is written by the
 	// read loop that called this, so assigning to it from here is a data race.
@@ -619,8 +622,6 @@ func (g *Gateway) startKeepalive(relay string) {
 		// line every intervalTime forever, which is the kind of noise that gets
 		// logging filtered out precisely when it is needed.
 		var stalled bool
-		// droppedBefore is the drop count when the relay last had data for us.
-		droppedBefore := g.drops.count.Load()
 		for {
 			// SLEEP FIRST. This loop used to run its body immediately on
 			// start. At that instant the Rust gateway was in Discovering (set
@@ -649,11 +650,11 @@ func (g *Gateway) startKeepalive(relay string) {
 				return
 			}
 			var loopErr error
-			if idle := time.Since(g.lastData.Load()); idle > g.intervalTime.Load() {
+			lastData := g.lastData.Load()
+			if idle := time.Since(lastData); idle > g.intervalTime.Load() {
 				if !stalled {
 					stalled = true
-					dropped, from := g.drops.load()
-					dropped -= droppedBefore
+					dropped, from := g.drops.since(droppedBefore)
 					slog.Warn("amt: no data from relay, re-sending discovery",
 						"relay", relay, "idle", idle,
 						"dropped_for_sender", dropped, "sender", from)
@@ -669,7 +670,9 @@ func (g *Gateway) startKeepalive(relay string) {
 					stalled = false
 					slog.Info("amt: relay data resumed", "relay", relay)
 				}
-				droppedBefore = g.drops.count.Load()
+				if !lastData.Equal(dataBefore) {
+					droppedBefore, dataBefore = g.drops.count.Load(), lastData
+				}
 				loopErr = g.refreshMembership()
 			}
 			if loopErr != nil {

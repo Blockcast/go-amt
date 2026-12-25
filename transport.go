@@ -252,19 +252,25 @@ func (d *senderDrops) fromRelay(msg []byte, from net.Addr, relays ...net.Addr) b
 	return false
 }
 
-func (d *senderDrops) load() (uint64, *net.UDPAddr) {
-	return d.count.Load(), d.last.Load()
+// since returns how many were dropped since the count was before, and the last
+// sender, nil when there is none.
+func (d *senderDrops) since(before uint64) (uint64, *net.UDPAddr) {
+	n := d.count.Load() - before
+	if n == 0 {
+		return 0, nil
+	}
+	return n, d.last.Load()
 }
 
-// explain adds to a handshake's err what was dropped since the count was since:
+// explain adds to a handshake's err what was dropped since the count was before:
 // a path that rewrites the relay's address or port otherwise ends in a bare
 // timeout.
-func (d *senderDrops) explain(err error, since uint64) error {
-	n, from := d.load()
-	if n == since {
+func (d *senderDrops) explain(err error, before uint64) error {
+	n, from := d.since(before)
+	if n == 0 {
 		return err
 	}
-	return fmt.Errorf("%w (dropped %d messages not from the relay's address and port, one from %v)", err, n-since, from)
+	return fmt.Errorf("%w (dropped %d messages not from the relay's address and port, one from %v)", err, n, from)
 }
 
 // namedRelay returns the address in a Relay Advertisement as it is, with the

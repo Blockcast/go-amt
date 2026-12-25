@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"strings"
@@ -287,6 +288,42 @@ func TestHandshakeErrorNamesTheDroppedSender(t *testing.T) {
 	wantSenderDrops(t, rm.Open(t.Context()), other)
 	if got := rm.Stats().SenderDrops; got != 7 {
 		t.Errorf("SenderDrops = %d, want 7", got)
+	}
+}
+
+// strayData is a Multicast Data message, and strayFrom a sender that is no relay.
+var (
+	strayData = []byte{byte(m.MulticastDataType), 0}
+	strayFrom = &net.UDPAddr{IP: net.IPv4(192, 0, 2, 9), Port: 9}
+)
+
+// The no-data warning counts what was dropped since the relay last sent data, from
+// the first silent keepalive interval on.
+func TestNoDataWarningCountsTheDrops(t *testing.T) {
+	for _, data := range []bool{false, true} {
+		t.Run(fmt.Sprintf("data after the drops=%v", data), func(t *testing.T) {
+			out := captureLogs(t)
+			fr := newFakeRelay(t) // its keepalive interval is 1s
+			rm := newTestManager(t, fr)
+			mustOpen(t, rm)
+			addr := fr.Addr()
+			for range 3 {
+				rm.drops.fromRelay(strayData, strayFrom, &addr)
+			}
+			if data {
+				rm.lastDataMessage.Store(time.Now())
+			}
+			waitFor(t, 10*time.Second, func() bool { return fr.discoveries.Load() > 1 }, "the reconnect")
+
+			got := out.String()
+			want := fmt.Sprintf("relay=%s dropped_for_sender=3 sender=%s", &addr, strayFrom)
+			if data && strings.Contains(got, "no data from relay") {
+				t.Errorf("a warning with nothing dropped since the last data\n%s", got)
+			}
+			if !data && !strings.Contains(got, want) {
+				t.Errorf("log does not say %q\n%s", want, got)
+			}
+		})
 	}
 }
 

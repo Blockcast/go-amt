@@ -1349,7 +1349,7 @@ func (rm *RelayManager) startLoops() {
 	generation := rm.loopGeneration
 	rm.loopsWG.Add(2)
 	go rm.readLoop(loopCtx, generation)
-	go rm.keepaliveLoop(loopCtx, generation)
+	go rm.keepaliveLoop(loopCtx, generation, rm.drops.count.Load(), rm.lastDataMessage.Load())
 }
 
 // stopLoops cancels the current generation. Transport closure during reconnect
@@ -1521,13 +1521,12 @@ func (rm *RelayManager) routeDataToSubscription(data []byte) {
 	})
 }
 
-// keepaliveLoop sends periodic keepalive requests
-func (rm *RelayManager) keepaliveLoop(ctx context.Context, generation uint64) {
+// keepaliveLoop sends periodic keepalive requests. droppedBefore is the drop count
+// at the last tick that found new data, and dataBefore when that data came.
+func (rm *RelayManager) keepaliveLoop(ctx context.Context, generation, droppedBefore uint64, dataBefore time.Time) {
 	defer rm.loopsWG.Done()
 	ticker := time.NewTicker(rm.intervalTime)
 	defer ticker.Stop()
-	// droppedBefore is the drop count at the last tick with current data.
-	droppedBefore := rm.drops.count.Load()
 
 	for {
 		if !rm.generationActive(generation) {
@@ -1542,18 +1541,21 @@ func (rm *RelayManager) keepaliveLoop(ctx context.Context, generation uint64) {
 			}
 
 			// Check if we've received data recently
-			if time.Since(rm.lastDataMessage.Load()) > rm.intervalTime*2 {
+			lastData := rm.lastDataMessage.Load()
+			if time.Since(lastData) > rm.intervalTime*2 {
 				// No data received: reconnectWithBackoff is the only recovery
 				// path so the reader is stopped before the handshake begins.
-				if dropped, from := rm.drops.load(); dropped > droppedBefore {
+				if dropped, from := rm.drops.since(droppedBefore); dropped > 0 {
 					slog.Warn("amt: no data from relay, reconnecting",
 						"relay", rm.config.TransportConfig.RelayAddr.String(),
-						"dropped_for_sender", dropped-droppedBefore, "sender", from)
+						"dropped_for_sender", dropped, "sender", from)
 				}
 				go rm.reconnectWithBackoff()
 				return
 			} else {
-				droppedBefore = rm.drops.count.Load()
+				if !lastData.Equal(dataBefore) {
+					droppedBefore, dataBefore = rm.drops.count.Load(), lastData
+				}
 				// Send keepalive request
 				request, err := rm.createRequest()
 				if err != nil {

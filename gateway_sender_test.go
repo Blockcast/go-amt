@@ -4,7 +4,9 @@ package amt
 
 import (
 	"bytes"
+	"fmt"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -103,6 +105,44 @@ func TestGatewayOpenErrorNamesTheDroppedSender(t *testing.T) {
 	}
 	t.Cleanup(gw.abortOpen)
 	wantSenderDrops(t, gw.Open(), other)
+}
+
+// TestNoDataWarningCountsTheDrops for the cgo Gateway, which warns also with
+// nothing dropped, and then names no sender.
+func TestGatewayStallWarningCountsTheDrops(t *testing.T) {
+	for _, data := range []bool{false, true} {
+		t.Run(fmt.Sprintf("data after the drops=%v", data), func(t *testing.T) {
+			out := captureLogs(t)
+			fr := newFakeRelay(t) // its keepalive interval is 1s
+			addr := fr.Addr()
+			gw := &Gateway{
+				RelayAddr:  &addr,
+				GroupAddr:  net.ParseIP("232.0.0.1"),
+				SourceAddr: net.ParseIP("192.0.2.1"),
+				MTU:        1500,
+			}
+			t.Cleanup(gw.abortOpen)
+			if err := gw.Open(); err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			for range 3 {
+				gw.fromRelay(strayData, strayFrom)
+			}
+			// A later Query can set a longer interval. The wake-up after 1s then finds
+			// no stall, and no new data either.
+			time.Sleep(50 * time.Millisecond) // let the keepalive go to sleep for 1s
+			gw.intervalTime.Store(1200 * time.Millisecond)
+			want := fmt.Sprintf("dropped_for_sender=3 sender=%s", strayFrom)
+			if data {
+				gw.lastData.Store(time.Now())
+				want = "dropped_for_sender=0 sender=<nil>"
+			}
+			waitFor(t, 10*time.Second, func() bool { return strings.Contains(out.String(), "no data from relay") }, "the stall warning")
+			if got := out.String(); !strings.Contains(got, want) {
+				t.Errorf("log does not say %q\n%s", want, got)
+			}
+		})
+	}
 }
 
 // TestRelayManagerFollowsAnAnycastRelay for the cgo Gateway, which discovers

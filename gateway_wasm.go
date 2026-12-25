@@ -44,7 +44,7 @@ type GatewayWASM struct {
 // SenderDrops returns how many Multicast Data messages ReadPacket ignored
 // because of their sender, and the last such sender, nil when there is none.
 func (g *GatewayWASM) SenderDrops() (uint64, *net.UDPAddr) {
-	return g.drops.load()
+	return g.drops.since(0)
 }
 
 // NewGatewayWASM creates a new WASM AMT gateway
