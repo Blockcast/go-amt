@@ -433,8 +433,7 @@ type RelayManager struct {
 
 	// All guarded by joinMu. requestOut is set from each Request to its Query: until
 	// then Linux before 7.4 refuses any Update, as it takes only the last Request's
-	// nonce. It is never set on the cgo path, whose Requests share one nonce. left
-	// holds the leaves that the next Query repeats, leavesPending counts the
+	// nonce. left holds the leaves that the next Query repeats, leavesPending counts the
 	// retransmissions not yet sent or abandoned, and heldRequest goes out after the
 	// next joins.
 	requestOut    bool
