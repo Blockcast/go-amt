@@ -482,7 +482,8 @@ func (rm *RelayManager) setState(state RelayState) bool {
 	return false
 }
 
-// Open initializes and connects the relay manager
+// Open initializes and connects the relay manager. When ctx ends, the manager
+// gives up its tunnel: it goes to Error, and each subscription is told and closed.
 func (rm *RelayManager) Open(ctx context.Context) error {
 	rm.mu.Lock()
 	defer rm.mu.Unlock()
@@ -498,9 +499,16 @@ func (rm *RelayManager) Open(ctx context.Context) error {
 		cancel() // that Close may have come before the Store
 	}
 
+	// Subscribe takes a ctx to mean that Open ran, so a failed one leaves none.
+	fail := func(err error) error {
+		cancel()
+		rm.ctx = nil
+		return err
+	}
+
 	candidates, err := rm.relayCandidates()
 	if err != nil {
-		return err
+		return fail(err)
 	}
 
 	// Try the relays in order. A source that publishes several AMTRELAY records
@@ -520,6 +528,8 @@ func (rm *RelayManager) Open(ctx context.Context) error {
 
 			// Start exactly one read/keepalive pair for the initial generation.
 			rm.startLoops()
+			// The loops only stop when ctx ends. This reports it.
+			context.AfterFunc(ctx, rm.reconnectWithBackoff)
 
 			return nil
 		}
@@ -530,7 +540,7 @@ func (rm *RelayManager) Open(ctx context.Context) error {
 		}
 	}
 
-	return lastErr
+	return fail(lastErr)
 }
 
 // relayCandidates lists the relays to try, in order: the configured one or, when
@@ -679,6 +689,9 @@ func (rm *RelayManager) Close() error {
 	if rm.transport != nil {
 		err := rm.transport.Close()
 		rm.waitLoops()
+		if errors.Is(err, net.ErrClosed) {
+			return nil // a reconnect that gave up closed it
+		}
 		return err
 	}
 
@@ -1729,15 +1742,22 @@ func (rm *RelayManager) reconnectWithBackoff() {
 		if !failed {
 			return
 		}
+		// The tunnel may still be up, or an attempt may have reopened the socket.
+		if rm.transport != nil {
+			rm.sendTeardown()
+			_ = rm.transport.Close()
+		}
 		rm.subMu.Lock()
 		subs := rm.allSubscriptions()
 		rm.subMu.Unlock()
 		for _, sub := range subs {
 			sub.setState(SubscriptionStateError)
-			if cb := sub.cb(); cb.OnError != nil {
+			// First, or an OnError that waits for the DataChan reader never returns.
+			sub.closeData()
+			// Skipped once Close has begun. Close does not wait for a call that got past this.
+			if cb := sub.cb(); cb.OnError != nil && rm.State() != RelayStateClosed {
 				cb.OnError(err)
 			}
-			sub.closeData()
 		}
 		return
 	}
@@ -1753,6 +1773,12 @@ func (rm *RelayManager) reconnectWithBackoff() {
 	rm.lastDataMessage.Store(now)
 	rm.startLoops()
 	rm.mu.Unlock()
+	// ctx may have ended during the last attempt, when its AfterFunc found this
+	// reconnect running.
+	if rm.ctx.Err() != nil {
+		go rm.reconnectWithBackoff()
+		return
+	}
 
 	// Restore the suspended subscriptions. The batch above restored any it found Joining.
 	rm.subscriptions.Range(func(key SubscriptionKey, sub *Subscription) bool {
