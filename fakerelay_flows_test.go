@@ -589,7 +589,13 @@ func TestReconnectTearsTheOldTunnelDown(t *testing.T) {
 func TestKeepaliveQueryReportingANewEndpointTearsTheOldTunnelDown(t *testing.T) {
 	for name, opts := range map[string][]fakeRelayOption{"ipv4": nil, "ipv6": {withIPv6()}} {
 		t.Run(name, func(t *testing.T) {
-			fr := newFakeRelay(t, append(opts, withGatewayAddress(), withRebinding(), withQueryIntervalCode(0x7f))...)
+			var beforeNext atomic.Pointer[[]byte] // sent once, ahead of the next answer
+			fr := newFakeRelay(t, append(opts, withGatewayAddress(), withRebinding(), withQueryIntervalCode(0x7f),
+				withBeforeAnswer(func(fr *fakeRelay, gateway *net.UDPAddr, _ []byte) {
+					if q := beforeNext.Swap(nil); q != nil {
+						_, _ = fr.conn.WriteToUDP(*q, gateway)
+					}
+				}))...)
 			rm := newTestManager(t, fr)
 			if err := rm.Open(context.Background()); err != nil {
 				t.Fatalf("Open: %v", err)
@@ -629,26 +635,42 @@ func TestKeepaliveQueryReportingANewEndpointTearsTheOldTunnelDown(t *testing.T) 
 					t.Fatalf("%s: Teardowns = %x\nwant %x", when, got, want)
 				}
 			}
-			// answerLate sends the Query from before the move that answers nonce, and
-			// returns once the read loop is done with it: at the data behind it.
+			// oldQuery is the Query from before the move that answers nonce.
+			oldQuery := func(nonce []byte) []byte {
+				return slices.Concat([]byte{0x04, 0x01}, first[2:8], nonce, fr.encapsulatedIGMPQuery(), first[12:])
+			}
+			// settle returns once the read loop is done with a late Query: at the data
+			// behind it. The Rust library answers such a Query, so its Update goes too.
+			settle := func() {
+				t.Helper()
+				before := rm.lastDataMessage.Load()
+				fr.SendData(testHarnessSource, testHarnessGroup, testHarnessPort, testHarnessPort, []byte("data"))
+				waitFor(t, 2*time.Second, func() bool { return rm.lastDataMessage.Load().After(before) }, "the data behind the late Query")
+				if IsCGOAvailable() {
+					if _, err := fr.WaitForUpdate(2 * time.Second); err != nil {
+						t.Fatalf("the Update for the late Query: %v", err)
+					}
+				}
+			}
 			answerLate := func(nonce []byte) {
 				t.Helper()
 				fr.mu.Lock()
 				gateway := fr.gateway
 				fr.mu.Unlock()
-				query := slices.Concat([]byte{0x04, 0x01}, first[2:8], nonce, fr.encapsulatedIGMPQuery(), first[12:])
-				if _, err := fr.conn.WriteToUDP(query, gateway); err != nil {
+				if _, err := fr.conn.WriteToUDP(oldQuery(nonce), gateway); err != nil {
 					t.Fatal(err)
 				}
-				before := rm.lastDataMessage.Load()
-				fr.SendData(testHarnessSource, testHarnessGroup, testHarnessPort, testHarnessPort, []byte("data"))
-				waitFor(t, 2*time.Second, func() bool { return rm.lastDataMessage.Load().After(before) }, "the data behind the late Query")
+				settle()
 			}
 
 			keepalive("endpoint moved")
 			keepalive("endpoint stayed")
 			answerLate(first[8:12])
 			keepalive("after a late copy of the first Query")
+			copied := oldQuery(first[8:12])
+			beforeNext.Store(&copied)
+			keepalive("a late copy of the first Query ahead of the answer")
+			settle()
 
 			fr.dropRequests.Store(1)
 			unanswered := sendRequest()
