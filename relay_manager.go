@@ -1589,7 +1589,9 @@ func (rm *RelayManager) keepaliveLoop(ctx context.Context, generation, droppedBe
 						"relay", rm.config.TransportConfig.RelayAddr.String(),
 						"dropped_for_sender", dropped, "sender", from)
 				}
-				rm.starved.Add(1)
+				if rm.subscriptions.Size() > 0 { // else there was no data to want
+					rm.starved.Add(1)
+				}
 				go rm.reconnectWithBackoff()
 				return
 			} else {
@@ -1695,7 +1697,7 @@ func (rm *RelayManager) reconnectWithBackoff() {
 		if err != nil && rm.ctx.Err() == nil {
 			slog.Warn("amt: cannot look up other relays", "relay", failed.String(), "error", err)
 		}
-		// A silent relay handshakes, so start after it: two cannot hide a third.
+		// A silent relay handshakes, so start after it, or two would hide a third.
 		if i := slices.IndexFunc(candidates, func(c net.UDPAddr) bool { return c.String() == failed.String() }); silent && i >= 0 {
 			candidates = slices.Concat(candidates[i+1:], candidates[:i])
 		}

@@ -1352,6 +1352,13 @@ func TestReconnectLeavesASilentRelay(t *testing.T) {
 	silent := newFakeRelay(t, withQueryIntervalCode(1))
 	other := newFakeRelay(t, withListenAddress(net.IPv4(127, 0, 0, 2)), withQueryIntervalCode(1))
 	rm := driadManager(t, make([]atomic.Bool, 2), silent, other)
+	// With nothing subscribed there is no data to want, so the relay is kept.
+	waitFor(t, 10*time.Second, func() bool { return silent.discoveries.Load() > rediscoverAfter+1 }, "reconnects with nothing subscribed")
+	if n := other.discoveries.Load(); n != 0 {
+		t.Fatalf("left the relay with nothing subscribed: %d Discoveries at the other", n)
+	}
+
+	before := silent.discoveries.Load()
 	sub := subscribeActive(t, rm, SubscriptionKey{Source: driadTestSource, Group: testHarnessGroup, Port: testHarnessPort})
 
 	deadline := time.After(30 * time.Second)
@@ -1370,8 +1377,8 @@ func TestReconnectLeavesASilentRelay(t *testing.T) {
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
-	if n := silent.requests.Load(); n < rediscoverAfter {
-		t.Errorf("left the first relay after %d Requests, want it given %d tries", n, rediscoverAfter)
+	if n := silent.discoveries.Load() - before; n < rediscoverAfter-1 {
+		t.Errorf("left the silent relay after %d reconnects at it, want %d", n, rediscoverAfter-1)
 	}
 
 	// Data restarts the count, so a source that pauses is not left early.
