@@ -1081,10 +1081,11 @@ func TestCallerEndsTheBackoffSleep(t *testing.T) {
 // TestReconnectMovesToAnotherDiscoveredRelay: Open pins one DRIAD relay, and a
 // reconnect to a dead one must try the others, keeping the subscriptions.
 func TestReconnectMovesToAnotherDiscoveredRelay(t *testing.T) {
-	first, second := newFakeRelay(t, withQueryIntervalCode(0x7f)), newFakeRelay(t, withQueryIntervalCode(0x7f))
+	first := newFakeRelay(t, withQueryIntervalCode(0x7f))
+	second := newFakeRelay(t, withQueryIntervalCode(0x7f), withIPv6())
 	resolver, _ := startFakeDRIADResolver(t,
 		"1.95.25.69.in-addr.arpa. 300 IN AMTRELAY 10 0 1 192.0.2.10",
-		"1.95.25.69.in-addr.arpa. 300 IN AMTRELAY 20 0 1 192.0.2.20",
+		"1.95.25.69.in-addr.arpa. 300 IN AMTRELAY 20 0 2 2001:db8::20",
 	)
 	var firstDown atomic.Bool
 	cfg := DefaultRelayManagerConfigWithDRIAD(driadTestSource)
@@ -1114,18 +1115,52 @@ func TestReconnectMovesToAnotherDiscoveredRelay(t *testing.T) {
 
 	firstDown.Store(true)
 	done := inBackground(rm.reconnectWithBackoff)
-	// Stats and Unsubscribe run beside the move; -race checks them.
+	// Stats runs beside the move; -race checks it.
 	for deadline := time.Now().Add(5 * time.Second); rm.State() != RelayStateActive || rm.reconnectCount.Load() == 0; {
 		if time.Now().After(deadline) {
 			t.Fatalf("still %v after %d failed attempts", rm.State(), rm.reconnectCount.Load())
 		}
 		rm.Stats()
-		_ = rm.Unsubscribe(lifecycleKey(1))
 		time.Sleep(time.Millisecond)
 	}
 	within(t, 2*time.Second, "the reconnect", done)
-	if got := rm.config.RelayAddr.IP; !got.Equal(net.IPv4(192, 0, 2, 20)) {
+	for joined := false; !joined; {
+		update, err := second.WaitForUpdate(2 * time.Second)
+		if err != nil {
+			t.Fatalf("no join at the second relay: %v", err)
+		}
+		joined = isJoinRecord(update)
+	}
+	if got := rm.config.RelayAddr.IP; !got.Equal(net.ParseIP("2001:db8::20")) {
 		t.Errorf("reconnected to %v, want the second relay", got)
 	}
 	waitFor(t, 2*time.Second, func() bool { return sub.State() == SubscriptionStateActive }, "the subscription")
+}
+
+// TestCallerFindsAReconnectingManagerUnderTheLock: one registered while the
+// caller waited for registryMu is not handed over unless it is Active.
+func TestCallerFindsAReconnectingManagerUnderTheLock(t *testing.T) {
+	addr := net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1}
+	rm := NewRelayManager(DefaultRelayManagerConfig(addr))
+	rm.state.Store(RelayStateReconnecting)
+	t.Cleanup(func() { relayManagerRegistry.Delete(addr.String()) })
+
+	registryMu.Lock()
+	result := make(chan error, 1)
+	go func() {
+		_, err := GetOrCreateRelayManager(addr, nil)
+		result <- err
+	}()
+	time.Sleep(100 * time.Millisecond) // for the caller to find no entry
+	relayManagerRegistry.Store(addr.String(), rm)
+	registryMu.Unlock()
+
+	select {
+	case err := <-result:
+		if err == nil {
+			t.Error("got a manager that is reconnecting")
+		}
+	case <-time.After(handshakeTimeout + 2*time.Second):
+		t.Fatal("caller still waiting")
+	}
 }

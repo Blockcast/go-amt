@@ -1784,11 +1784,14 @@ func GetOrCreateRelayManager(relayAddr net.UDPAddr, config *RelayManagerConfig) 
 
 	// Double-check after acquiring lock
 	if rm, ok := relayManagerRegistry.Load(key); ok {
-		if state := rm.State(); state != RelayStateClosed && state != RelayStateError {
-			return rm, nil // registered since the check above
+		switch state := rm.State(); state { // registered since the check above
+		case RelayStateActive:
+			return rm, nil
+		case RelayStateClosed, RelayStateError:
+			relayManagerRegistry.Delete(key)
+		default:
+			return nil, fmt.Errorf("relay %s is reconnecting: %s", key, state)
 		}
-		// Clean up closed/errored manager
-		relayManagerRegistry.Delete(key)
 	} else if awaited != nil && awaited.State() != RelayStateError {
 		return nil, fmt.Errorf("relay %s was closed while reconnecting", key)
 	}
