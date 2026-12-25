@@ -1345,3 +1345,64 @@ func TestReconnectOutlastsAnOutage(t *testing.T) {
 		})
 	}
 }
+
+// TestReconnectLeavesASilentRelay: a relay that completes every handshake and
+// sends no data passes each reconnect, so it has to be left for another one.
+func TestReconnectLeavesASilentRelay(t *testing.T) {
+	silent := newFakeRelay(t, withQueryIntervalCode(1))
+	other := newFakeRelay(t, withListenAddress(net.IPv4(127, 0, 0, 2)), withQueryIntervalCode(1))
+	rm := driadManager(t, make([]atomic.Bool, 2), silent, other)
+	// With nothing subscribed there is no data to want, so the relay is kept.
+	waitFor(t, 10*time.Second, func() bool { return silent.discoveries.Load() > rediscoverAfter+1 }, "reconnects with nothing subscribed")
+	if n := other.discoveries.Load(); n != 0 {
+		t.Fatalf("left the relay with nothing subscribed: %d Discoveries at the other", n)
+	}
+
+	before := silent.discoveries.Load()
+	sub := subscribeActive(t, rm, SubscriptionKey{Source: driadTestSource, Group: testHarnessGroup, Port: testHarnessPort})
+
+	deadline := time.After(30 * time.Second)
+	for got := false; !got; {
+		other.mu.Lock()
+		joined := other.gateway != nil
+		other.mu.Unlock()
+		if joined {
+			other.SendData(driadTestSource, testHarnessGroup, 4321, testHarnessPort, []byte("data"))
+		}
+		select {
+		case <-sub.DataChan():
+			got = true
+		case <-deadline:
+			t.Fatal("no data: the silent relay was never left")
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	if n := silent.discoveries.Load() - before; n < rediscoverAfter-1 {
+		t.Errorf("left the silent relay after %d reconnects at it, want %d", n, rediscoverAfter-1)
+	}
+
+	// Data restarts the count, so a source that pauses is not left early.
+	rm.starved.Store(rediscoverAfter - 1)
+	waitFor(t, 2*time.Second, func() bool {
+		other.SendData(driadTestSource, testHarnessGroup, 4321, testHarnessPort, []byte("data"))
+		return rm.starved.Load() == 0
+	}, "data to restart the count")
+}
+
+// TestSilentRelaysAreTriedInTurn: a starved move goes to the relay listed after
+// the current one, so two silent relays cannot hide a third.
+func TestSilentRelaysAreTriedInTurn(t *testing.T) {
+	relays := []*fakeRelay{
+		newFakeRelay(t, withQueryIntervalCode(0x7f)),
+		newFakeRelay(t, withListenAddress(net.IPv4(127, 0, 0, 2)), withQueryIntervalCode(0x7f)),
+		newFakeRelay(t, withListenAddress(net.IPv4(127, 0, 0, 3)), withQueryIntervalCode(0x7f)),
+	}
+	rm := driadManager(t, make([]atomic.Bool, 3), relays...)
+	for _, want := range []int{1, 2, 0} {
+		rm.starved.Store(rediscoverAfter)
+		within(t, 5*time.Second, "the reconnect", inBackground(rm.reconnectWithBackoff))
+		if got := rm.config.TransportConfig.RelayAddr.IP; !got.Equal(relays[want].loopback()) {
+			t.Fatalf("moved to %v, want %v", got, relays[want].loopback())
+		}
+	}
+}
