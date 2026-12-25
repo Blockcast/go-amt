@@ -1394,7 +1394,7 @@ func (rm *RelayManager) answerQuery(generation uint64, query []byte) {
 	if !rm.generationActive(generation) {
 		return
 	}
-	if _, _, err := rm.protocol.HandleQuery(query); err != nil {
+	if err := rm.handleKeepaliveQuery(query); err != nil {
 		return
 	}
 	// With nothing subscribed this sends no Update, and a Query left unanswered
@@ -1403,6 +1403,23 @@ func (rm *RelayManager) answerQuery(generation uint64, query []byte) {
 	if rm.protocol.State() == AMTStateQuerying {
 		_ = rm.sendCurrentState()
 	}
+}
+
+// handleKeepaliveQuery hands the Query to the protocol and, when it reports a
+// new gateway endpoint, tears the tunnel at the old one down. It holds joinMu:
+// an Update built in between would replace the tunnel the Teardown must name.
+func (rm *RelayManager) handleKeepaliveQuery(query []byte) error {
+	rm.joinMu.Lock()
+	defer rm.joinMu.Unlock()
+	if _, _, err := rm.protocol.HandleQuery(query); err != nil {
+		return err
+	}
+	if rebinder, ok := rm.protocol.(RebindTeardownReporter); ok {
+		if teardown, err := rebinder.CreateRebindTeardownMessage(); err == nil && teardown != nil {
+			_ = rm.transport.Send(teardown)
+		}
+	}
+	return nil
 }
 
 // routeDataToSubscription routes multicast data to the appropriate subscription

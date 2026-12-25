@@ -291,6 +291,49 @@ func TestCloseTearsTheTunnelDownAtARelayWithTheGatewayFlag(t *testing.T) {
 	}
 }
 
+// A keepalive Query reporting a new gateway endpoint owes a Teardown for the old
+// one, ahead of the Update (RFC 7450 section 5.2.3.7.1).
+func TestGatewayTearsTheOldTunnelDownWhenTheEndpointMoves(t *testing.T) {
+	fr := newFakeRelay(t, withGatewayAddress(), withRebinding(), withQueryIntervalCode(0x7f))
+	addr := fr.Addr()
+	gw := &Gateway{
+		RelayAddr:  &addr,
+		GroupAddr:  net.ParseIP("232.0.0.1"),
+		SourceAddr: net.ParseIP("192.0.2.1"),
+		MTU:        1500,
+		Timeout:    5 * time.Second,
+	}
+	if err := gw.Open(); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = gw.Close() })
+	if _, err := fr.WaitForUpdate(2 * time.Second); err != nil {
+		t.Fatalf("Open's Update: %v", err)
+	}
+	_, first := fr.waitTeardowns(0)
+
+	if err := gw.refreshMembership(); err != nil {
+		t.Fatalf("refreshMembership: %v", err)
+	}
+	if err := gw.conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatalf("SetReadDeadline: %v", err)
+	}
+	query := make([]byte, gw.MTU)
+	n, _, _, err := gw.conn.ReadFrom(query)
+	if err != nil {
+		t.Fatalf("the Query: %v", err)
+	}
+	if err := gw.handleMembershipQuery(query[:n]); err != nil {
+		t.Fatalf("handleMembershipQuery: %v", err)
+	}
+	if _, err := fr.WaitForUpdate(2 * time.Second); err != nil {
+		t.Fatalf("the keepalive's Update: %v", err)
+	}
+	if got, _ := fr.waitTeardowns(0); len(got) != 1 || !bytes.Equal(got[0], first) {
+		t.Errorf("Teardowns = %x\nwant one of %x", got, first)
+	}
+}
+
 // A connection closed while its handshake is in flight has joined by the time
 // Open sees it, so it must still leave.
 func TestCloseDuringTheHandshakeTearsTheTunnelDown(t *testing.T) {

@@ -212,6 +212,12 @@ func (g *GatewayWASM) handleMembershipQuery(data []byte) error {
 		return rejectedError("query nonce mismatch")
 	}
 
+	// RFC 7450 section 5.2.3.7.1: a new endpoint owes a Teardown for the old one,
+	// sent while its fields are still here. Best effort.
+	if endpointMoved(g.gatewayIP, g.gatewayPort, membershipQuery) {
+		_ = g.SendTeardown()
+	}
+
 	// Save response MAC for future updates
 	g.responseMac = membershipQuery.ResponseMAC[:]
 

@@ -1,6 +1,7 @@
 package amt
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/binary"
 	"fmt"
@@ -32,7 +33,9 @@ type PureGoProtocol struct {
 	// responseMAC and nonce; gatewayIP is nil when that Query had no G flag.
 	gatewayPort uint16
 	gatewayIP   []byte
-	mu          sync.Mutex
+	// The Teardown the last Query owes for the endpoint before it, or nil.
+	rebindTeardown []byte
+	mu             sync.Mutex
 }
 
 // NewPureGoProtocol creates a new pure Go protocol instance
@@ -159,6 +162,13 @@ func (p *PureGoProtocol) HandleQuery(data []byte) ([]byte, time.Duration, error)
 			State:   p.state,
 			Message: "query does not answer the last request",
 		}
+	}
+
+	// A new endpoint owes a Teardown for the old one, from the fields replaced
+	// below. After Initialize or Reset there is no MAC, so none is built.
+	p.rebindTeardown = nil
+	if endpointMoved(p.gatewayIP, p.gatewayPort, mqm) {
+		p.rebindTeardown, _ = p.teardownLocked()
 	}
 
 	// Store response MAC for later use
@@ -494,7 +504,24 @@ func (p *PureGoProtocol) CreateMembershipUpdate(igmpReport []byte) ([]byte, erro
 func (p *PureGoProtocol) CreateTeardownMessage() ([]byte, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	return p.teardownLocked()
+}
 
+// CreateRebindTeardownMessage implements RebindTeardownReporter.
+func (p *PureGoProtocol) CreateRebindTeardownMessage() ([]byte, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.rebindTeardown, nil
+}
+
+// endpointMoved reports whether q names a gateway endpoint other than ip and
+// port (RFC 7450 section 5.2.3.7.1). False unless both have the fields.
+func endpointMoved(ip []byte, port uint16, q *m.MembershipQueryMessage) bool {
+	return ip != nil && q.GatewayIPAddress != nil &&
+		(port != q.GatewayPortNumber || !bytes.Equal(ip, q.GatewayIPAddress))
+}
+
+func (p *PureGoProtocol) teardownLocked() ([]byte, error) {
 	if len(p.responseMAC) == 0 {
 		return nil, &ProtocolError{
 			State:   p.state,
