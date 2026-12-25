@@ -279,7 +279,8 @@ tunnel and a `ManagedConn` log none of the three,** so there an empty log proves
 
 1. **A test is green and the program still has the bug.** `test` and `race` do not compile `conn.go` and `gateway.go`. Only `cgo-test` does.
 2. **"It says tunnel, and nothing arrives."** On an IPv4 `MulticastConn`, read the log. `handshake failed`: nobody tries again (3.3).
-   `no data from relay`: the relay answered but sends nothing, and the library goes on asking.
+   `no data from relay`: the relay answered but sends nothing, and the library goes on asking. If `dropped_for_sender` is not 0,
+   messages do arrive, but not from the relay's address and port (`sender` names one): look for NAT or a load balancer on the path.
 3. **"It says native, but native is dead."** A `MulticastConn` in auto mode says so until the wait ends: 10 seconds, or `ProbeWindow` if that is longer (3.3).
    An IPv6 one goes on saying so when its tunnel failed too. The next read returns the error.
 4. **`IsUsingTunnel()` is false and packets stopped.** Native worked at the start. There is no switch later: 3.3.

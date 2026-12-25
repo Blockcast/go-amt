@@ -141,6 +141,19 @@ func TestGatewayStallWarningCountsTheDrops(t *testing.T) {
 			if got := out.String(); !strings.Contains(got, want) {
 				t.Errorf("log does not say %q\n%s", want, got)
 			}
+			// The first drop after a warning that named nobody is worth one more.
+			warnings := 1
+			gw.fromRelay(strayData, strayFrom)
+			if data {
+				warnings = 2
+				want = fmt.Sprintf("dropped_for_sender=1 sender=%s", strayFrom)
+				waitFor(t, 10*time.Second, func() bool { return strings.Contains(out.String(), want) }, "the warning that names the sender")
+			}
+			gw.fromRelay(strayData, strayFrom)
+			time.Sleep(2500 * time.Millisecond) // two more wake-ups
+			if n := strings.Count(out.String(), "no data from relay"); n != warnings {
+				t.Errorf("%d stall warnings, want %d\n%s", n, warnings, out.String())
+			}
 		})
 	}
 }

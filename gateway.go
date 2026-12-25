@@ -621,7 +621,8 @@ func (g *Gateway) startKeepalive(relay string) {
 		// every interval. A permanently unreachable relay would otherwise emit a
 		// line every intervalTime forever, which is the kind of noise that gets
 		// logging filtered out precisely when it is needed.
-		var stalled bool
+		// named is whether the warning of this stall has named a dropped sender.
+		var stalled, named bool
 		for {
 			// SLEEP FIRST. This loop used to run its body immediately on
 			// start. At that instant the Rust gateway was in Discovering (set
@@ -652,13 +653,15 @@ func (g *Gateway) startKeepalive(relay string) {
 			var loopErr error
 			lastData := g.lastData.Load()
 			if idle := time.Since(lastData); idle > g.intervalTime.Load() {
-				if !stalled {
-					stalled = true
-					dropped, from := g.drops.since(droppedBefore)
+				// Once more when the first drop comes after that warning: a path can
+				// start to rewrite the relay's address in the middle of a stall.
+				dropped, from := g.drops.since(droppedBefore)
+				if !stalled || dropped > 0 && !named {
 					slog.Warn("amt: no data from relay, re-sending discovery",
 						"relay", relay, "idle", idle,
 						"dropped_for_sender", dropped, "sender", from)
 				}
+				stalled, named = true, dropped > 0
 				// Reset and rediscover
 				g.handleMu.Lock()
 				g.saveGoodbye()
