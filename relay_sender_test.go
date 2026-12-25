@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -249,6 +251,147 @@ func TestHandshakeErrorNamesTheRejectedAnswer(t *testing.T) {
 	err := rm.Open(t.Context())
 	if !errors.Is(err, os.ErrDeadlineExceeded) || !strings.Contains(err.Error(), "last answer rejected") {
 		t.Errorf("Open = %v, want a timeout that names the rejected Advertisement", err)
+	}
+}
+
+// otherQuerySender makes a relay whose own Queries never arrive: each Request is
+// answered twice from another address instead.
+func otherQuerySender(t *testing.T) (fr, other *fakeRelay) {
+	t.Helper()
+	other = newFakeRelay(t)
+	fr = newFakeRelay(t, withQueryDelay(time.Hour), withBeforeAnswer(func(fr *fakeRelay, gateway *net.UDPAddr, msg []byte) {
+		if m.MessageType(msg[0]) == m.RequestType {
+			for range 2 {
+				_, _ = other.conn.WriteToUDP(fr.buildQuery(msg[4:8]), gateway)
+			}
+		}
+	}))
+	return fr, other
+}
+
+// wantSenderDrops fails unless err is the timeout of a handshake that dropped
+// the two Queries from other.
+func wantSenderDrops(t *testing.T, err error, other *fakeRelay) {
+	t.Helper()
+	want := "dropped 2 messages not from the relay's address and port, one from " + other.conn.LocalAddr().String()
+	if !errors.Is(err, os.ErrDeadlineExceeded) || !strings.Contains(err.Error(), want) {
+		t.Errorf("Open = %v\nwant a timeout that says %q", err, want)
+	}
+}
+
+func TestHandshakeErrorNamesTheDroppedSender(t *testing.T) {
+	fr, other := otherQuerySender(t)
+	cfg := DefaultRelayManagerConfig(fr.Addr())
+	cfg.TransportConfig.Timeout = 300 * time.Millisecond
+	rm := NewRelayManager(cfg)
+	t.Cleanup(func() { _ = rm.Close() })
+	rm.drops.count.Store(5) // from earlier: the error counts its own handshake only
+	wantSenderDrops(t, rm.Open(t.Context()), other)
+	if got := rm.Stats().SenderDrops; got != 7 {
+		t.Errorf("SenderDrops = %d, want 7", got)
+	}
+}
+
+// TestFailedReconnectIsLogged: a path can begin to rewrite the relay's address while
+// the tunnel is down, and only the attempt's error says so. Each failed attempt is
+// logged once; one that Close ends has not failed.
+func TestFailedReconnectIsLogged(t *testing.T) {
+	out := captureLogs(t)
+	other := newFakeRelay(t)
+	var rewritten atomic.Bool
+	fr := newFakeRelay(t, withQueryIntervalCode(0x7f), withQueryDelay(time.Hour),
+		withBeforeAnswer(func(fr *fakeRelay, gateway *net.UDPAddr, msg []byte) {
+			if m.MessageType(msg[0]) == m.RequestType {
+				from := fr
+				if rewritten.Load() {
+					from = other
+				}
+				_, _ = from.conn.WriteToUDP(fr.buildQuery(msg[4:8]), gateway)
+			}
+		}))
+	cfg := DefaultRelayManagerConfig(fr.Addr())
+	cfg.InitialBackoff, cfg.MaxBackoff = time.Hour, time.Hour
+	rm := NewRelayManager(cfg)
+	t.Cleanup(func() { _ = rm.Close() })
+	mustOpen(t, rm)
+	rewritten.Store(true)
+	rm.config.TransportConfig.Timeout = 300 * time.Millisecond
+	done := inBackground(rm.reconnectWithBackoff)
+	waitFailedAttempts(t, rm, 1)
+	rm.wake <- struct{}{}
+	waitFailedAttempts(t, rm, 2)
+	rm.config.TransportConfig.Timeout = time.Minute
+	rm.wake <- struct{}{}
+	waitFor(t, 5*time.Second, func() bool { return rm.State() == RelayStateRequesting }, "the third attempt")
+	_ = rm.Close()
+	within(t, 5*time.Second, "the reconnect", done)
+
+	addr := fr.Addr()
+	got := out.String()
+	for _, want := range []string{
+		fmt.Sprintf(`msg="amt: reconnect attempt failed" relay=%s error=`, &addr),
+		fmt.Sprintf("(dropped 1 messages not from the relay's address and port, one from %s)", other.conn.LocalAddr()),
+	} {
+		if n := strings.Count(got, want); n != 2 {
+			t.Errorf("log says %q %d times, want 2\n%s", want, n, got)
+		}
+	}
+}
+
+// TestReconnectClosedBeforeItsCancelIsNotLogged: Close sets Closed before it cancels
+// ctx, and an attempt can end in between.
+func TestReconnectClosedBeforeItsCancelIsNotLogged(t *testing.T) {
+	out := captureLogs(t)
+	var rm *RelayManager
+	_, rm = newHookedManager(t, &hookTransport{onSend: func(b []byte) error {
+		if m.MessageType(b[0]&0x0F) == m.TeardownType { // the reconnect's
+			rm.state.Store(RelayStateClosed)
+		}
+		return nil
+	}})
+	mustOpen(t, rm)
+	done := inBackground(rm.reconnectWithBackoff)
+	waitFailedAttempts(t, rm, 1)
+	_ = rm.Close()
+	within(t, 5*time.Second, "the reconnect", done)
+	if got := out.String(); strings.Contains(got, "reconnect attempt failed") {
+		t.Errorf("an attempt that Close ended is logged\n%s", got)
+	}
+}
+
+// strayData is a Multicast Data message, and strayFrom a sender that is no relay.
+var (
+	strayData = []byte{byte(m.MulticastDataType), 0}
+	strayFrom = &net.UDPAddr{IP: net.IPv4(192, 0, 2, 9), Port: 9}
+)
+
+// The no-data warning counts what was dropped since the relay last sent data, from
+// the first silent keepalive interval on.
+func TestNoDataWarningCountsTheDrops(t *testing.T) {
+	for _, data := range []bool{false, true} {
+		t.Run(fmt.Sprintf("data after the drops=%v", data), func(t *testing.T) {
+			out := captureLogs(t)
+			fr := newFakeRelay(t) // its keepalive interval is 1s
+			rm := newTestManager(t, fr)
+			mustOpen(t, rm)
+			addr := fr.Addr()
+			for range 3 {
+				rm.drops.fromRelay(strayData, strayFrom, &addr)
+			}
+			if data {
+				rm.lastDataMessage.Store(time.Now())
+			}
+			waitFor(t, 10*time.Second, func() bool { return fr.discoveries.Load() > 1 }, "the reconnect")
+
+			got := out.String()
+			want := fmt.Sprintf("relay=%s dropped_for_sender=3 sender=%s", &addr, strayFrom)
+			if data && strings.Contains(got, "no data from relay") {
+				t.Errorf("a warning with nothing dropped since the last data\n%s", got)
+			}
+			if !data && !strings.Contains(got, want) {
+				t.Errorf("log does not say %q\n%s", want, got)
+			}
+		})
 	}
 }
 

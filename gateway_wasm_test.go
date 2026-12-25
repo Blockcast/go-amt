@@ -475,6 +475,15 @@ func TestReadPacketChecksTheSender(t *testing.T) {
 			if got := read(&net.UDPAddr{IP: net.IPv4zero, Port: m.DefaultPort}, data("other")); got != "" {
 				t.Errorf("payload %q from the sender 0.0.0.0", got)
 			}
+			// Data from the other sender, before the join and after it where the
+			// relay's address is known, then from 0.0.0.0.
+			want := uint64(2)
+			if knownUDPAddr(relay) != nil {
+				want = 3
+			}
+			if n, from := gw.SenderDrops(); n != want || from == nil || !from.IP.IsUnspecified() {
+				t.Errorf("SenderDrops() = %d, %v; want %d, the last from 0.0.0.0", n, from, want)
+			}
 			if got := read(relay, data("relay")); got != "relay" {
 				t.Errorf("payload = %q, want the relay's", got)
 			}

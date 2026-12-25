@@ -61,7 +61,7 @@ https://github.com/Blockcast/docs-vault/wiki/go-amt#2-where-it-sits
 |---|---|---|
 | `MulticastConn` | one group, as a `net.PacketConn`. Blockcast's multicast sender and receiver use this one | `type MulticastConn struct {` (`conn.go:35`) |
 | `ManagedConn` | the same, and it also works without cgo. `blockcast-shreds`, `txfeed-sub` and the phones use it | `type ManagedConn struct {` (`managed_conn.go:26`) |
-| `RelayManager` | one tunnel to one relay. All `ManagedConn` of a process that name the same relay share it | `one per relay address` (`relay_manager.go:1743`) |
+| `RelayManager` | one tunnel to one relay. All `ManagedConn` of a process that name the same relay share it | `one per relay address` (`relay_manager.go:1764`) |
 | `DiscoverRelays` | finds the relays of a multicast source in DNS (3.4) | `func DiscoverRelays(ctx context.Context, config DRIADConfig)` (`driad.go:144`) |
 | `SetForcedReceiveBuffer` | raises a socket's receive buffer, and says so if the kernel gave less | `func SetForcedReceiveBuffer(fd int, bytes int) error` (`sockbuf_linux.go:20`) |
 | `WriteSegments`, `EnableGRO` | many datagrams in one system call, to send and to receive. On `ErrSegmentsUnsupported` or `ErrGROUnsupported`, go on without. After `EnableGRO`, one read slot can hold several datagrams: split it with `SegmentSize` | `func SegmentSize(oob []byte) int` (`gro.go:67`) |
@@ -109,7 +109,7 @@ timeout are in use, look for `relay=` and `timeout=` in the log line `amt: start
   returns the error. So does `MulticastConn.Open` with `AMTModeTunnel`. In auto mode an IPv4 `MulticastConn` only logs it: `IsUsingTunnel()` says true, a read that was waiting goes on
   waiting, and a new read gets "use of closed network connection". After a successful handshake, a silent relay is asked again and again. Only a
   `ManagedConn` that found its relay in DNS moves to another address: it asks DNS again after three failed attempts,
-  `const rediscoverAfter = 3` (`relay_manager.go:1590`).
+  `const rediscoverAfter = 3` (`relay_manager.go:1608`).
 - **From the tunnel back to native:** an IPv4 `MulticastConn` goes back at the first native packet,
   `mc.watchNativeV4()` (`conn.go:327`). IPv6 and `ManagedConn` do not go back.
 - **A tunnel cannot send:** `write not implemented for managed AMT tunnel` (`conn.go:853`).
@@ -164,7 +164,7 @@ The library logs with Go's `slog`; its lines start with `amt:`. What they say ab
 | Session broker | routes, limits and error codes between `blockcast-shreds` and the broker in Network-Operator-Portal. Any change needs a new schema string | `TransportSchema = "gateway.transport.v3"` (`broker/transport.go:79`) |
 | Delivery targets | with `--broker-url` the receiver sends to the targets that the broker names. **Nothing is then sent to `--dest-ip-ports`,** but `--delivery-wal` still does not start without it. Only one feed is allowed, and without a first answer it does not start | `SenderTransportSchema = "sender.transport.v1"` (`broker/delivery_targets.go:50`) |
 | Heartbeat | what a receiver reports every 30 seconds: its version, packets and loss, per feed. Off without `--broker-url` | `HeartbeatSchema = "blockcast.shred-gw-heartbeat.v1"` (`broker/heartbeat.go:79`) |
-| Delivery records | records for billing. `--delivery-wal` with `--delivery-records` writes them to a file; `--delivery-collector` also sends them to magma | `service CDNILogService {` (`receiver/delivery/cdnilog/cdni_log.proto:427`) |
+| Delivery records | records for billing. `--delivery-wal` with `--delivery-records` writes them to a file; `--delivery-collector` also sends them to magma | `service CDNILogService {` (`receiver/delivery/cdnilog/cdni_log.proto:379`) |
 
 ## 4. Build, test, run
 
@@ -235,8 +235,8 @@ look at this one and all others yourself.
 **Is your change in a program?** `go version -m <program> | grep go-amt` prints a version like `v0.5.1-0.<date>-<commit>`, or a tag. Then,
 in this repo: `git merge-base --is-ancestor <your commit> <that commit or tag> && echo yes`.
 
-**See a tunnel in the log:** `amt: starting relay handshake` (`gateway.go:357`), in auto mode after 10 seconds or more without a
-native packet, then `amt: relay handshake complete` (`gateway.go:489`) or `amt: relay handshake failed` (`gateway.go:331`). **An IPv6
+**See a tunnel in the log:** `amt: starting relay handshake` (`gateway.go:425`), in auto mode after 10 seconds or more without a
+native packet, then `amt: relay handshake complete` (`gateway.go:558`) or `amt: relay handshake failed` (`gateway.go:399`). **An IPv6
 tunnel and a `ManagedConn` log none of the three,** so there an empty log proves nothing. In code, ask
 `func (mc *ManagedConn) Stats()` (`managed_conn.go:901`), or on a `MulticastConn` `IsUsingTunnel()`: it has no `Stats`.
 
@@ -248,7 +248,7 @@ tunnel and a `ManagedConn` log none of the three,** so there an empty log proves
 
 | Path | Go files, with tests | What is there |
 |---|---|---|
-| root | 130 | package `amt`. Start at `amtmode.go`, which holds the whole decision between native and tunnel without a socket |
+| root | 131 | package `amt`. Start at `amtmode.go`, which holds the whole decision between native and tunnel without a socket |
 | `conn.go`, `gateway.go` | – | the real `MulticastConn`, and its IPv4 tunnel on the Rust library |
 | `managed_conn*.go`, `relay_manager.go`, `transport*.go`, `protocol_*.go`, `fragment.go` | – | the tunnel of `ManagedConn` and of IPv6. With cgo it uses Rust, `protocol_cgo.go`; without, `protocol_pure.go` |
 | `listen_*.go`, `probe.go`, `sockbuf*.go` | – | native joins per system, the wait for a first packet, socket buffers |
@@ -279,7 +279,8 @@ tunnel and a `ManagedConn` log none of the three,** so there an empty log proves
 
 1. **A test is green and the program still has the bug.** `test` and `race` do not compile `conn.go` and `gateway.go`. Only `cgo-test` does.
 2. **"It says tunnel, and nothing arrives."** On an IPv4 `MulticastConn`, read the log. `handshake failed`: nobody tries again (3.3).
-   `no data from relay`: the relay answered but sends nothing, and the library goes on asking.
+   `no data from relay`: the relay answered but sends nothing, and the library goes on asking. If `dropped_for_sender` is not 0,
+   messages do arrive, but not from the relay's address and port (`sender` names one): look for NAT or a load balancer on the path.
 3. **"It says native, but native is dead."** A `MulticastConn` in auto mode says so until the wait ends: 10 seconds, or `ProbeWindow` if that is longer (3.3).
    An IPv6 one goes on saying so when its tunnel failed too. The next read returns the error.
 4. **`IsUsingTunnel()` is false and packets stopped.** Native worked at the start. There is no switch later: 3.3.
