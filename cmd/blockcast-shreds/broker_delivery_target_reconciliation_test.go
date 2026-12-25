@@ -9,6 +9,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"math/big"
 	"net"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -296,8 +298,18 @@ func TestListenAndScoreStartsEmptyThenServesGrantedTarget(t *testing.T) {
 	defer sender.Close()
 
 	// The authoritative empty startup snapshot must not forward anything.
-	if _, err := sender.Write([]byte("before-grant")); err != nil {
-		t.Fatal(err)
+	// The HTTP endpoint answers before the feed socket is bound, and a write to
+	// the unbound port fails the next one: two good writes in a row mean it is.
+	for ok := 0; ok < 2; time.Sleep(10 * time.Millisecond) {
+		_, err := sender.Write([]byte("before-grant"))
+		switch {
+		case err == nil:
+			ok++
+		case errors.Is(err, syscall.ECONNREFUSED) && time.Now().Before(readyDeadline):
+			ok = 0
+		default:
+			t.Fatal(err)
+		}
 	}
 	if err := destination.SetReadDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
 		t.Fatal(err)
