@@ -551,6 +551,14 @@ func (g *Gateway) Open() (err error) {
 			} else if queryErr != nil {
 				return queryErr
 			}
+			// Both copies of a resent Request can be answered. The late one would pass
+			// for a new endpoint and end the live tunnel; one more Request, with its
+			// own nonce, gets it refused. A Query without the G flag names no endpoint.
+			if retries > 0 && msg[1]&0x01 != 0 && !g.leave.Load() {
+				if err := g.refreshMembership(); err != nil {
+					slog.Warn("amt: request after a retransmission failed", "relay", relay, "error", err)
+				}
+			}
 			// Only now. handleMembershipQuery has also had its chance to adopt
 			// the relay's own QQIC into intervalTime, so the first sleep is the
 			// interval the relay asked for rather than the 10s seed.
@@ -697,6 +705,14 @@ func (g *Gateway) refreshMembership() error {
 	return g.sendRequest()
 }
 
+// resendRequest writes the outstanding Request again.
+func (g *Gateway) resendRequest() error {
+	g.handleMu.Lock()
+	defer g.handleMu.Unlock()
+	_, err := g.conn.WriteTo(*g.outstanding.Load(), g.cm, g.dest())
+	return err
+}
+
 // stopKeepalive signals the keepalive goroutine to exit, so a gateway being torn
 // down does not leave one behind reconnecting to a relay nobody is listening to.
 //
@@ -822,6 +838,16 @@ func (g *Gateway) handleMembershipQuery(data []byte) error {
 		return fmt.Errorf("error decoding membership query: %w", err)
 	}
 
+	// The relay still sends to an endpoint this Query no longer reports, so that
+	// tunnel's Teardown goes ahead of the Update (RFC 7450 section 5.2.3.7.1).
+	teardown, err := rebindTeardown(g.handle)
+	if err != nil {
+		return err
+	}
+	if teardown != nil {
+		_, _ = g.conn.WriteTo(teardown, g.cm, g.dest())
+	}
+
 	if g.leave.Load() {
 		// No G flag: the relay does not support Teardown, so it gets a leave.
 		if !membershipQuery.HasGatewayAddress {
@@ -882,14 +908,15 @@ func (g *Gateway) Close() error {
 		}
 	}()
 
-	// One Request, resent with back-off until a Query answers it. The timer is
+	// One Request, resent with back-off until a Query answers it: the same bytes,
+	// as a new Request's nonce would refuse the answer to this one. The timer is
 	// not a read deadline, which would also end a read the caller has in progress.
 	timeout := time.After(5 * time.Second)
 	err := g.refreshMembership()
 	for wait := handshakeRetransmit; err == nil; wait *= 2 {
 		select {
 		case <-time.After(wait):
-			err = g.refreshMembership()
+			err = g.resendRequest()
 			continue
 		case err = <-errc:
 		case <-timeout:

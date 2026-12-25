@@ -119,8 +119,7 @@ func TestHandleQueryAcceptsOnlyTheRequestNonce(t *testing.T) {
 			if _, _, err := p.HandleQuery(query(other)); err == nil {
 				t.Error("a Query with another nonce was accepted on a live tunnel")
 			}
-			// The Rust library reuses the nonce for a tunnel's later Requests.
-			if r, err := p.CreateRequestMessage(false); err != nil || bytes.Equal(r[4:8], nonce) != (typ == ProtocolTypeCGO) {
+			if r, err := p.CreateRequestMessage(false); err != nil || bytes.Equal(r[4:8], nonce) {
 				t.Errorf("next Request = %x, %v; the first one's nonce was %x", r, err, nonce)
 			}
 			if u, err := p.CreateMembershipUpdate([]byte{0}); err != nil || !bytes.Equal(u[8:12], nonce) {

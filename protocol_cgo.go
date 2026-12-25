@@ -347,6 +347,35 @@ func (p *CGOProtocol) CreateTeardownMessage() ([]byte, error) {
 	return C.GoBytes(unsafe.Pointer(outMsg.data), C.int(outMsg.len)), nil
 }
 
+// CreateRebindTeardownMessage implements RebindTeardownReporter.
+func (p *CGOProtocol) CreateRebindTeardownMessage() ([]byte, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if p.handle == nil {
+		return nil, &ProtocolError{
+			State:   p.state,
+			Message: "protocol not initialized",
+		}
+	}
+	return rebindTeardown(p.handle)
+}
+
+// rebindTeardown is the Teardown for the old endpoint, owed after a Query that
+// reports a new one (RFC 7450 section 5.2.3.7.1), or nil.
+func rebindTeardown(handle C.amt_gateway_handle_t) ([]byte, error) {
+	var outMsg C.amt_buffer_t
+	if result := C.amt_gateway_rebind_teardown(handle, &outMsg); result != C.AMT_RESULT_OK {
+		return nil, fmt.Errorf("failed to build rebind teardown: error code %d", result)
+	}
+	if outMsg.data == nil {
+		return nil, nil
+	}
+	defer C.amt_buffer_free(outMsg)
+
+	return C.GoBytes(unsafe.Pointer(outMsg.data), C.int(outMsg.len)), nil
+}
+
 func (p *CGOProtocol) Reset() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
