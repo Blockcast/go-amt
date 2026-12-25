@@ -248,7 +248,7 @@ tunnel and a `ManagedConn` log none of the three,** so there an empty log proves
 
 | Path | Go files, with tests | What is there |
 |---|---|---|
-| root | 130 | package `amt`. Start at `amtmode.go`, which holds the whole decision between native and tunnel without a socket |
+| root | 131 | package `amt`. Start at `amtmode.go`, which holds the whole decision between native and tunnel without a socket |
 | `conn.go`, `gateway.go` | – | the real `MulticastConn`, and its IPv4 tunnel on the Rust library |
 | `managed_conn*.go`, `relay_manager.go`, `transport*.go`, `protocol_*.go`, `fragment.go` | – | the tunnel of `ManagedConn` and of IPv6. With cgo it uses Rust, `protocol_cgo.go`; without, `protocol_pure.go` |
 | `listen_*.go`, `probe.go`, `sockbuf*.go` | – | native joins per system, the wait for a first packet, socket buffers |
