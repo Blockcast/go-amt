@@ -90,6 +90,7 @@ type Gateway struct {
 	// relayNamed is the address in the last accepted Relay Advertisement, whether
 	// or not relayDest took it; see fromRelay. Atomic as relayDest is.
 	relayNamed atomic.Pointer[net.UDPAddr]
+	drops      senderDrops
 	// keepaliveStop wakes the keepalive goroutine out of its sleep;
 	// keepaliveDone is closed when it has returned. Both are nil until
 	// startKeepalive runs. stopKeepalive joins on keepaliveDone so the Rust
@@ -146,7 +147,7 @@ func (g *Gateway) adoptAdvertisedRelay(data []byte) {
 
 // fromRelay reports whether msg may have come from this gateway's relay.
 func (g *Gateway) fromRelay(msg []byte, from net.Addr) bool {
-	return fromRelay(msg, from, g.RelayAddr, g.dest(), g.relayNamed.Load())
+	return g.drops.fromRelay(msg, from, g.RelayAddr, g.dest(), g.relayNamed.Load())
 }
 
 // Version returns the Rust library version.
@@ -495,6 +496,7 @@ func (g *Gateway) Open() (err error) {
 				resendAt = time.Now().Add(handshakeRetransmit + rand.N(handshakeRetransmit<<retries-handshakeRetransmit+1))
 				continue
 			}
+			err = g.drops.explain(err, 0)
 			if lastAdvErr != nil && !advertised {
 				return fmt.Errorf(
 					"error reading from connection after %d retransmissions: %w (last advertisement rejected: %v)",
@@ -606,6 +608,9 @@ func (g *Gateway) startKeepalive(relay string) {
 	g.lastData.Store(time.Now())
 	stop, done := make(chan struct{}), make(chan struct{})
 	g.keepaliveStop, g.keepaliveDone = stop, done
+	// droppedBefore is the drop count at the last wake-up that found new data,
+	// and dataBefore when that data came.
+	droppedBefore, dataBefore := g.drops.count.Load(), g.lastData.Load()
 
 	// `loopErr` is deliberately local: Open's named return is written by the
 	// read loop that called this, so assigning to it from here is a data race.
@@ -616,7 +621,8 @@ func (g *Gateway) startKeepalive(relay string) {
 		// every interval. A permanently unreachable relay would otherwise emit a
 		// line every intervalTime forever, which is the kind of noise that gets
 		// logging filtered out precisely when it is needed.
-		var stalled bool
+		// named is whether the warning of this stall has named a dropped sender.
+		var stalled, named bool
 		for {
 			// SLEEP FIRST. This loop used to run its body immediately on
 			// start. At that instant the Rust gateway was in Discovering (set
@@ -645,12 +651,17 @@ func (g *Gateway) startKeepalive(relay string) {
 				return
 			}
 			var loopErr error
-			if idle := time.Since(g.lastData.Load()); idle > g.intervalTime.Load() {
-				if !stalled {
-					stalled = true
+			lastData := g.lastData.Load()
+			if idle := time.Since(lastData); idle > g.intervalTime.Load() {
+				// Once more when the first drop comes after that warning: a path can
+				// start to rewrite the relay's address in the middle of a stall.
+				dropped, from := g.drops.since(droppedBefore)
+				if !stalled || dropped > 0 && !named {
 					slog.Warn("amt: no data from relay, re-sending discovery",
-						"relay", relay, "idle", idle)
+						"relay", relay, "idle", idle,
+						"dropped_for_sender", dropped, "sender", from)
 				}
+				stalled, named = true, dropped > 0
 				// Reset and rediscover
 				g.handleMu.Lock()
 				g.saveGoodbye()
@@ -661,6 +672,9 @@ func (g *Gateway) startKeepalive(relay string) {
 				if stalled {
 					stalled = false
 					slog.Info("amt: relay data resumed", "relay", relay)
+				}
+				if !lastData.Equal(dataBefore) {
+					droppedBefore, dataBefore = g.drops.count.Load(), lastData
 				}
 				loopErr = g.refreshMembership()
 			}
