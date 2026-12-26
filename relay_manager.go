@@ -915,7 +915,7 @@ func (rm *RelayManager) UnsubscribeHolder(key SubscriptionKey, id uint64) error 
 		sub.cancel()
 	}
 	sub.closeData()
-	if rm.subscriptions.Size() == 0 {
+	if rm.subscriptions.Size() == 0 && rm.pendingJoins.Size() == 0 {
 		rm.forgetStarved()
 	}
 

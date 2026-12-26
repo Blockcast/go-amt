@@ -1568,7 +1568,18 @@ func TestReconnectLeavesASilentRelay(t *testing.T) {
 	time.Sleep(100 * time.Millisecond) // the last data is read
 	rm.starved.Store(rediscoverAfter - 1)
 	rm.quietMoves.Store(1)
+	next := SubscriptionKey{Source: driadTestSource, Group: testHarnessGroup, Port: testHarnessPort + 1}
+	if _, err := rm.Subscribe(next, SubscriptionCallbacks{}); err != nil {
+		t.Fatal(err)
+	}
 	if err := rm.Unsubscribe(sub.Key()); err != nil {
+		t.Fatal(err)
+	}
+	// A join not yet sent is still a subscription.
+	if s := rm.starved.Load(); s == 0 {
+		t.Error("forgot the count with a group still wanted")
+	}
+	if err := rm.Unsubscribe(next); err != nil {
 		t.Fatal(err)
 	}
 	if s, m := rm.starved.Load(), rm.quietMoves.Load(); s != 0 || m != 0 {
@@ -1595,6 +1606,9 @@ func TestSilentRelaysAreTriedInTurn(t *testing.T) {
 		}
 	}
 	reconnect(rediscoverAfter, 1)
+	if s := rm.starved.Load(); s != 0 {
+		t.Errorf("the new relay starts with %d starved reconnects against it", s)
+	}
 	reconnect(rediscoverAfter, 1) // once asked, the same count no longer moves
 	reconnect(2*rediscoverAfter, 2)
 	reconnect(4*rediscoverAfter-1, 2)
