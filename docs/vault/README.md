@@ -61,7 +61,7 @@ https://github.com/Blockcast/docs-vault/wiki/go-amt#2-where-it-sits
 |---|---|---|
 | `MulticastConn` | one group, as a `net.PacketConn`. Blockcast's multicast sender and receiver use this one | `type MulticastConn struct {` (`conn.go:35`) |
 | `ManagedConn` | the same, and it also works without cgo. `blockcast-shreds`, `txfeed-sub` and the phones use it | `type ManagedConn struct {` (`managed_conn.go:26`) |
-| `RelayManager` | one tunnel to one relay. All `ManagedConn` of a process that name the same relay share it | `one per relay address` (`relay_manager.go:1764`) |
+| `RelayManager` | one tunnel to one relay. All `ManagedConn` of a process that name the same relay share it | `one per relay address` (`relay_manager.go:1799`) |
 | `DiscoverRelays` | finds the relays of a multicast source in DNS (3.4) | `func DiscoverRelays(ctx context.Context, config DRIADConfig)` (`driad.go:144`) |
 | `SetForcedReceiveBuffer` | raises a socket's receive buffer, and says so if the kernel gave less | `func SetForcedReceiveBuffer(fd int, bytes int) error` (`sockbuf_linux.go:20`) |
 | `WriteSegments`, `EnableGRO` | many datagrams in one system call, to send and to receive. On `ErrSegmentsUnsupported` or `ErrGROUnsupported`, go on without. After `EnableGRO`, one read slot can hold several datagrams: split it with `SegmentSize` | `func SegmentSize(oob []byte) int` (`gro.go:67`) |
@@ -109,7 +109,7 @@ timeout are in use, look for `relay=` and `timeout=` in the log line `amt: start
   returns the error. So does `MulticastConn.Open` with `AMTModeTunnel`. In auto mode an IPv4 `MulticastConn` only logs it: `IsUsingTunnel()` says true, a read that was waiting goes on
   waiting, and a new read gets "use of closed network connection". After a successful handshake, a silent relay is asked again and again. Only a
   `ManagedConn` that found its relay in DNS moves to another address: it asks DNS again after three failed attempts,
-  `const rediscoverAfter = 3` (`relay_manager.go:1608`).
+  `const rediscoverAfter = 3` (`relay_manager.go:1628`).
 - **From the tunnel back to native:** an IPv4 `MulticastConn` goes back at the first native packet,
   `mc.watchNativeV4()` (`conn.go:327`). IPv6 and `ManagedConn` do not go back.
 - **A tunnel cannot send:** `write not implemented for managed AMT tunnel` (`conn.go:853`).
