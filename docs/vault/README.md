@@ -235,8 +235,8 @@ look at this one and all others yourself.
 **Is your change in a program?** `go version -m <program> | grep go-amt` prints a version like `v0.5.1-0.<date>-<commit>`, or a tag. Then,
 in this repo: `git merge-base --is-ancestor <your commit> <that commit or tag> && echo yes`.
 
-**See a tunnel in the log:** `amt: starting relay handshake` (`gateway.go:425`), in auto mode after 10 seconds or more without a
-native packet, then `amt: relay handshake complete` (`gateway.go:558`) or `amt: relay handshake failed` (`gateway.go:399`). **An IPv6
+**See a tunnel in the log:** `amt: starting relay handshake` (`gateway.go:426`), in auto mode after 10 seconds or more without a
+native packet, then `amt: relay handshake complete` (`gateway.go:559`) or `amt: relay handshake failed` (`gateway.go:400`). **An IPv6
 tunnel and a `ManagedConn` log none of the three,** so there an empty log proves nothing. In code, ask
 `func (mc *ManagedConn) Stats()` (`managed_conn.go:901`), or on a `MulticastConn` `IsUsingTunnel()`: it has no `Stats`.
 
