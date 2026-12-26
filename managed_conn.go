@@ -165,6 +165,11 @@ func (mc *ManagedConn) Open() error {
 
 	hasRelay := relayMatchesGroup(mc.RelayAddr, mc.GroupAddr)
 	probeWindow, relayHandshakeTimeout := resolveTimeouts(mc.Timeout, mc.ProbeWindow, mc.RelayHandshakeTimeout)
+	// Only an explicit ProbeWindow may shorten the probe. A short legacy Timeout
+	// has always probed for MinUsefulProbeWindow, and callers rely on that.
+	if mc.ProbeWindow == 0 && probeWindow < MinUsefulProbeWindow {
+		probeWindow = 0
+	}
 	plan := planManagedOpen(mc.Mode, hasRelay, mc.EnableDRIAD, probeWindow)
 	useDRIAD := plan.UseDRIAD
 

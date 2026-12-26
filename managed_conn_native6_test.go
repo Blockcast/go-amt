@@ -182,7 +182,7 @@ func TestManagedConnProbesIPv6Group(t *testing.T) {
 	}
 	open := func(t *testing.T) *ManagedConn {
 		mc := &ManagedConn{SrcAddr: v6Source, GroupAddr: v6Groups[0], GroupPort: v6Port, RelayAddr: fr.Addr(),
-			Timeout: 2 * time.Second, Mode: AMTModeAuto}
+			ProbeWindow: 2 * time.Second, RelayHandshakeTimeout: 2 * time.Second, Mode: AMTModeAuto}
 		t.Cleanup(func() { _ = mc.Close() })
 		if err := mc.Open(); err != nil {
 			t.Fatalf("Open: %v", err)
