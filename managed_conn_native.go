@@ -20,7 +20,7 @@ import (
 // means the plan did not probe; a non-nil one is owed to the caller.
 //
 // It deliberately returns the socket instead of assigning mc.nativeConn. The
-// probe blocks for plan.Window, floored at MinUsefulProbeWindow, so Open runs
+// probe blocks for plan.Window, which can be seconds, so Open runs
 // this outside mc.mu and installs the result under the lock afterwards. A helper
 // that wrote the field itself would force the entire window inside the exclusive
 // section — which is what made Close block for ten seconds (Ally review on

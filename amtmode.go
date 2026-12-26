@@ -111,7 +111,8 @@ type probePlan struct {
 	Probe bool
 
 	// Window is how long to wait for native traffic. Only meaningful when Probe
-	// is true, and never shorter than MinUsefulProbeWindow.
+	// is true. planProbe never goes below MinUsefulProbeWindow; see
+	// planManagedOpen for the one path that does.
 	Window time.Duration
 
 	// TunnelOnFailure reports whether the native join should be torn down in
@@ -200,6 +201,14 @@ type managedPlan struct {
 	Probe probePlan
 }
 
+// minManagedProbeWindow is the shortest configured probe window the managed
+// (phone) path honours below MinUsefulProbeWindow. A phone opens several
+// channels at startup and each one with no native path costs the whole window. A
+// window shorter than the source's send interval tunnels a channel that could
+// have stayed native, and fails Open if no relay answers. Anything shorter than
+// this is treated as misconfiguration and raised as usual.
+const minManagedProbeWindow = time.Second
+
 // planManagedOpen decides how ManagedConn.Open should approach a group.
 //
 // Extracted as a pure function for the same reason planProbe was: ManagedConn's
@@ -207,17 +216,15 @@ type managedPlan struct {
 // be separable from the act to be testable at all. It was untested when it
 // carried the BLO-28640 defect (Ally review on go-amt#49).
 func planManagedOpen(mode AMTMode, hasRelay, enableDRIAD bool, probeWindow time.Duration) managedPlan {
-	// DRIAD means the relay address is not known yet. Discovery is the whole
-	// point of the mode, so there is no local native-vs-tunnel decision to make
-	// and the native socket is not attempted. Preserved as-is; the BLO-28640
-	// defect was never on this branch.
-	if enableDRIAD && !hasRelay {
-		return managedPlan{UseDRIAD: true}
+	// With DRIAD the relay address is not known yet, but there is still a tunnel
+	// to fall back to, so native is tried first here too (BLO-61108).
+	plan := planProbe(mode, hasRelay || enableDRIAD, probeWindow)
+	if plan.Probe && probeWindow >= minManagedProbeWindow && probeWindow < plan.Window {
+		plan.Window = probeWindow
 	}
 
-	plan := planProbe(mode, hasRelay, probeWindow)
-
 	return managedPlan{
+		UseDRIAD:      enableDRIAD && !hasRelay,
 		AttemptNative: plan.attemptNative(),
 		Probe:         plan,
 	}

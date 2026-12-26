@@ -81,13 +81,13 @@ So there are two IPv4 tunnels, `Gateway` and `RelayManager`. A fix in one does n
 
 | Field | What it does, and what unset means | Cited |
 |---|---|---|
-| `IFace`, `SrcAddr` | set both. A `MulticastConn` with a relay and no `IFace` can panic. A `ManagedConn` without `SrcAddr` does not open | `AMT source and group must be addresses of one family` (`managed_conn.go:273`) |
+| `IFace`, `SrcAddr` | set both. A `MulticastConn` with a relay and no `IFace` can panic. A `ManagedConn` without `SrcAddr` does not open | `AMT source and group must be addresses of one family` (`managed_conn.go:278`) |
 | `RelayAddr` | the relay. Unset means native only. So does a relay of the other IP family than the group | `return (relay.IP.To4() != nil) == group.Is4()` (`amtmode.go:19`) |
 | `Mode` | unset is `AMTModeAuto`: native first, then the tunnel. `AMTModeNative` never tunnels. `AMTModeTunnel` never tries native, but does if there is no relay | `AMTModeAuto AMTMode = iota` (`amtmode.go:54`) |
-| `ProbeWindow` | how long to wait for a native packet. **Anything below 10 seconds becomes 10 seconds**, unset too | `if window < MinUsefulProbeWindow {` (`amtmode.go:157`) |
+| `ProbeWindow` | how long to wait for a native packet. **Anything below 10 seconds becomes 10 seconds**, unset too. `ManagedConn` (and so phones) keeps a value of 1 second or more, if set here rather than through `Timeout` | `if window < MinUsefulProbeWindow {` (`amtmode.go:158`) |
 | `RelayHandshakeTimeout` | how long the relay may take to answer. **Below 2 seconds counts as unset**, and unset is 10 seconds | `if timeout < MinRelayHandshakeTimeout {` (`amtmode.go:100`) |
 | `Timeout` | deprecated. It fills whichever of the two above is unset | `if probeWindow == 0 {` (`amtmode.go:31`) |
-| `EnableDRIAD` | find the relay in DNS. Used only when no usable `RelayAddr` is set. Then native is **not** tried, whatever `Mode` says | `return managedPlan{UseDRIAD: true}` (`amtmode.go:215`) |
+| `EnableDRIAD` | find the relay in DNS. Used only when no usable `RelayAddr` is set. It counts as a relay, so `Mode` applies: native first in auto, only native in `AMTModeNative`, only the tunnel in `AMTModeTunnel` | `planProbe(mode, hasRelay \|\| enableDRIAD, probeWindow)` (`amtmode.go:221`) |
 | the same, on the real `MulticastConn` | `Open` fails, unless a `RelayAddr` is set too | `EnableDRIAD is only supported by the managed mobile path` (`conn.go:132`) |
 | `Filter` | a packet filter on the native Linux socket. Refused when the plan could end in a tunnel, and on phones. macOS ignores it | `Filter requires AMTModeNative or no relay` (`amtmode.go:25`) |
 | `RcvBufBytes`, `SndBufBytes` | the socket buffers. Without `CAP_NET_ADMIN` the kernel's `rmem_max` or `wmem_max` is the limit, and a warning is logged | `slog.Warn("amt: udp receive buffer clamped",` (`sockbuf.go:63`) |
@@ -104,7 +104,7 @@ timeout are in use, look for `relay=` and `timeout=` in the log line `amt: start
 - **If the system refuses the native join, `MulticastConn.Open` fails** and does not try the tunnel, for example because `SrcAddr` is not an
   address of `IFace`: `failed to create conn %s on %s` (`conn.go:243`). A `ManagedConn` goes on to the relay.
 - **One native packet in that window settles it.** If native stops later, the library does not start the tunnel. On a
-  `ManagedConn` the caller can: `func (mc *ManagedConn) MoveToTunnel(` (`managed_conn.go:361`).
+  `ManagedConn` the caller can: `func (mc *ManagedConn) MoveToTunnel(` (`managed_conn.go:366`).
 - **A failed handshake is not tried again** until the caller closes the connection and opens a new one. `ManagedConn.Open`
   returns the error. So does `MulticastConn.Open` with `AMTModeTunnel`. In auto mode an IPv4 `MulticastConn` only logs it: `IsUsingTunnel()` says true, a read that was waiting goes on
   waiting, and a new read gets "use of closed network connection". After a successful handshake, a silent relay is asked again and again. Only a
@@ -238,7 +238,7 @@ in this repo: `git merge-base --is-ancestor <your commit> <that commit or tag> &
 **See a tunnel in the log:** `amt: starting relay handshake` (`gateway.go:425`), in auto mode after 10 seconds or more without a
 native packet, then `amt: relay handshake complete` (`gateway.go:558`) or `amt: relay handshake failed` (`gateway.go:399`). **An IPv6
 tunnel and a `ManagedConn` log none of the three,** so there an empty log proves nothing. In code, ask
-`func (mc *ManagedConn) Stats()` (`managed_conn.go:901`), or on a `MulticastConn` `IsUsingTunnel()`: it has no `Stats`.
+`func (mc *ManagedConn) Stats()` (`managed_conn.go:906`), or on a `MulticastConn` `IsUsingTunnel()`: it has no `Stats`.
 
 **Blockcast staff:** how a change reaches the sender and the receiver, what runs now and how to go back is in the wiki, on the pages
 [multicast](https://github.com/Blockcast/docs-vault/wiki/multicast#5-deployment) and
