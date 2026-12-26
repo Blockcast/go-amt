@@ -12,6 +12,7 @@ package amt
 */
 import "C"
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	m "github.com/blockcast/go-amt/messages"
@@ -81,7 +82,7 @@ type Gateway struct {
 	// goroutine sends both kinds too.
 	outstanding atomic.Pointer[[]byte]
 	// relayDest is the unicast relay address taken from the Relay
-	// Advertisement, nil until one arrives. See dest.
+	// Advertisement, nil until one names another address than RelayAddr. See dest.
 	//
 	// Atomic for the same reason leave and intervalTime are: the read loop
 	// writes it from handleRelayAdvertisement, while the keepalive goroutine
@@ -104,8 +105,9 @@ type Gateway struct {
 	// keepalive Request can no longer land in between and fail with
 	// InvalidState ("failed to request membership: 2", BLO-47396).
 	handleMu sync.Mutex
-	// owed ends the tunnel the last rediscovery reset, nil once sent. It is
-	// left unused if the same relay takes the tunnel back. Guarded by handleMu.
+	// owed ends the tunnel the last rediscovery reset, nil once sent, or once a
+	// Query shows that the same relay sees it at the same endpoint. Guarded by
+	// handleMu.
 	owed         *goodbye
 	responseMac  [6]byte
 	requestNonce uint32
@@ -140,9 +142,8 @@ func (g *Gateway) dest() net.Addr {
 func (g *Gateway) adoptAdvertisedRelay(data []byte) {
 	g.relayNamed.Store(namedRelay(data, g.RelayAddr))
 	discovered, _ := g.RelayAddr.(*net.UDPAddr)
-	if dest := advertisedRelayDest(data, discovered); dest != nil {
-		g.relayDest.Store(dest)
-	}
+	// Stored even when nil: the relay an earlier advertisement named may be gone.
+	g.relayDest.Store(advertisedRelayDest(data, discovered))
 }
 
 // fromRelay reports whether msg may have come from this gateway's relay.
@@ -694,7 +695,19 @@ func (g *Gateway) startKeepalive(relay string) {
 func (g *Gateway) refreshMembership() error {
 	g.handleMu.Lock()
 	defer g.handleMu.Unlock()
-	return g.sendRequest()
+	// A rediscovery lost a datagram while old data still arrives: the library
+	// refuses a new Request here, so resend what is outstanding, with its nonce.
+	var to net.Addr
+	switch C.amt_gateway_state(g.handle) {
+	case C.AMT_STATE_DISCOVERING:
+		to = g.RelayAddr
+	case C.AMT_STATE_REQUESTING:
+		to = g.dest()
+	default:
+		return g.sendRequest()
+	}
+	_, err := g.conn.WriteTo(*g.outstanding.Load(), g.cm, to)
+	return err
 }
 
 // stopKeepalive signals the keepalive goroutine to exit, so a gateway being torn
@@ -822,6 +835,21 @@ func (g *Gateway) handleMembershipQuery(data []byte) error {
 		return fmt.Errorf("error decoding membership query: %w", err)
 	}
 
+	// The first Query after a rediscovery. If it reports another gateway endpoint
+	// than the saved Teardown names, the old tunnel is not the one this Query is
+	// for and would be left to time out (RFC 7450 section 5.2.3.7.1). Both
+	// messages end in the 18 bytes of port and address.
+	if g.owed != nil {
+		old := g.owed.msg
+		if m.MessageType(old[0]) == m.TeardownType && membershipQuery.HasGatewayAddress &&
+			!bytes.Equal(old[len(old)-18:], data[len(data)-18:]) {
+			if err := g.sendOwed(); err != nil {
+				slog.Warn("amt: could not end the tunnel at the previous endpoint", "error", err)
+			}
+		}
+		g.owed = nil
+	}
+
 	if g.leave.Load() {
 		// No G flag: the relay does not support Teardown, so it gets a leave.
 		if !membershipQuery.HasGatewayAddress {
@@ -900,6 +928,15 @@ func (g *Gateway) Close() error {
 	// The goroutine above may still be blocked in ReadFrom and will call into the
 	// handle when it returns. Close the socket to unblock it, and wait for it to
 	// finish before freeing.
+	// No Query answered, or the Request could not be written: end the tunnel with
+	// what the last Query gave. After an answered one the conn is closed already.
+	g.handleMu.Lock()
+	g.saveGoodbye()
+	_ = g.conn.SetWriteDeadline(time.Time{}) // the caller's may have passed
+	if errOwed := g.sendOwed(); err == nil && !errors.Is(errOwed, net.ErrClosed) {
+		err = errOwed
+	}
+	g.handleMu.Unlock()
 	errClose := g.conn.Close()
 	<-errc
 	g.freeHandle()
@@ -921,6 +958,7 @@ func (g *Gateway) closeIfNotActive() (closed bool, err error) {
 	g.handleMu.Lock()
 	active := C.amt_gateway_state(g.handle) == C.AMT_STATE_ACTIVE
 	if !active {
+		_ = g.conn.SetWriteDeadline(time.Time{}) // the caller's may have passed
 		err = g.sendOwed()
 	}
 	g.handleMu.Unlock() // freeHandle takes it

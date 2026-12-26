@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"os"
 	"testing"
 	"time"
 
@@ -447,6 +448,150 @@ func TestRediscoveryEndsTheTunnelAtAReplacedRelay(t *testing.T) {
 			if tc.moved {
 				if got, _ := next.waitTeardowns(0); len(got) != 0 {
 					t.Errorf("the second relay, which holds no tunnel yet, got Teardowns %x", got)
+				}
+			}
+		})
+	}
+}
+
+// Close must end the tunnel when its own Request gets no Query, and when a
+// deadline the caller set keeps the Request from being written.
+func TestCloseWithoutAQueryEndsTheTunnel(t *testing.T) {
+	unanswered := func(_ *testing.T, fr *fakeRelay, _ *Gateway) { fr.dropRequests.Store(1 << 30) }
+	for _, tc := range []struct {
+		name     string
+		opts     []fakeRelayOption
+		sabotage func(*testing.T, *fakeRelay, *Gateway)
+	}{
+		{"unanswered Request", []fakeRelayOption{withGatewayAddress()}, unanswered},
+		{"unanswered Request, no Teardown support", nil, unanswered},
+		{"deadline passed", []fakeRelayOption{withGatewayAddress()}, func(_ *testing.T, _ *fakeRelay, gw *Gateway) {
+			_ = gw.conn.SetDeadline(time.Now().Add(-time.Second))
+		}},
+		// QQIC 0x05: the gateway rediscovers after 500ms without data.
+		{"deadline passed during a rediscovery", []fakeRelayOption{withGatewayAddress(), withQueryIntervalCode(0x05)},
+			func(t *testing.T, fr *fakeRelay, gw *Gateway) {
+				before := fr.discoveries.Load()
+				fr.dropDiscoveries.Store(1 << 30)
+				waitFor(t, 2*time.Second, func() bool { return fr.discoveries.Load() > before }, "the rediscovery")
+				_ = gw.conn.SetDeadline(time.Now().Add(-time.Second))
+			}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fr := newFakeRelay(t, tc.opts...)
+			gw := openTestGateway(t, fr)
+			fr.waitUpdates(1)
+			_, spec := fr.waitTeardowns(0)
+			<-fr.updateCh // Open's join
+			tc.sabotage(t, fr, gw)
+
+			// A passed write deadline is still reported; the goodbye must go out anyway.
+			if err := gw.Close(); err != nil && !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatalf("Close: %v", err)
+			}
+			if tc.opts != nil {
+				if got, _ := fr.waitTeardowns(1); len(got) != 1 || !bytes.Equal(got[0], spec) {
+					t.Errorf("Teardowns = %x\nwant one of %x", got, spec)
+				}
+				return
+			}
+			u, err := fr.WaitForUpdate(2 * time.Second)
+			if err != nil {
+				t.Fatalf("Close sent no leave: %v", err)
+			}
+			if rt, _, _ := firstRecord(u); rt != m.IGMPv3BlockOldSources {
+				t.Errorf("Close sent record type %d, want BLOCK_OLD_SOURCES", rt)
+			}
+		})
+	}
+}
+
+// A rediscovery reaches the same relay. From a new endpoint the old tunnel is
+// ended; from an unchanged one it is reused.
+func TestRediscoveryFromANewEndpointEndsTheOldTunnel(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts []fakeRelayOption
+		want int
+	}{
+		{"new endpoint", []fakeRelayOption{withRebinding()}, 1},
+		{"unchanged endpoint", nil, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// QQIC 0x05: a 500ms keepalive.
+			fr := newFakeRelay(t, append(tc.opts, withGatewayAddress(), withQueryIntervalCode(0x05))...)
+			gw := openTestGateway(t, fr)
+			fr.waitUpdates(1)
+			_, spec := fr.waitTeardowns(0)
+
+			readAnswer(t, gw, m.RelayAdvertisementType, gw.handleRelayAdvertisement)
+			readAnswer(t, gw, m.MembershipQueryType, gw.handleMembershipQuery)
+			// A Teardown would have been sent before this Update.
+			fr.waitUpdates(2)
+			if tc.want > 0 {
+				fr.waitTeardowns(tc.want)
+			}
+			got, _ := fr.waitTeardowns(0)
+			if len(got) != tc.want || tc.want == 1 && !bytes.Equal(got[0], spec) {
+				t.Errorf("Teardowns = %x\nwant %d of %x", got, tc.want, spec)
+			}
+			if err := gw.Close(); err != nil {
+				t.Errorf("Close: %v", err)
+			}
+		})
+	}
+}
+
+// readAnswer takes the next datagram, which must be of type want, and handles it
+// as a caller's read would.
+func readAnswer(t *testing.T, gw *Gateway, want m.MessageType, handle func([]byte) error) {
+	t.Helper()
+	if err := gw.conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatalf("SetReadDeadline: %v", err)
+	}
+	buf := make([]byte, gw.MTU)
+	n, _, _, err := gw.conn.ReadFrom(buf)
+	if err != nil || determineAMTmessageType(buf[:n]) != want {
+		t.Fatalf("read %x, %v; want message type %d", buf[:n], err, want)
+	}
+	if err := handle(buf[:n]); err != nil {
+		t.Fatalf("handle type %d: %v", want, err)
+	}
+}
+
+// A lost handshake datagram after a rediscovery is resent on the next tick while
+// data from the old tunnel keeps the relay looking alive.
+func TestLostRediscoveryDatagramIsResent(t *testing.T) {
+	for _, lost := range []string{"Discovery", "Request"} {
+		t.Run(lost, func(t *testing.T) {
+			// QQIC 0x05: a 500ms keepalive.
+			fr := newFakeRelay(t, withQueryIntervalCode(0x05))
+			gw := openTestGateway(t, fr)
+			fr.waitUpdates(1)
+			count, drop := &fr.discoveries, &fr.dropDiscoveries
+			if lost == "Request" {
+				count, drop = &fr.requests, &fr.dropRequests
+			}
+			before := count.Load()
+			drop.Store(1)
+			if lost == "Request" {
+				// The Advertisement's handler sends the Request that is lost.
+				readAnswer(t, gw, m.RelayAdvertisementType, gw.handleRelayAdvertisement)
+			}
+			waitFor(t, 2*time.Second, func() bool { return count.Load() > before }, "the lost "+lost)
+			// What conn.go's read loop does for each data message.
+			waitFor(t, 2*time.Second, func() bool {
+				gw.lastData.Store(time.Now())
+				return count.Load() > before+1
+			}, "the "+lost+" again")
+			if err := gw.loopErr.Load(); err != nil {
+				t.Errorf("keepalive error: %v", err)
+			}
+			if lost == "Discovery" {
+				fr.mu.Lock()
+				defer fr.mu.Unlock()
+				if n := fr.discoveryNonces; n[len(n)-1] != n[len(n)-2] {
+					t.Errorf("the resent Discovery has nonce %x, want %x", n[len(n)-1], n[len(n)-2])
 				}
 			}
 		})
