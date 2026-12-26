@@ -428,8 +428,11 @@ type RelayManager struct {
 	lastAnyMessage  atomic.Time
 	lastDataMessage atomic.Time
 	reconnectCount  atomic.Uint64
-	// starved counts the reconnects for want of data since data last came.
-	starved atomic.Uint64
+	// starved counts the reconnects for want of data since data last came or the
+	// other relays were asked, quietMoves how often they were asked for that
+	// since data last came; see forgetStarved.
+	starved    atomic.Uint64
+	quietMoves atomic.Uint64
 
 	// relayAddrs is where the relay may answer from: the address the Discovery
 	// went to and the one its Advertisement named; see fromRelay. Only
@@ -912,6 +915,9 @@ func (rm *RelayManager) UnsubscribeHolder(key SubscriptionKey, id uint64) error 
 		sub.cancel()
 	}
 	sub.closeData()
+	if rm.subscriptions.Size() == 0 {
+		rm.forgetStarved()
+	}
 
 	// A relay keeps the previous membership until it receives a leave report.
 	// Preserve other sources in the same group with a source-specific leave.
@@ -1445,6 +1451,7 @@ func (rm *RelayManager) readLoop(ctx context.Context, generation uint64) {
 		switch msgType {
 		case m.MulticastDataType:
 			rm.lastDataMessage.Store(time.Now())
+			rm.forgetStarved()
 			rm.routeDataToSubscription(buffer[:n])
 
 		case m.MembershipQueryType:
@@ -1617,7 +1624,6 @@ func (rm *RelayManager) keepaliveLoop(ctx context.Context, generation, droppedBe
 			} else {
 				if !lastData.Equal(dataBefore) {
 					droppedBefore, dataBefore = rm.drops.count.Load(), lastData
-					rm.starved.Store(0)
 				}
 				// Send keepalive request
 				request, err := rm.createRequest()
@@ -1634,6 +1640,12 @@ func (rm *RelayManager) keepaliveLoop(ctx context.Context, generation, droppedBe
 // also tries the others that DRIAD lists, and how many reconnects for want of data
 // a relay is given before the others are asked first.
 const rediscoverAfter = 3
+
+// forgetStarved drops what was held against the relay for want of data.
+func (rm *RelayManager) forgetStarved() {
+	rm.starved.Store(0)
+	rm.quietMoves.Store(0)
+}
 
 // reconnectWithBackoff attempts to reconnect with exponential backoff
 func (rm *RelayManager) reconnectWithBackoff() {
@@ -1738,8 +1750,12 @@ func (rm *RelayManager) reconnectWithBackoff() {
 		giveUpTunnel()
 		relay := rm.config.TransportConfig.RelayAddr // attemptOthers changes it
 		// A relay that handshakes and sends nothing passes attempt, so it comes last.
-		if rm.starved.Load() >= rediscoverAfter && attemptOthers(relay, true) {
-			return nil
+		// A quiet source looks the same, so each such move doubles the wait for the next.
+		if moves := rm.quietMoves.Load(); rm.starved.Load() >= rediscoverAfter<<min(moves, 4) {
+			rm.quietMoves.Store(moves + 1)
+			if attemptOthers(relay, true) {
+				return nil
+			}
 		}
 		for attempts := 1; ; attempts++ {
 			select {
