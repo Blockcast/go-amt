@@ -987,6 +987,45 @@ func TestOnErrorMayWaitForTheDataChanReader(t *testing.T) {
 	within(t, 2*time.Second, "OnError", returned)
 }
 
+// TestOnErrorStaysWithItsHolder: a DataChan reader that unsubscribes as the
+// channel closes does not take the report with it.
+func TestOnErrorStaysWithItsHolder(t *testing.T) {
+	_, rm := newHookedManager(t, &hookTransport{})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	told := make(chan int, 2)
+	onError := func(i int) SubscriptionCallbacks {
+		return SubscriptionCallbacks{OnError: func(error) { told <- i }}
+	}
+	sub := activeSubscriptions(t, ctx, rm, 1, func(int) SubscriptionCallbacks { return onError(0) })[0]
+	if _, err := rm.Subscribe(lifecycleKey(0), onError(1)); err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+
+	sub.dataMu.RLock() // holds the report at the close
+	cancel()
+	waitFor(t, 2*time.Second, func() bool {
+		if !sub.dataMu.TryRLock() {
+			return true // closeData waits for the lock
+		}
+		sub.dataMu.RUnlock()
+		return false
+	}, "the close")
+	err := rm.Unsubscribe(lifecycleKey(0))
+	sub.dataMu.RUnlock()
+	if err != nil {
+		t.Fatalf("Unsubscribe: %v", err)
+	}
+	select {
+	case i := <-told:
+		if i != 0 {
+			t.Errorf("OnError went to holder %d, want 0", i)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("no OnError")
+	}
+}
+
 // TestNoOnErrorStartsAfterClose: a Close during the report ends it.
 func TestNoOnErrorStartsAfterClose(t *testing.T) {
 	_, rm := newHookedManager(t, &hookTransport{})
@@ -1041,17 +1080,30 @@ func TestContextEndingDuringAReconnectIsNoticed(t *testing.T) {
 	}
 }
 
-// TestFailedOpenLeavesNothingToSubscribeTo: a subscription it took would never be joined.
+// TestFailedOpenLeavesNothingToSubscribeTo: a subscription it took would never be
+// joined. The manager is as before, so Open can be tried again.
 func TestFailedOpenLeavesNothingToSubscribeTo(t *testing.T) {
 	refuse := errors.New("refused")
-	h := &hookTransport{onOpen: func(context.Context) error { return refuse }}
+	var down atomic.Bool
+	down.Store(true)
+	h := &hookTransport{onSend: func([]byte) error { // fails the handshake, not the open
+		if down.Load() {
+			return refuse
+		}
+		return nil
+	}}
 	_, rm := newHookedManager(t, h)
 	if err := rm.Open(context.Background()); !errors.Is(err, refuse) {
 		t.Fatalf("Open: %v, want %v", err, refuse)
 	}
+	if state := rm.State(); state != RelayStateIdle {
+		t.Errorf("state = %v, want Idle", state)
+	}
 	if _, err := rm.Subscribe(lifecycleKey(0), SubscriptionCallbacks{}); err == nil {
 		t.Fatal("Subscribe after a failed Open succeeded")
 	}
+	down.Store(false)
+	mustOpen(t, rm)
 }
 
 // TestSubscribeDuringAFailedReconnectIsNotStranded: a Subscribe the failure

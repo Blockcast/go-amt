@@ -113,6 +113,12 @@ type DataPacket struct {
 // directly. Nor may they ask GetOrCreateRelayManager, which ManagedConn's Open and
 // MoveToTunnel call, for their own relay: during a reconnect it waits, and the
 // reconnect waits for them.
+//
+// OnStateChange runs before its subscription's DataChan closes, so it must not wait
+// for a DataChan reader. The manager fails when Open's ctx ends. It then makes these
+// calls for one subscription after another, so OnError may wait only for the reader
+// of its own subscription's DataChan. A data callback already under way can still
+// run during or after that OnError.
 type SubscriptionCallbacks struct {
 	// OnPacket is called when data is received for this subscription
 	OnPacket func(data []byte, src net.Addr) error
@@ -503,6 +509,7 @@ func (rm *RelayManager) Open(ctx context.Context) error {
 	fail := func(err error) error {
 		cancel()
 		rm.ctx = nil
+		rm.setState(RelayStateIdle) // a failed handshake left its own; Open again must work
 		return err
 	}
 
@@ -1752,10 +1759,12 @@ func (rm *RelayManager) reconnectWithBackoff() {
 		rm.subMu.Unlock()
 		for _, sub := range subs {
 			sub.setState(SubscriptionStateError)
-			// First, or an OnError that waits for the DataChan reader never returns.
+			// Read before the close: its reader may Unsubscribe and drop the holder.
+			cb := sub.cb()
+			// Closed first, or an OnError that waits for the DataChan reader never returns.
 			sub.closeData()
 			// Skipped once Close has begun. Close does not wait for a call that got past this.
-			if cb := sub.cb(); cb.OnError != nil && rm.State() != RelayStateClosed {
+			if cb.OnError != nil && rm.State() != RelayStateClosed {
 				cb.OnError(err)
 			}
 		}
