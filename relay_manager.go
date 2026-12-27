@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
@@ -427,6 +428,11 @@ type RelayManager struct {
 	lastAnyMessage  atomic.Time
 	lastDataMessage atomic.Time
 	reconnectCount  atomic.Uint64
+	// starved counts the reconnects for want of data since data last came or the
+	// other relays were asked, quietMoves how often they were asked for that
+	// since data last came; see forgetStarved.
+	starved    atomic.Uint64
+	quietMoves atomic.Uint64
 
 	// relayAddrs is where the relay may answer from: the address the Discovery
 	// went to and the one its Advertisement named; see fromRelay. Only
@@ -909,6 +915,9 @@ func (rm *RelayManager) UnsubscribeHolder(key SubscriptionKey, id uint64) error 
 		sub.cancel()
 	}
 	sub.closeData()
+	if rm.subscriptions.Size() == 0 && rm.pendingJoins.Size() == 0 {
+		rm.forgetStarved()
+	}
 
 	// A relay keeps the previous membership until it receives a leave report.
 	// Preserve other sources in the same group with a source-specific leave.
@@ -1442,6 +1451,7 @@ func (rm *RelayManager) readLoop(ctx context.Context, generation uint64) {
 		switch msgType {
 		case m.MulticastDataType:
 			rm.lastDataMessage.Store(time.Now())
+			rm.forgetStarved()
 			rm.routeDataToSubscription(buffer[:n])
 
 		case m.MembershipQueryType:
@@ -1606,6 +1616,9 @@ func (rm *RelayManager) keepaliveLoop(ctx context.Context, generation, droppedBe
 						"relay", rm.config.TransportConfig.RelayAddr.String(),
 						"dropped_for_sender", dropped, "sender", from)
 				}
+				if rm.subscriptions.Size() > 0 { // else there was no data to want
+					rm.starved.Add(1)
+				}
 				go rm.reconnectWithBackoff()
 				return
 			} else {
@@ -1624,8 +1637,15 @@ func (rm *RelayManager) keepaliveLoop(ctx context.Context, generation, droppedBe
 }
 
 // rediscoverAfter is how many attempts a reconnect makes at its relay before it
-// also tries the others that DRIAD lists.
+// also tries the others that DRIAD lists, and how many reconnects for want of data
+// a relay is given before the others are asked first.
 const rediscoverAfter = 3
+
+// forgetStarved drops what was held against the relay for want of data.
+func (rm *RelayManager) forgetStarved() {
+	rm.starved.Store(0)
+	rm.quietMoves.Store(0)
+}
 
 // reconnectWithBackoff attempts to reconnect with exponential backoff
 func (rm *RelayManager) reconnectWithBackoff() {
@@ -1703,14 +1723,19 @@ func (rm *RelayManager) reconnectWithBackoff() {
 	}
 
 	// Only DRIAD can list others than failed.
-	attemptOthers := func(failed net.UDPAddr) bool {
+	attemptOthers := func(failed net.UDPAddr, silent bool) bool {
+		rm.starved.Store(0) // whichever relay comes of this starts afresh
 		candidates, err := rm.relayCandidates()
 		if err != nil && rm.ctx.Err() == nil {
 			slog.Warn("amt: cannot look up other relays", "relay", failed.String(), "error", err)
 		}
+		// A silent relay handshakes, so start after it, or two would hide a third.
+		if i := slices.IndexFunc(candidates, func(c net.UDPAddr) bool { return c.String() == failed.String() }); silent && i >= 0 {
+			candidates = slices.Concat(candidates[i+1:], candidates[:i])
+		}
 		for _, relay := range candidates {
 			if relay.String() != failed.String() && attempt(relay) {
-				slog.Warn("amt: relay does not answer, moved to another",
+				slog.Warn("amt: left the relay for another",
 					"relay", failed.String(), "new", relay.String())
 				return true
 			}
@@ -1724,12 +1749,20 @@ func (rm *RelayManager) reconnectWithBackoff() {
 		}
 		giveUpTunnel()
 		relay := rm.config.TransportConfig.RelayAddr // attemptOthers changes it
+		// A relay that handshakes and sends nothing passes attempt, so it comes last.
+		// A quiet source looks the same, so each such move doubles the wait for the next.
+		if moves := rm.quietMoves.Load(); rm.starved.Load() >= rediscoverAfter<<min(moves, 4) {
+			rm.quietMoves.Store(moves + 1)
+			if attemptOthers(relay, true) {
+				return nil
+			}
+		}
 		for attempts := 1; ; attempts++ {
 			select {
 			case <-rm.wake: // its sender gets the attempt that starts here
 			default:
 			}
-			if attempt(relay) || attempts >= rediscoverAfter && attemptOthers(relay) {
+			if attempt(relay) || attempts >= rediscoverAfter && attemptOthers(relay, false) {
 				return nil
 			}
 			select {
