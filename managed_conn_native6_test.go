@@ -152,7 +152,7 @@ func TestManagedConnJoinsIPv6GroupNatively(t *testing.T) {
 // dropped instead of handed to the first read, the defect pendingPacket exists
 // to prevent. The second fails if a silent IPv6 join is kept, or if the tunnel
 // a ManagedConn falls back to does not deliver IPv6 data. It pays
-// MinUsefulProbeWindow once.
+// the 2s probe window once.
 func TestManagedConnProbesIPv6Group(t *testing.T) {
 	fr := newFakeRelay(t, withIPv6())
 	t.Cleanup(func() { _ = CloseRelayManager(fr.Addr()) })
@@ -182,7 +182,7 @@ func TestManagedConnProbesIPv6Group(t *testing.T) {
 	}
 	open := func(t *testing.T) *ManagedConn {
 		mc := &ManagedConn{SrcAddr: v6Source, GroupAddr: v6Groups[0], GroupPort: v6Port, RelayAddr: fr.Addr(),
-			Timeout: 2 * time.Second, Mode: AMTModeAuto}
+			ProbeWindow: 2 * time.Second, RelayHandshakeTimeout: 2 * time.Second, Mode: AMTModeAuto}
 		t.Cleanup(func() { _ = mc.Close() })
 		if err := mc.Open(); err != nil {
 			t.Fatalf("Open: %v", err)

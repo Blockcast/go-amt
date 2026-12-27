@@ -22,10 +22,9 @@ import (
 // asserts each file is selected in the lane it claims.
 //
 // RUNTIME. Any test here that needs the probe to CONCLUDE native is dead pays
-// MinUsefulProbeWindow, which is a const 10s floor that no configuration can
-// lower — planProbe raises anything shorter rather than believing it. The
-// switchover story is therefore written as one test with subtests, so the suite
-// pays that window once rather than once per assertion.
+// the whole probe window: 2s for these ManagedConns, whose ProbeWindow the
+// managed path honours. The switchover story is written as one test with subtests, so
+// the suite pays that window once rather than once per assertion.
 
 // parsePayloadSeq extracts the sequence number from a tagged payload, on either
 // delivery path — the tag is parsed by provenanceOf, not here.
@@ -54,15 +53,16 @@ func newManagedConnUnderTest(t *testing.T, fr *fakeRelay) *ManagedConn {
 	t.Helper()
 
 	mc := &ManagedConn{
-		SrcAddr:   testHarnessSource,
-		GroupAddr: testHarnessGroup,
-		GroupPort: testHarnessPort,
-		RelayAddr: fr.Addr(),
-		IFace:     &net.Interface{Index: 0, Name: "gonotexist0", MTU: 1500},
+		SrcAddr:     testHarnessSource,
+		GroupAddr:   testHarnessGroup,
+		GroupPort:   testHarnessPort,
+		RelayAddr:   fr.Addr(),
+		IFace:       &net.Interface{Index: 0, Name: "gonotexist0", MTU: 1500},
+		ProbeWindow: 2 * time.Second,
 		// At or above MinRelayHandshakeTimeout so gatewayOpenTimeout keeps it as
 		// the handshake bound instead of falling back to DefaultOpenTimeout.
-		Timeout: 2 * time.Second,
-		Mode:    AMTModeAuto,
+		RelayHandshakeTimeout: 2 * time.Second,
+		Mode:                  AMTModeAuto,
 	}
 
 	t.Cleanup(func() {
@@ -404,9 +404,8 @@ func TestManagedConnKeepsNativeWhenBothPathsAreLive(t *testing.T) {
 // TestManagedConnSwitchesFromNativeToRelayAndBack is the switchover story, in the
 // order it happens in production, as subtests over one shared setup.
 //
-// Written as one test because the first leg pays MinUsefulProbeWindow — a 10s
-// const floor no configuration can lower — and splitting the legs would pay it
-// per test rather than once.
+// Written as one test because the first leg pays the whole probe window, and
+// splitting the legs would pay it per test rather than once.
 func TestManagedConnSwitchesFromNativeToRelayAndBack(t *testing.T) {
 	fr := newFakeRelay(t)
 	nat := installFakeNativeSource(t)
@@ -420,7 +419,7 @@ func TestManagedConnSwitchesFromNativeToRelayAndBack(t *testing.T) {
 		if err := silent.Open(); err != nil {
 			t.Fatalf("Open with native silent: %v", err)
 		}
-		t.Logf("Open took %s (probe window is %s)", time.Since(start).Round(time.Millisecond), MinUsefulProbeWindow)
+		t.Logf("Open took %s (probe window is %s)", time.Since(start).Round(time.Millisecond), silent.ProbeWindow)
 
 		if !silent.IsUsingTunnel() {
 			t.Fatal("connection kept native even though the native source never " +
@@ -592,4 +591,39 @@ func TestNativeSourceFedGuardFiresWhenTheSourceIsDisabled(t *testing.T) {
 		t.Errorf("Delivered() = %d on a disabled source, want 0: the guard fired, "+
 			"but not because the source was silent", got)
 	}
+}
+
+// BLO-61108: with DRIAD and no pinned relay, Open takes a native join that
+// delivers and never asks DNS. The resolver is unreachable, so reaching
+// discovery would fail Open.
+func TestOpenWithDRIADStaysNativeWhenItDelivers(t *testing.T) {
+	fn := installFakeNativeSource(t)
+	fn.Enable(testHarnessGroup)
+
+	mc := &ManagedConn{
+		SrcAddr:     testHarnessSource,
+		GroupAddr:   testHarnessGroup,
+		GroupPort:   testHarnessPort,
+		IFace:       &net.Interface{Index: 0, Name: "gonotexist0", MTU: 1500},
+		ProbeWindow: 2 * time.Second,
+		EnableDRIAD: true,
+		DoHServers:  []string{"https://127.0.0.1:1/dns-query"},
+	}
+	t.Cleanup(func() { _ = mc.Close() })
+
+	assertNativeIsTheDeliveryPath(t, mc, 5*time.Second)
+}
+
+// The deprecated Timeout alias never shortened the probe, so a source that first
+// sends after it has passed is still found on the native path.
+func TestOpenWithShortLegacyTimeoutKeepsTheFullProbeWindow(t *testing.T) {
+	fr := newFakeRelay(t)
+	fn := installFakeNativeSource(t)
+	mc := newManagedConnUnderTest(t, fr)
+	mc.ProbeWindow, mc.Timeout = 0, 2*time.Second
+
+	late := time.AfterFunc(3*time.Second, func() { fn.Enable(testHarnessGroup) })
+	t.Cleanup(func() { late.Stop() })
+
+	assertNativeIsTheDeliveryPath(t, mc, 5*time.Second)
 }
