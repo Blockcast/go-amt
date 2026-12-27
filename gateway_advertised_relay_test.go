@@ -114,6 +114,18 @@ func TestGatewayDestKeepsDiscoveryAddressWhenAdvertisementIsUnusable(t *testing.
 	}
 }
 
+// A rediscovery answered by a relay at the discovery address itself must not
+// keep sending to the relay an earlier advertisement named.
+func TestGatewayDestReturnsToTheDiscoveryAddress(t *testing.T) {
+	discovery := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 7), Port: 2268}
+	g := &Gateway{RelayAddr: discovery}
+	g.adoptAdvertisedRelay(mustAdvertisement(t, net.IPv4(203, 0, 113, 9).To4()))
+	g.adoptAdvertisedRelay(mustAdvertisement(t, discovery.IP.To4()))
+	if got := g.dest().String(); got != discovery.String() {
+		t.Fatalf("dest() = %s, want the discovery address %s", got, discovery)
+	}
+}
+
 func TestGatewayDestFallsBackBeforeAnyAdvertisement(t *testing.T) {
 	discovery := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 7), Port: 2268}
 	g := &Gateway{RelayAddr: discovery}

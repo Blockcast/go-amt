@@ -103,7 +103,7 @@ type ManagedConn struct {
 
 // Open initializes the connection, trying native multicast first, then AMT relay
 //
-// Open can take seconds to return — up to MinUsefulProbeWindow proving the
+// Open can take seconds to return — the probe window proving the
 // native join, plus the relay handshake — but it holds mc.mu only for short
 // sections at each end. That split is deliberate: when the probe window ran
 // inside the exclusive lock, Close() had to wait the whole window out with no
@@ -165,6 +165,11 @@ func (mc *ManagedConn) Open() error {
 
 	hasRelay := relayMatchesGroup(mc.RelayAddr, mc.GroupAddr)
 	probeWindow, relayHandshakeTimeout := resolveTimeouts(mc.Timeout, mc.ProbeWindow, mc.RelayHandshakeTimeout)
+	// Only an explicit ProbeWindow may shorten the probe. A short legacy Timeout
+	// has always probed for MinUsefulProbeWindow, and callers rely on that.
+	if mc.ProbeWindow == 0 && probeWindow < MinUsefulProbeWindow {
+		probeWindow = 0
+	}
 	plan := planManagedOpen(mc.Mode, hasRelay, mc.EnableDRIAD, probeWindow)
 	useDRIAD := plan.UseDRIAD
 

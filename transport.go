@@ -160,7 +160,7 @@ func (e *TransportError) Unwrap() error {
 //     relay behind NAT advertising its inside address.
 //
 // nil is also returned when the advertisement merely repeats the discovery
-// address, so the caller leaves its current destination alone.
+// address. nil always means that this advertisement names no other destination.
 //
 // Shared by Gateway and UDPTransport: both learn their relay the same way, and
 // an advertisement one of them would refuse is not one the other should take.
