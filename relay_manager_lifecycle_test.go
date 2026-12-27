@@ -890,7 +890,7 @@ func TestFailedReconnectSurvivesTheLastUnsubscribe(t *testing.T) {
 // TestFailedReconnectEndsEverySubscription: one that waits for its batch is told
 // too, and a reader of either DataChan is released.
 func TestFailedReconnectEndsEverySubscription(t *testing.T) {
-	_, rm := newHookedManager(t, &hookTransport{})
+	fr, rm := newHookedManager(t, &hookTransport{})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	if err := rm.Open(ctx); err != nil {
@@ -898,11 +898,13 @@ func TestFailedReconnectEndsEverySubscription(t *testing.T) {
 	}
 
 	var told [2]atomic.Int32
+	calls := make(chan struct{}, 8)
 	subscribe := func(i int) *Subscription {
 		sub, err := rm.Subscribe(lifecycleKey(i), SubscriptionCallbacks{OnError: func(err error) {
 			if errors.Is(err, context.Canceled) {
 				told[i].Add(1)
 			}
+			calls <- struct{}{}
 		}})
 		if err != nil {
 			t.Fatalf("Subscribe: %v", err)
@@ -918,8 +920,16 @@ func TestFailedReconnectEndsEverySubscription(t *testing.T) {
 	rm.joinPending.Store(true) // keep the second one pending
 	waiting := subscribe(1)
 
-	cancel()
-	rm.reconnectWithBackoff()
+	cancel() // nothing else: the manager has to notice by itself
+	for range 2 {
+		within(t, 2*time.Second, "OnError", calls)
+	}
+
+	// The tunnel and its socket are given up too, and Close does not mind.
+	fr.waitTeardowns(1)
+	if err := rm.transport.Send([]byte{0}); !errors.Is(err, net.ErrClosed) {
+		t.Errorf("send after the failure: %v, want a closed socket", err)
+	}
 
 	for i, sub := range []*Subscription{joined, waiting} {
 		if n := told[i].Load(); n != 1 {
@@ -930,6 +940,170 @@ func TestFailedReconnectEndsEverySubscription(t *testing.T) {
 		}
 		within(t, time.Second, "reading DataChan", inBackground(func() { <-sub.DataChan() }))
 	}
+	if err := rm.Close(); err != nil {
+		t.Errorf("Close: %v", err)
+	}
+}
+
+// activeSubscriptions opens rm under ctx and joins n subscriptions.
+func activeSubscriptions(t *testing.T, ctx context.Context, rm *RelayManager, n int, cb func(i int) SubscriptionCallbacks) []*Subscription {
+	t.Helper()
+	if err := rm.Open(ctx); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	subs := make([]*Subscription, n)
+	for i := range subs {
+		sub, err := rm.Subscribe(lifecycleKey(i), cb(i))
+		if err != nil {
+			t.Fatalf("Subscribe: %v", err)
+		}
+		subs[i] = sub
+	}
+	for _, sub := range subs {
+		for deadline := time.Now().Add(2 * time.Second); sub.State() != SubscriptionStateActive; time.Sleep(time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("state = %v, want Active", sub.State())
+			}
+		}
+	}
+	return subs
+}
+
+// TestOnErrorMayWaitForTheDataChanReader: the channel is closed before the call.
+func TestOnErrorMayWaitForTheDataChanReader(t *testing.T) {
+	_, rm := newHookedManager(t, &hookTransport{})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var sub *Subscription
+	returned := make(chan struct{})
+	sub = activeSubscriptions(t, ctx, rm, 1, func(int) SubscriptionCallbacks {
+		return SubscriptionCallbacks{OnError: func(error) {
+			for range sub.DataChan() {
+			}
+			close(returned)
+		}}
+	})[0]
+	cancel()
+	within(t, 2*time.Second, "OnError", returned)
+}
+
+// TestOnErrorStaysWithItsHolder: a DataChan reader that unsubscribes as the
+// channel closes does not take the report with it.
+func TestOnErrorStaysWithItsHolder(t *testing.T) {
+	_, rm := newHookedManager(t, &hookTransport{})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	told := make(chan int, 2)
+	onError := func(i int) SubscriptionCallbacks {
+		return SubscriptionCallbacks{OnError: func(error) { told <- i }}
+	}
+	sub := activeSubscriptions(t, ctx, rm, 1, func(int) SubscriptionCallbacks { return onError(0) })[0]
+	if _, err := rm.Subscribe(lifecycleKey(0), onError(1)); err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+
+	sub.dataMu.RLock() // holds the report at the close
+	cancel()
+	waitFor(t, 2*time.Second, func() bool {
+		if !sub.dataMu.TryRLock() {
+			return true // closeData waits for the lock
+		}
+		sub.dataMu.RUnlock()
+		return false
+	}, "the close")
+	err := rm.Unsubscribe(lifecycleKey(0))
+	sub.dataMu.RUnlock()
+	if err != nil {
+		t.Fatalf("Unsubscribe: %v", err)
+	}
+	select {
+	case i := <-told:
+		if i != 0 {
+			t.Errorf("OnError went to holder %d, want 0", i)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("no OnError")
+	}
+}
+
+// TestNoOnErrorStartsAfterClose: a Close during the report ends it.
+func TestNoOnErrorStartsAfterClose(t *testing.T) {
+	_, rm := newHookedManager(t, &hookTransport{})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var calls atomic.Int32
+	closed := make(chan error, 2)
+	activeSubscriptions(t, ctx, rm, 2, func(int) SubscriptionCallbacks {
+		return SubscriptionCallbacks{OnError: func(error) {
+			calls.Add(1)
+			closed <- rm.Close()
+		}}
+	})
+	cancel()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Errorf("Close: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("OnError did not run")
+	}
+	select {
+	case <-closed:
+		t.Errorf("OnError ran %d times, want 1", calls.Load())
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+// TestContextEndingDuringAReconnectIsNoticed: it ends after the last step that
+// looks at it, while the reconnect still runs.
+func TestContextEndingDuringAReconnectIsNoticed(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var armed atomic.Bool
+	h := &hookTransport{onSend: func(b []byte) error {
+		if m.MessageType(b[0]&0x0F) == m.MembershipUpdateType && armed.CompareAndSwap(true, false) {
+			cancel()
+			time.Sleep(50 * time.Millisecond) // lets the context's own report find the reconnect
+		}
+		return nil
+	}}
+	_, rm := newHookedManager(t, h)
+	sub := activeSubscriptions(t, ctx, rm, 1, func(int) SubscriptionCallbacks { return SubscriptionCallbacks{} })[0]
+
+	armed.Store(true)
+	rm.reconnectWithBackoff()
+
+	within(t, 2*time.Second, "reading DataChan", inBackground(func() { <-sub.DataChan() }))
+	if state := rm.State(); state != RelayStateError {
+		t.Errorf("state = %v, want Error", state)
+	}
+}
+
+// TestFailedOpenLeavesNothingToSubscribeTo: a subscription it took would never be
+// joined. The manager is as before, so Open can be tried again.
+func TestFailedOpenLeavesNothingToSubscribeTo(t *testing.T) {
+	refuse := errors.New("refused")
+	var down atomic.Bool
+	down.Store(true)
+	h := &hookTransport{onSend: func([]byte) error { // fails the handshake, not the open
+		if down.Load() {
+			return refuse
+		}
+		return nil
+	}}
+	_, rm := newHookedManager(t, h)
+	if err := rm.Open(context.Background()); !errors.Is(err, refuse) {
+		t.Fatalf("Open: %v, want %v", err, refuse)
+	}
+	if state := rm.State(); state != RelayStateIdle {
+		t.Errorf("state = %v, want Idle", state)
+	}
+	if _, err := rm.Subscribe(lifecycleKey(0), SubscriptionCallbacks{}); err == nil {
+		t.Fatal("Subscribe after a failed Open succeeded")
+	}
+	down.Store(false)
+	mustOpen(t, rm)
 }
 
 // TestSubscribeDuringAFailedReconnectIsNotStranded: a Subscribe the failure

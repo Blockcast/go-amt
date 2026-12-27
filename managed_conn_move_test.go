@@ -108,21 +108,37 @@ func TestMoveToTunnelInPlaceNoGap(t *testing.T) {
 		t.Fatal("IsUsingTunnel false after a successful move")
 	}
 	nat.Disable(testHarnessGroup)
-	time.Sleep(300 * time.Millisecond)
+
+	// The switch delivers one tunnel datagram by itself, so ask for several to
+	// see the tunnel keep delivering. Polled because a busy host delivers late.
+	const wantTunnel = 5
+	tunnelCount := func() (n int) {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, r := range got {
+			if r.prov == tunnelProvenanceTag {
+				n++
+			}
+		}
+		return n
+	}
+	for deadline := time.Now().Add(5 * time.Second); tunnelCount() < wantTunnel && time.Now().Before(deadline); {
+		time.Sleep(10 * time.Millisecond)
+	}
+	tunnelled := tunnelCount()
 
 	mu.Lock()
 	defer mu.Unlock()
-	var sawNative, sawTunnel bool
+	var sawNative bool
 	var maxGap time.Duration
 	for i, r := range got {
 		sawNative = sawNative || r.prov == nativeProvenanceTag
-		sawTunnel = sawTunnel || r.prov == tunnelProvenanceTag
 		if i > 0 && r.at.Sub(got[i-1].at) > maxGap {
 			maxGap = r.at.Sub(got[i-1].at)
 		}
 	}
-	if !sawNative || !sawTunnel {
-		t.Fatalf("native=%v tunnel=%v over %d datagrams; the channel did not carry both paths", sawNative, sawTunnel, len(got))
+	if !sawNative || tunnelled < wantTunnel {
+		t.Fatalf("native=%v, %d of %d tunnel datagrams over %d total; the channel did not carry both paths", sawNative, tunnelled, wantTunnel, len(got))
 	}
 	// Cadence is 10ms; a starved host stalls readers for several hundred ms.
 	if maxGap > maxAllowed {
