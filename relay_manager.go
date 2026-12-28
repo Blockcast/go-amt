@@ -424,7 +424,7 @@ type RelayManager struct {
 	wake            chan struct{} // ends a reconnect's backoff sleep, the current or the next
 	handshakeMu     sync.Mutex
 	receiveMu       sync.Mutex
-	queryMu         sync.Mutex // keeps a Teardown out of a Query's answer
+	queryMu         sync.Mutex // keeps a Teardown and a keepalive out of a Query's answer
 	joinMu          sync.Mutex // keeps a Teardown out of a join or leave being sent
 	tunnelUp        bool       // guarded by joinMu: the relay has our Update and no Teardown
 	loopsMu         sync.Mutex
@@ -1660,15 +1660,23 @@ func (rm *RelayManager) keepaliveLoop(ctx context.Context, generation, droppedBe
 				if !lastData.Equal(dataBefore) {
 					droppedBefore, dataBefore = rm.drops.count.Load(), lastData
 				}
-				// Send keepalive request
-				request, err := rm.createRequest()
-				if err != nil {
-					continue
-				}
-				_ = rm.transport.Send(request)
+				_, _ = rm.sendKeepalive()
 			}
 		}
 	}
+}
+
+// sendKeepalive sends a new Request. It holds queryMu: the Rust library refuses a
+// Request between a Query and its Update, and one that passes answerQuery's on the
+// way out would leave a relay that takes only the last nonce with the older one.
+func (rm *RelayManager) sendKeepalive() ([]byte, error) {
+	rm.queryMu.Lock()
+	defer rm.queryMu.Unlock()
+	request, err := rm.createRequest()
+	if err == nil {
+		err = rm.transport.Send(request)
+	}
+	return request, err
 }
 
 // rediscoverAfter is how many attempts a reconnect makes at its relay before it

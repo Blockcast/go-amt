@@ -105,13 +105,27 @@ func TestHandshakeRetransmitsLostRequest(t *testing.T) {
 	}
 }
 
+// TestKeepaliveWaitsForTheAnswerToAQuery holds the lock of answerQuery past a tick.
+func TestKeepaliveWaitsForTheAnswerToAQuery(t *testing.T) {
+	fr := newFakeRelay(t, withQueryIntervalCode(5)) // 500 ms
+	rm := newTestManager(t, fr)
+	mustOpen(t, rm)
+
+	rm.queryMu.Lock()
+	before := fr.requests.Load()
+	time.Sleep(750 * time.Millisecond)
+	during := fr.requests.Load() - before
+	rm.queryMu.Unlock()
+	if during != 0 {
+		t.Errorf("Requests sent while a Query is answered = %d, want 0", during)
+	}
+	waitFor(t, 2*time.Second, func() bool { return fr.requests.Load() > before }, "the keepalive after it")
+}
+
 // sendKeepalive sends a Request as keepaliveLoop does, and returns its nonce.
 func sendKeepalive(t *testing.T, rm *RelayManager) (nonce []byte) {
 	t.Helper()
-	request, err := rm.createRequest()
-	if err == nil {
-		err = rm.transport.Send(request)
-	}
+	request, err := rm.sendKeepalive()
 	if err != nil {
 		t.Fatalf("keepalive Request: %v", err)
 	}
