@@ -120,7 +120,8 @@ type DataPacket struct {
 // calls for one subscription after another, so OnError may wait only for the reader
 // of its own subscription's DataChan. A data callback already under way can still
 // run during or after that OnError. OnError may run after the holder's Unsubscribe
-// has returned.
+// has returned. If it unsubscribed in OnStateChange, the holder that took over gets
+// OnError as well.
 type SubscriptionCallbacks struct {
 	// OnPacket is called when data is received for this subscription
 	OnPacket func(data []byte, src net.Addr) error
@@ -172,13 +173,14 @@ type holder struct {
 
 var holderSeq atomic.Uint64
 
-func (s *Subscription) cb() SubscriptionCallbacks {
+// target returns the current delivery target, or a zero holder when none is left.
+func (s *Subscription) target() holder {
 	s.holderMu.Lock()
 	defer s.holderMu.Unlock()
 	if len(s.holders) == 0 {
-		return SubscriptionCallbacks{}
+		return holder{}
 	}
-	return s.holders[0].cb
+	return s.holders[0]
 }
 
 // addHolder registers another holder of the key and returns its id.
@@ -262,28 +264,28 @@ func (s *Subscription) closeData() {
 	}
 }
 
-// setState moves the subscription to state and returns the callbacks it told: none
-// when it was Closed, which is final.
-func (s *Subscription) setState(state SubscriptionState) SubscriptionCallbacks {
+// setState moves the subscription to state and returns the holder it told: none when
+// it was Closed, which is final.
+func (s *Subscription) setState(state SubscriptionState) holder {
 	for old := s.State(); old != SubscriptionStateClosed; old = s.State() {
-		if cb, moved := s.moveState(old, state); moved {
-			return cb
+		if told, moved := s.moveState(old, state); moved {
+			return told
 		}
 	}
-	return SubscriptionCallbacks{}
+	return holder{}
 }
 
 // moveState moves the subscription to state if it is still in old, and returns the
-// callbacks it told and whether it did.
-func (s *Subscription) moveState(old, state SubscriptionState) (cb SubscriptionCallbacks, moved bool) {
+// holder it told and whether it did.
+func (s *Subscription) moveState(old, state SubscriptionState) (told holder, moved bool) {
 	if !s.state.CompareAndSwap(old, state) {
-		return cb, false
+		return told, false
 	}
-	cb = s.cb()
-	if cb.OnStateChange != nil && old != state {
-		cb.OnStateChange(old, state)
+	told = s.target()
+	if told.cb.OnStateChange != nil && old != state {
+		told.cb.OnStateChange(old, state)
 	}
-	return cb, true
+	return told, true
 }
 
 // RelayManagerConfig contains configuration for RelayManager
@@ -1591,7 +1593,7 @@ func (rm *RelayManager) routeDataToSubscription(data []byte) {
 	sub.lastPacketTime.Store(time.Now())
 
 	// Send to callback or channel
-	cb := sub.cb()
+	cb := sub.target().cb
 	if cb.OnPacket != nil || cb.OnPacketECN != nil {
 		srcUDP := &net.UDPAddr{
 			IP:   srcIP,
@@ -1834,13 +1836,19 @@ func (rm *RelayManager) reconnectWithBackoff() {
 		subs := rm.allSubscriptions()
 		rm.subMu.Unlock()
 		for _, sub := range subs {
-			// One holder gets both calls, also when it unsubscribes in between.
-			cb := sub.setState(SubscriptionStateError)
+			// One holder gets both calls, also when it unsubscribes in between. The one
+			// that then takes over has had neither.
+			told := []holder{sub.setState(SubscriptionStateError)}
+			if next := sub.target(); next.id != told[0].id {
+				told = append(told, next)
+			}
 			// Closed first, or an OnError that waits for the DataChan reader never returns.
 			sub.closeData()
-			// Skipped once Close has begun. Close does not wait for a call that got past this.
-			if cb.OnError != nil && rm.State() != RelayStateClosed {
-				cb.OnError(err)
+			for _, h := range told {
+				// Skipped once Close has begun. Close does not wait for a call that got past this.
+				if h.cb.OnError != nil && rm.State() != RelayStateClosed {
+					h.cb.OnError(err)
+				}
 			}
 		}
 		return

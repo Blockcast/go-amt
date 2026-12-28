@@ -1027,7 +1027,7 @@ func TestOnErrorStaysWithItsHolder(t *testing.T) {
 }
 
 // TestOnErrorStaysWithAHolderThatLeavesOnStateError: nor does one that
-// unsubscribes from OnStateChange.
+// unsubscribes from OnStateChange. The holder that takes over is told after it.
 func TestOnErrorStaysWithAHolderThatLeavesOnStateError(t *testing.T) {
 	_, rm := newHookedManager(t, &hookTransport{})
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1053,29 +1053,42 @@ func TestOnErrorStaysWithAHolderThatLeavesOnStateError(t *testing.T) {
 	}
 
 	cancel()
-	select {
-	case i := <-told:
-		if i != 0 {
-			t.Errorf("OnError went to holder %d, want 0", i)
+	for want := range 2 {
+		select {
+		case i := <-told:
+			if i != want {
+				t.Errorf("OnError went to holder %d, want %d", i, want)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("no OnError for holder %d", want)
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("no OnError")
 	}
 }
 
-// TestNoOnErrorStartsAfterClose: a Close during the report ends it.
+// TestNoOnErrorStartsAfterClose: a Close during the report ends it, for other
+// subscriptions and for the holder that took over.
 func TestNoOnErrorStartsAfterClose(t *testing.T) {
 	_, rm := newHookedManager(t, &hookTransport{})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	var calls atomic.Int32
 	closed := make(chan error, 2)
-	activeSubscriptions(t, ctx, rm, 2, func(int) SubscriptionCallbacks {
-		return SubscriptionCallbacks{OnError: func(error) {
-			calls.Add(1)
-			closed <- rm.Close()
+	onError := func(error) {
+		calls.Add(1)
+		closed <- rm.Close()
+	}
+	activeSubscriptions(t, ctx, rm, 2, func(i int) SubscriptionCallbacks {
+		return SubscriptionCallbacks{OnError: onError, OnStateChange: func(_, new SubscriptionState) {
+			if new == SubscriptionStateError {
+				_ = rm.Unsubscribe(lifecycleKey(i))
+			}
 		}}
 	})
+	for i := range 2 {
+		if _, err := rm.Subscribe(lifecycleKey(i), SubscriptionCallbacks{OnError: onError}); err != nil {
+			t.Fatalf("Subscribe: %v", err)
+		}
+	}
 	cancel()
 	select {
 	case err := <-closed:
