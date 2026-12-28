@@ -119,7 +119,8 @@ type DataPacket struct {
 // for a DataChan reader. The manager fails when Open's ctx ends. It then makes these
 // calls for one subscription after another, so OnError may wait only for the reader
 // of its own subscription's DataChan. A data callback already under way can still
-// run during or after that OnError.
+// run during or after that OnError. OnError may run after the holder's Unsubscribe
+// has returned.
 type SubscriptionCallbacks struct {
 	// OnPacket is called when data is received for this subscription
 	OnPacket func(data []byte, src net.Addr) error
@@ -261,22 +262,28 @@ func (s *Subscription) closeData() {
 	}
 }
 
-// setState moves the subscription to state. Closed is final.
-func (s *Subscription) setState(state SubscriptionState) {
-	for old := s.State(); old != SubscriptionStateClosed && !s.moveState(old, state); old = s.State() {
+// setState moves the subscription to state and returns the callbacks it told: none
+// when it was Closed, which is final.
+func (s *Subscription) setState(state SubscriptionState) SubscriptionCallbacks {
+	for old := s.State(); old != SubscriptionStateClosed; old = s.State() {
+		if cb, moved := s.moveState(old, state); moved {
+			return cb
+		}
 	}
+	return SubscriptionCallbacks{}
 }
 
-// moveState moves the subscription to state if it is still in old, and reports
-// whether it did.
-func (s *Subscription) moveState(old, state SubscriptionState) bool {
+// moveState moves the subscription to state if it is still in old, and returns the
+// callbacks it told and whether it did.
+func (s *Subscription) moveState(old, state SubscriptionState) (cb SubscriptionCallbacks, moved bool) {
 	if !s.state.CompareAndSwap(old, state) {
-		return false
+		return cb, false
 	}
-	if cb := s.cb(); cb.OnStateChange != nil && old != state {
+	cb = s.cb()
+	if cb.OnStateChange != nil && old != state {
 		cb.OnStateChange(old, state)
 	}
-	return true
+	return cb, true
 }
 
 // RelayManagerConfig contains configuration for RelayManager
@@ -450,8 +457,9 @@ type RelayManager struct {
 	// next joins.
 	requestOut  bool
 	heldRequest []byte
-	// request is the last one built. While requestOut, keepaliveLoop sends it
-	// again at resendAt, then resendWait later, doubling; resent says it has.
+	// request is the last one built. While requestOut, keepaliveLoop sends it again
+	// at resendAt; resent says it has. resendWait is the longest the back-off can
+	// be, and doubles with each copy.
 	request       []byte
 	resendAt      time.Time
 	resendWait    time.Duration
@@ -1616,7 +1624,7 @@ func (rm *RelayManager) keepaliveLoop(ctx context.Context, generation, droppedBe
 	defer rm.loopsWG.Done()
 	ticker := time.NewTicker(rm.intervalTime)
 	defer ticker.Stop()
-	resend := time.NewTicker(handshakeRetransmit)
+	resend := time.NewTimer(handshakeRetransmit)
 	defer resend.Stop()
 
 	for {
@@ -1627,7 +1635,7 @@ func (rm *RelayManager) keepaliveLoop(ctx context.Context, generation, droppedBe
 		case <-ctx.Done():
 			return
 		case <-resend.C:
-			rm.resendRequest()
+			resend.Reset(rm.resendRequest())
 		case <-ticker.C:
 			if rm.State() != RelayStateActive {
 				continue
@@ -1818,10 +1826,8 @@ func (rm *RelayManager) reconnectWithBackoff() {
 		subs := rm.allSubscriptions()
 		rm.subMu.Unlock()
 		for _, sub := range subs {
-			// Read first: OnStateChange, or a DataChan reader that sees the close,
-			// may Unsubscribe and drop the holder.
-			cb := sub.cb()
-			sub.setState(SubscriptionStateError)
+			// One holder gets both calls, also when it unsubscribes in between.
+			cb := sub.setState(SubscriptionStateError)
 			// Closed first, or an OnError that waits for the DataChan reader never returns.
 			sub.closeData()
 			// Skipped once Close has begun. Close does not wait for a call that got past this.
@@ -1967,21 +1973,25 @@ func (rm *RelayManager) createRequest() ([]byte, error) {
 	return req, err
 }
 
-// resendRequest writes an unanswered Request again, the same bytes. With a nonce
-// per Request, a relay that takes only the last one refuses joins until the
-// Query for it arrives.
-func (rm *RelayManager) resendRequest() {
+// resendRequest writes an unanswered Request again, the same bytes, once its random
+// back-off (see handshakeRetransmit) is over. With a nonce per Request, a relay that
+// takes only the last one refuses joins until the Query for it arrives. It returns
+// when to look again: within handshakeRetransmit, as a newer Request may be due then.
+func (rm *RelayManager) resendRequest() time.Duration {
 	rm.joinMu.Lock()
 	defer rm.joinMu.Unlock()
-	now := time.Now()
 	// A held Request has not been sent yet, and a failed build leaves none.
-	if !rm.requestOut || !rm.tunnelUp || rm.heldRequest != nil || rm.request == nil || now.Before(rm.resendAt) {
-		return
+	if !rm.requestOut || !rm.tunnelUp || rm.heldRequest != nil || rm.request == nil {
+		return handshakeRetransmit
+	}
+	if wait := time.Until(rm.resendAt); wait > 0 {
+		return min(wait, handshakeRetransmit)
 	}
 	_ = rm.transport.Send(rm.request)
 	rm.resent = true
 	rm.resendWait *= 2
-	rm.resendAt = now.Add(rm.resendWait)
+	rm.resendAt = time.Now().Add(handshakeRetransmit + rand.N(rm.resendWait-handshakeRetransmit+1))
+	return handshakeRetransmit
 }
 
 // outerECNOf returns the outer ECN of the transport's last datagram, when the

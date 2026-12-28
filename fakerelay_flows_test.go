@@ -318,6 +318,71 @@ func TestUnansweredKeepaliveRequestIsResent(t *testing.T) {
 	}
 }
 
+// TestResendBackOffIsRandom: each further copy waits between the first back-off and
+// a limit that doubles (RFC 7450 section 5.2.3.5.3).
+func TestResendBackOffIsRandom(t *testing.T) {
+	fr := newFakeRelay(t, withGatewayAddress(), withQueryIntervalCode(0x7f))
+	rm := newTestManager(t, fr)
+	mustOpen(t, rm)
+	fr.dropRequests.Store(1 << 30)
+	sendKeepalive(t, rm)
+
+	const limit = 4 * handshakeRetransmit
+	below := 0
+	for range 20 {
+		rm.joinMu.Lock()
+		rm.resendWait, rm.resendAt = limit/2, time.Time{}
+		rm.joinMu.Unlock()
+		before := time.Now()
+		rm.resendRequest()
+		after := time.Now()
+		rm.joinMu.Lock()
+		due := rm.resendAt
+		rm.joinMu.Unlock()
+		if due.Sub(before) < handshakeRetransmit || due.Sub(after) > limit {
+			t.Fatalf("the next copy is due in %v, want between %v and %v", due.Sub(after), handshakeRetransmit, limit)
+		}
+		if due.Sub(before) < limit*3/4 {
+			below++
+		}
+	}
+	if below == 0 {
+		t.Errorf("20 back-offs were all near the limit of %v", limit)
+	}
+
+	// A new Request is due sooner than a copy far into its back-off.
+	rm.joinMu.Lock()
+	rm.resendAt = time.Now().Add(time.Hour)
+	rm.joinMu.Unlock()
+	if wait := rm.resendRequest(); wait > handshakeRetransmit {
+		t.Errorf("the loop looks again in %v, want within %v", wait, handshakeRetransmit)
+	}
+}
+
+// TestResendGoesOutWhenDue: rounded up to the loop's next whole second, the random
+// back-off after the second copy would always be 2s.
+func TestResendGoesOutWhenDue(t *testing.T) {
+	fr := newFakeRelay(t, withGatewayAddress(), withQueryIntervalCode(0x7f))
+	rm := newTestManager(t, fr)
+	mustOpen(t, rm)
+	fr.dropRequests.Store(1 << 30)
+	before := fr.requests.Load()
+	sendKeepalive(t, rm)
+	arrived := func(copies int64) {
+		t.Helper()
+		waitFor(t, 4*time.Second, func() bool { return fr.requests.Load() >= before+copies }, "the next copy")
+	}
+	arrived(2)
+	rm.joinMu.Lock()
+	due := time.Now().Add(handshakeRetransmit + 100*time.Millisecond)
+	rm.resendAt = due
+	rm.joinMu.Unlock()
+	arrived(3)
+	if late := time.Since(due); late < 0 || late > 500*time.Millisecond {
+		t.Errorf("the third copy came %v after it was due", late)
+	}
+}
+
 // TestFurtherRequestsEndOnASlowPath: every Request here is resent before its
 // Query arrives, and that must not earn another one for ever.
 func TestFurtherRequestsEndOnASlowPath(t *testing.T) {
@@ -326,7 +391,7 @@ func TestFurtherRequestsEndOnASlowPath(t *testing.T) {
 	rm := newTestManager(t, fr)
 	mustOpen(t, rm)
 	subscribeActive(t, rm, tunnelFamilies["ipv4"].key)
-	// The chain is over within 3s; the first keepalive is due at 12.7s.
+	// The chain is over within 4.5s; the first keepalive is due at 12.7s.
 	time.Sleep(6 * time.Second)
 	n := fr.requests.Load()
 	time.Sleep(4 * time.Second)

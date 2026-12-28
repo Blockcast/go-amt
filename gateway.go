@@ -909,7 +909,7 @@ func (g *Gateway) handleMembershipQuery(data []byte) error {
 	// nonce, gets it refused. A Query without the G flag names no endpoint.
 	if g.resent.Load() && membershipQuery.HasGatewayAddress {
 		if err := g.sendRequest(); err != nil {
-			slog.Warn("amt: request after a retransmission failed", "error", err)
+			slog.Warn("amt: request after a retransmission failed", "relay", relayAddrString(g.RelayAddr), "error", err)
 		}
 	}
 
