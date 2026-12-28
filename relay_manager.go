@@ -678,12 +678,12 @@ func (rm *RelayManager) setRelay(relayAddr net.UDPAddr) error {
 }
 
 // Close shuts down the relay manager. If a keepalive's Request is unanswered, it first
-// waits up to 2 s for the Query, and data is still delivered then. While another Close
-// runs, a second one, also one from a callback that the first one calls, may return
-// before the first has finished its callbacks.
+// resends it and waits up to 2 s for the Query, and data is still delivered then. While
+// another Close runs, a second one, also one from a callback that the first one calls,
+// may return before the first has finished its callbacks.
 func (rm *RelayManager) Close() error {
 	rm.state.Store(RelayStateClosed)
-	rm.awaitQuery()
+	rm.awaitQuery(goodbyeWait)
 	// Before mu, which is locked while the transport opens and during the first
 	// handshake: ctx ends both.
 	if cancel := rm.cancel.Load(); cancel != nil {
@@ -1028,26 +1028,30 @@ func (rm *RelayManager) WaitLeaves(ctx context.Context) error {
 	})
 }
 
-// goodbyeWait bounds awaitQuery. A Request that was just sent is resent halfway
-// through, so one lost datagram does not cost the goodbye.
+// goodbyeWait bounds awaitQuery when the tunnel ends for good. The Request goes out once
+// more halfway through, so one more lost datagram does not cost the goodbye.
 const goodbyeWait = 2 * handshakeRetransmit
 
-// awaitQuery waits for the Query of an outstanding Request before the tunnel is ended
-// for good. Until then a Teardown, or the leaves in its place, would have the nonce
-// of an older Request. A relay that takes only the last one refuses that and sends on
-// until the membership times out. The caller has set a state in which no newer Request
+// awaitQuery resends an outstanding Request and waits up to limit for its Query, before
+// the tunnel is ended. Until then a Teardown, or the leaves in its place, would have the
+// nonce of an older Request. A relay that takes only the last one refuses that and sends
+// on until the membership times out. The caller has set a state in which no newer Request
 // is sent, see givingUp, and stops the loops after this: the read loop takes the Query.
-//
-// A reconnect to a silent relay does not call it. A Request that is still unanswered
-// then has been resent for a whole keepalive interval, so waiting only adds to the
-// outage.
-func (rm *RelayManager) awaitQuery() {
-	ctx, cancel := context.WithTimeout(context.Background(), goodbyeWait)
-	defer cancel()
-	_ = rm.waitWhile(ctx, func() bool {
+func (rm *RelayManager) awaitQuery(limit time.Duration) {
+	waiting := func() bool {
 		// A held Request was never sent, so the relay's last one has been answered.
 		return rm.requestOut && rm.heldRequest == nil && rm.loopsRunning()
-	})
+	}
+	rm.joinMu.Lock()
+	if rm.tunnelUp && waiting() {
+		// keepaliveLoop may be far into its back-off, or have started this reconnect and ended.
+		_ = rm.transport.Send(rm.request)
+		rm.resent, rm.resendAt = true, time.Now().Add(handshakeRetransmit)
+	}
+	rm.joinMu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	defer cancel()
+	_ = rm.waitWhile(ctx, waiting)
 }
 
 // givingUp reports whether the current tunnel is about to end. A Request sent then
@@ -1748,9 +1752,11 @@ func (rm *RelayManager) reconnectWithBackoff() {
 	}
 	rm.reconnectMu.Lock()
 	defer rm.reconnectMu.Unlock()
+	limit := handshakeRetransmit // one round trip, as this adds to an outage
 	if rm.ctx.Err() != nil {
-		rm.awaitQuery() // as in Close
+		limit = goodbyeWait // as in Close
 	}
+	rm.awaitQuery(limit)
 	rm.stopLoops()
 
 	// Configure exponential backoff

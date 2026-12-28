@@ -840,7 +840,13 @@ func TestGoodbyeWaitsForTheOutstandingQuery(t *testing.T) {
 			}
 			within(t, 5*time.Second, "the Close", closed)
 		},
-		"the end of Open's context": func(_ *testing.T, _ *RelayManager, cancelOpen func()) { cancelOpen() },
+		"the end of Open's context":    func(_ *testing.T, _ *RelayManager, cancelOpen func()) { cancelOpen() },
+		"a reconnect for want of data": func(_ *testing.T, rm *RelayManager, _ func()) { go rm.reconnectWithBackoff() },
+		"Close during that reconnect": func(t *testing.T, rm *RelayManager, _ func()) {
+			go rm.reconnectWithBackoff()
+			waitFor(t, 2*time.Second, func() bool { return rm.State() != RelayStateActive }, "the reconnect")
+			_ = rm.Close()
+		},
 	} {
 		for family, tc := range tunnelFamilies {
 			for _, gFlag := range []bool{true, false} {
@@ -856,6 +862,7 @@ func TestGoodbyeWaitsForTheOutstandingQuery(t *testing.T) {
 						t.Fatalf("Open: %v", err)
 					}
 					subscribeActive(t, rm, tc.key)
+					fr.dropDiscoveries.Store(1 << 30) // or a new tunnel's Query would be the last
 					before := fr.queried.Load()
 					sendKeepalive(t, rm)
 					waitFor(t, 2*time.Second, func() bool { return fr.queried.Load() > before }, "the keepalive's Request")
@@ -873,16 +880,24 @@ func TestGoodbyeWaitsForTheOutstandingQuery(t *testing.T) {
 }
 
 // TestGoodbyeResendsTheRequestItWaitsFor: the Query is lost, so the same Request goes
-// out again. Its answer is followed by no further Request, whose nonce the goodbye
-// would miss.
+// out again at once, as the next resend may be far away. Its answer is followed by no
+// further Request, whose nonce the goodbye would miss.
 func TestGoodbyeResendsTheRequestItWaitsFor(t *testing.T) {
+	closeIt := func(rm *RelayManager, _ func()) { _ = rm.Close() }
+	cancelIt := func(_ *RelayManager, cancelOpen func()) { cancelOpen() }
 	for _, tc := range []struct {
-		name            string
-		byContext, slow bool
+		name   string
+		end    func(rm *RelayManager, cancelOpen func())
+		slow   bool
+		lost   int64
+		within time.Duration
 	}{
-		{name: "Close"},
-		{name: "the end of Open's context", byContext: true},
-		{name: "the same, and a slow answer to the Query", byContext: true, slow: true},
+		{name: "Close", end: closeIt, lost: 1, within: goodbyeWait / 2},
+		{name: "Close, and the next Query is lost too", end: closeIt, lost: 2, within: goodbyeWait},
+		{name: "the end of Open's context", end: cancelIt, lost: 1, within: goodbyeWait / 2},
+		{name: "the same, and a slow answer to the Query", end: cancelIt, slow: true, lost: 1, within: goodbyeWait / 2},
+		{name: "a reconnect for want of data", lost: 1, within: goodbyeWait / 2,
+			end: func(rm *RelayManager, _ func()) { go rm.reconnectWithBackoff() }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var rm *RelayManager
@@ -899,17 +914,21 @@ func TestGoodbyeResendsTheRequestItWaitsFor(t *testing.T) {
 			if err := rm.Open(ctx); err != nil {
 				t.Fatalf("Open: %v", err)
 			}
-			fr.dropQueries.Store(1)
+			fr.dropQueries.Store(tc.lost)
+			fr.dropDiscoveries.Store(1 << 30) // or a new tunnel's Query would be the last
 			before := fr.requests.Load()
 			sendKeepalive(t, rm)
-			if tc.byContext {
-				cancel()
-			} else {
-				_ = rm.Close()
-			}
+			rm.joinMu.Lock()
+			rm.resendAt = time.Now().Add(time.Hour)
+			rm.joinMu.Unlock()
+			start := time.Now()
+			tc.end(rm, cancel)
 			waitGoodbye(t, fr)
-			if n := fr.requests.Load() - before; n != 2 {
-				t.Errorf("%d Requests, want the keepalive's and its retransmission", n)
+			if d := time.Since(start); d >= tc.within {
+				t.Errorf("the goodbye came after %v, want less than %v", d, tc.within)
+			}
+			if n := fr.requests.Load() - before; n != tc.lost+1 {
+				t.Errorf("%d Requests, want %d: the keepalive's and one copy per lost Query", n, tc.lost+1)
 			}
 		})
 	}
@@ -960,6 +979,36 @@ func TestCloseGivesUpOnAQueryThatNeverComes(t *testing.T) {
 	waitGoodbye(t, fr)
 }
 
+// TestReconnectGivesUpOnAQueryThatNeverComes: at a dead relay a reconnect starts one
+// handshakeRetransmit later, and a Close during that wait ends with it.
+func TestReconnectGivesUpOnAQueryThatNeverComes(t *testing.T) {
+	for name, end := range map[string]func(t *testing.T, fr *fakeRelay, rm *RelayManager){
+		"the reconnect": func(t *testing.T, fr *fakeRelay, _ *RelayManager) {
+			waitFor(t, goodbyeWait, func() bool { return fr.discoveries.Load() == 2 }, "the new Discovery")
+		},
+		"Close": func(t *testing.T, _ *fakeRelay, rm *RelayManager) {
+			waitFor(t, goodbyeWait, func() bool { return rm.State() != RelayStateActive }, "the reconnect")
+			within(t, goodbyeWait, "Close", inBackground(func() { _ = rm.Close() }))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			fr := newFakeRelay(t, withGatewayAddress(), withQueryIntervalCode(0x7f))
+			rm := newTestManager(t, fr)
+			mustOpen(t, rm)
+			fr.dropRequests.Store(1 << 30)
+			sendKeepalive(t, rm)
+			start := time.Now()
+			go rm.reconnectWithBackoff()
+			end(t, fr, rm)
+			if d := time.Since(start); d < handshakeRetransmit || d >= goodbyeWait {
+				t.Errorf("%s took %v, want between %v and %v", name, d, handshakeRetransmit, goodbyeWait)
+			}
+			waitGoodbye(t, fr)
+		})
+	}
+}
+
 // noRequests is a protocol that cannot build a Request.
 type noRequests struct {
 	AMTProtocol
@@ -1003,7 +1052,7 @@ func TestCloseWaitsForNoQueryWithoutNeed(t *testing.T) {
 		"during a reconnect's handshake": {before: func(t *testing.T, fr *fakeRelay, rm *RelayManager) {
 			unanswered(t, fr, rm)
 			go rm.reconnectWithBackoff()
-			waitFor(t, 2*time.Second, func() bool { return rm.State() == RelayStateRequesting }, "the handshake")
+			waitFor(t, 5*time.Second, func() bool { return rm.State() == RelayStateRequesting }, "the handshake")
 		}},
 		"the socket fails first": {before: func(t *testing.T, fr *fakeRelay, rm *RelayManager) {
 			unanswered(t, fr, rm)
