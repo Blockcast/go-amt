@@ -960,6 +960,14 @@ func TestCloseGivesUpOnAQueryThatNeverComes(t *testing.T) {
 	waitGoodbye(t, fr)
 }
 
+// noRequests is a protocol that cannot build a Request.
+type noRequests struct {
+	AMTProtocol
+	RebindTeardownReporter
+}
+
+func (noRequests) CreateRequestMessage(bool) ([]byte, error) { return nil, errors.New("no Request") }
+
 // TestCloseWaitsForNoQueryWithoutNeed: Close returns at once when no Query can come, or
 // none is wanted for the goodbye.
 func TestCloseWaitsForNoQueryWithoutNeed(t *testing.T) {
@@ -986,6 +994,12 @@ func TestCloseWaitsForNoQueryWithoutNeed(t *testing.T) {
 					t.Fatal("no Request is held")
 				}
 			}},
+		"a Request that could not be built": {goodbye: true, before: func(t *testing.T, _ *fakeRelay, rm *RelayManager) {
+			rm.protocol = noRequests{rm.protocol, rm.protocol.(RebindTeardownReporter)}
+			if _, err := rm.sendKeepalive(); err == nil {
+				t.Fatal("the build did not fail")
+			}
+		}},
 		"during a reconnect's handshake": {before: func(t *testing.T, fr *fakeRelay, rm *RelayManager) {
 			unanswered(t, fr, rm)
 			go rm.reconnectWithBackoff()

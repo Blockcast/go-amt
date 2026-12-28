@@ -557,7 +557,7 @@ func (rm *RelayManager) Open(ctx context.Context) error {
 
 			// Start exactly one read/keepalive pair for the initial generation.
 			rm.startLoops()
-			// The loops only stop when ctx ends. This reports it.
+			// The loops do not end with ctx. This gives the tunnel up then.
 			context.AfterFunc(ctx, rm.reconnectWithBackoff)
 
 			return nil
@@ -1742,7 +1742,7 @@ func (rm *RelayManager) forgetStarved() {
 
 // reconnectWithBackoff attempts to reconnect with exponential backoff
 func (rm *RelayManager) reconnectWithBackoff() {
-	// The loops run only in Active, so in any other state this is a second trigger.
+	// The loops start only in Active, so in any other state this is a second trigger.
 	if !rm.state.CompareAndSwap(RelayStateActive, RelayStateReconnecting) {
 		return
 	}
@@ -2013,7 +2013,8 @@ func WaitRelayLeaves(ctx context.Context) error {
 	return err
 }
 
-// CloseRelayManager closes and removes a RelayManager from the registry
+// CloseRelayManager closes and removes a RelayManager from the registry. Close says
+// how long that can take.
 func CloseRelayManager(relayAddr net.UDPAddr) error {
 	key := relayAddr.String()
 	rm, ok := relayManagerRegistry.LoadAndDelete(key)
@@ -2033,15 +2034,18 @@ func (rm *RelayManager) createRequest() ([]byte, error) {
 	if rm.givingUp() {
 		return nil, errTunnelClosed
 	}
-	rm.heldRequest = nil
-	_, rm.requestOut = rm.protocol.(RebindTeardownReporter)
 	req, err := rm.protocol.CreateRequestMessage(false)
-	if err == nil && rm.config.RequestECN {
+	if err != nil {
+		return nil, err // nothing to send, so requestOut stays as it is
+	}
+	if rm.config.RequestECN {
 		req = requestECN(req)
 	}
+	rm.heldRequest = nil
+	_, rm.requestOut = rm.protocol.(RebindTeardownReporter)
 	rm.request, rm.resent, rm.resendWait = req, false, handshakeRetransmit
 	rm.resendAt = time.Now().Add(rm.resendWait)
-	return req, err
+	return req, nil
 }
 
 // resendRequest writes an unanswered Request again, the same bytes, once its random
@@ -2051,8 +2055,8 @@ func (rm *RelayManager) createRequest() ([]byte, error) {
 func (rm *RelayManager) resendRequest() time.Duration {
 	rm.joinMu.Lock()
 	defer rm.joinMu.Unlock()
-	// A held Request has not been sent yet, and a failed build leaves none.
-	if !rm.requestOut || !rm.tunnelUp || rm.heldRequest != nil || rm.request == nil {
+	// A held Request has not been sent yet.
+	if !rm.requestOut || !rm.tunnelUp || rm.heldRequest != nil {
 		return handshakeRetransmit
 	}
 	if wait := time.Until(rm.resendAt); wait > 0 {
