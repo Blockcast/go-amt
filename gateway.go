@@ -81,6 +81,11 @@ type Gateway struct {
 	// (RFC 7450 sections 5.2.3.4.5 and 5.2.3.5.6). Atomic because the keepalive
 	// goroutine sends both kinds too.
 	outstanding atomic.Pointer[[]byte]
+	// resent is set once the outstanding Request has gone out twice, so both
+	// copies can be answered.
+	resent atomic.Bool
+	// nonces is guarded by handleMu once Open has returned.
+	nonces nonceWatch
 	// relayDest is the unicast relay address taken from the Relay
 	// Advertisement, nil until one names another address than RelayAddr. See dest.
 	//
@@ -237,6 +242,8 @@ func (g *Gateway) sendRequest() error {
 	defer C.amt_buffer_free(outMsg)
 
 	data := C.GoBytes(unsafe.Pointer(outMsg.data), C.int(outMsg.len))
+	g.nonces.observe(data)
+	g.resent.Store(false)
 	g.outstanding.Store(&data)
 	_, err := g.conn.WriteTo(data, g.cm, g.dest())
 	return err
@@ -492,6 +499,9 @@ func (g *Gateway) Open() (err error) {
 				if _, err = g.conn.WriteTo(*g.outstanding.Load(), g.cm, to); err != nil {
 					return fmt.Errorf("error retransmitting: %w", err)
 				}
+				if advertised {
+					g.resent.Store(true)
+				}
 				retries++
 				retransmitted++
 				resendAt = time.Now().Add(handshakeRetransmit + rand.N(handshakeRetransmit<<retries-handshakeRetransmit+1))
@@ -551,14 +561,6 @@ func (g *Gateway) Open() (err error) {
 				continue
 			} else if queryErr != nil {
 				return queryErr
-			}
-			// Both copies of a resent Request can be answered. The late one would pass
-			// for a new endpoint and end the live tunnel; one more Request, with its
-			// own nonce, gets it refused. A Query without the G flag names no endpoint.
-			if retries > 0 && msg[1]&0x01 != 0 && !g.leave.Load() {
-				if err := g.refreshMembership(); err != nil {
-					slog.Warn("amt: request after a retransmission failed", "relay", relay, "error", err)
-				}
 			}
 			// Only now. handleMembershipQuery has also had its chance to adopt
 			// the relay's own QQIC into intervalTime, so the first sleep is the
@@ -705,23 +707,26 @@ func (g *Gateway) refreshMembership() error {
 	defer g.handleMu.Unlock()
 	// A rediscovery lost a datagram while old data still arrives: the library
 	// refuses a new Request here, so resend what is outstanding, with its nonce.
-	var to net.Addr
 	switch C.amt_gateway_state(g.handle) {
 	case C.AMT_STATE_DISCOVERING:
-		to = g.RelayAddr
+		_, err := g.conn.WriteTo(*g.outstanding.Load(), g.cm, g.RelayAddr)
+		return err
 	case C.AMT_STATE_REQUESTING:
-		to = g.dest()
-	default:
-		return g.sendRequest()
+		return g.writeRequestAgain()
 	}
-	_, err := g.conn.WriteTo(*g.outstanding.Load(), g.cm, to)
-	return err
+	return g.sendRequest()
 }
 
 // resendRequest writes the outstanding Request again.
 func (g *Gateway) resendRequest() error {
 	g.handleMu.Lock()
 	defer g.handleMu.Unlock()
+	return g.writeRequestAgain()
+}
+
+// writeRequestAgain is resendRequest for a caller that holds handleMu.
+func (g *Gateway) writeRequestAgain() error {
+	g.resent.Store(true)
 	_, err := g.conn.WriteTo(*g.outstanding.Load(), g.cm, g.dest())
 	return err
 }
@@ -868,7 +873,7 @@ func (g *Gateway) handleMembershipQuery(data []byte) error {
 
 	// The relay still sends to an endpoint this Query no longer reports, so that
 	// tunnel's Teardown goes ahead of the Update (RFC 7450 section 5.2.3.7.1).
-	teardown, err := rebindTeardown(g.handle)
+	teardown, err := g.nonces.rebindTeardown(g.handle)
 	if err != nil {
 		return err
 	}
@@ -897,6 +902,15 @@ func (g *Gateway) handleMembershipQuery(data []byte) error {
 	// Send membership update
 	if err = g.sendMembershipUpdate(*membershipQuery); err != nil {
 		return fmt.Errorf("error in sendMembershipUpdate: %w", err)
+	}
+
+	// Both copies of a resent Request can be answered. The late one would pass
+	// for a new endpoint and end the live tunnel; one more Request, with its own
+	// nonce, gets it refused. A Query without the G flag names no endpoint.
+	if g.resent.Load() && membershipQuery.HasGatewayAddress {
+		if err := g.sendRequest(); err != nil {
+			slog.Warn("amt: request after a retransmission failed", "error", err)
+		}
 	}
 
 	return nil

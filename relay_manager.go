@@ -448,8 +448,14 @@ type RelayManager struct {
 	// nonce. left holds the leaves that the next Query repeats, leavesPending counts the
 	// retransmissions not yet sent or abandoned, and heldRequest goes out after the
 	// next joins.
-	requestOut    bool
-	heldRequest   []byte
+	requestOut  bool
+	heldRequest []byte
+	// request is the last one built. While requestOut, keepaliveLoop sends it
+	// again at resendAt, then resendWait later, doubling; resent says it has.
+	request       []byte
+	resendAt      time.Time
+	resendWait    time.Duration
+	resent        bool
 	left          map[SubscriptionKey]struct{}
 	leavesPending int
 
@@ -1370,6 +1376,7 @@ func (rm *RelayManager) sendJoins() ([]*Subscription, error) {
 	if rm.heldRequest != nil {
 		_ = rm.transport.Send(rm.heldRequest)
 		rm.heldRequest = nil
+		rm.resendAt = time.Now().Add(rm.resendWait)
 	}
 	return subs, nil
 }
@@ -1471,7 +1478,8 @@ func (rm *RelayManager) answerQuery(generation uint64, query []byte) {
 	if !rm.generationActive(generation) {
 		return
 	}
-	if err := rm.handleKeepaliveQuery(query); err != nil {
+	wait, err := rm.handleKeepaliveQuery(query)
+	if err != nil {
 		return
 	}
 	// With nothing subscribed this sends no Update, and a Query left unanswered
@@ -1480,24 +1488,40 @@ func (rm *RelayManager) answerQuery(generation uint64, query []byte) {
 	if rm.protocol.State() == AMTStateQuerying {
 		_ = rm.sendCurrentState()
 	}
+	// The late answer to a resent Request would pass for a new endpoint: one more
+	// Request, after the joins, as in performHandshake.
+	if wait > 0 && query[1]&0x01 != 0 {
+		if request, err := rm.createRequest(); err == nil {
+			// With a fresh wait, a path slower than that would resend this one
+			// too, and each further one, without end.
+			rm.joinMu.Lock()
+			rm.resendWait, rm.resendAt = wait, time.Now().Add(wait)
+			rm.joinMu.Unlock()
+			_ = rm.transport.Send(request)
+		}
+	}
 }
 
 // handleKeepaliveQuery hands the Query to the protocol and, when it reports a
 // new gateway endpoint, tears the tunnel at the old one down. It holds joinMu:
 // an Update built in between would replace the tunnel the Teardown must name.
-// Then it repeats the leaves in left. The joins follow anyway.
-func (rm *RelayManager) handleKeepaliveQuery(query []byte) error {
+// Then it repeats the leaves in left. The joins follow anyway. wait is zero, or
+// the back-off the Query's Request reached if it went out more than once.
+func (rm *RelayManager) handleKeepaliveQuery(query []byte) (wait time.Duration, _ error) {
 	rm.joinMu.Lock()
 	defer rm.joinMu.Unlock()
 	if _, _, err := rm.protocol.HandleQuery(query); err != nil {
-		return err
+		return 0, err
 	}
 	if rebinder, ok := rm.protocol.(RebindTeardownReporter); ok {
 		if teardown, err := rebinder.CreateRebindTeardownMessage(); err == nil && teardown != nil {
 			_ = rm.transport.Send(teardown)
 		}
 	}
-	rm.requestOut = false
+	if rm.resent {
+		wait = rm.resendWait
+	}
+	rm.requestOut, rm.resent = false, false
 	for key := range rm.left {
 		if rm.sourceGroupSubscribed(key) {
 			delete(rm.left, key)
@@ -1505,7 +1529,7 @@ func (rm *RelayManager) handleKeepaliveQuery(query []byte) error {
 			rm.retransmitLeave(key)
 		}
 	}
-	return nil
+	return wait, nil
 }
 
 // routeDataToSubscription routes multicast data to the appropriate subscription
@@ -1592,6 +1616,8 @@ func (rm *RelayManager) keepaliveLoop(ctx context.Context, generation, droppedBe
 	defer rm.loopsWG.Done()
 	ticker := time.NewTicker(rm.intervalTime)
 	defer ticker.Stop()
+	resend := time.NewTicker(handshakeRetransmit)
+	defer resend.Stop()
 
 	for {
 		if !rm.generationActive(generation) {
@@ -1600,6 +1626,8 @@ func (rm *RelayManager) keepaliveLoop(ctx context.Context, generation, droppedBe
 		select {
 		case <-ctx.Done():
 			return
+		case <-resend.C:
+			rm.resendRequest()
 		case <-ticker.C:
 			if rm.State() != RelayStateActive {
 				continue
@@ -1933,7 +1961,26 @@ func (rm *RelayManager) createRequest() ([]byte, error) {
 	if err == nil && rm.config.RequestECN {
 		req = requestECN(req)
 	}
+	rm.request, rm.resent, rm.resendWait = req, false, handshakeRetransmit
+	rm.resendAt = time.Now().Add(rm.resendWait)
 	return req, err
+}
+
+// resendRequest writes an unanswered Request again, the same bytes. With a nonce
+// per Request, a relay that takes only the last one refuses joins until the
+// Query for it arrives.
+func (rm *RelayManager) resendRequest() {
+	rm.joinMu.Lock()
+	defer rm.joinMu.Unlock()
+	now := time.Now()
+	// A held Request has not been sent yet, and a failed build leaves none.
+	if !rm.requestOut || !rm.tunnelUp || rm.heldRequest != nil || rm.request == nil || now.Before(rm.resendAt) {
+		return
+	}
+	_ = rm.transport.Send(rm.request)
+	rm.resent = true
+	rm.resendWait *= 2
+	rm.resendAt = now.Add(rm.resendWait)
 }
 
 // outerECNOf returns the outer ECN of the transport's last datagram, when the

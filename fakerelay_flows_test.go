@@ -282,6 +282,59 @@ func TestKeepaliveReplacesTheRequestAfterAResentOne(t *testing.T) {
 	}
 }
 
+// TestUnansweredKeepaliveRequestIsResent: until its Query, a relay that takes only
+// the last Request's nonce refuses joins, so the same Request goes out again. Both
+// copies can be answered, so one more follows the answer.
+func TestUnansweredKeepaliveRequestIsResent(t *testing.T) {
+	answered := make(chan []byte, 16)
+	fr := newFakeRelay(t, withGatewayAddress(), withQueryIntervalCode(0x7f),
+		withBeforeAnswer(func(_ *fakeRelay, _ *net.UDPAddr, msg []byte) {
+			if m.MessageType(msg[0]&0x0F) == m.RequestType {
+				answered <- slices.Clone(msg[4:8])
+			}
+		}))
+	rm := newTestManager(t, fr)
+	mustOpen(t, rm)
+	subscribeActive(t, rm, tunnelFamilies["ipv4"].key)
+	<-answered // the handshake's
+
+	next := func(what string) []byte {
+		t.Helper()
+		select {
+		case nonce := <-answered:
+			return nonce
+		case <-time.After(4 * time.Second):
+			t.Fatalf("no %s", what)
+			return nil
+		}
+	}
+	fr.dropRequests.Store(1)
+	nonce := sendKeepalive(t, rm)
+	if got := next("resent Request"); !bytes.Equal(got, nonce) {
+		t.Errorf("resent nonce = %x, want %x", got, nonce)
+	}
+	if got := next("further Request"); bytes.Equal(got, nonce) {
+		t.Errorf("further Request has nonce %x again", got)
+	}
+}
+
+// TestFurtherRequestsEndOnASlowPath: every Request here is resent before its
+// Query arrives, and that must not earn another one for ever.
+func TestFurtherRequestsEndOnASlowPath(t *testing.T) {
+	t.Parallel()
+	fr := newFakeRelay(t, withGatewayAddress(), withQueryDelay(2200*time.Millisecond), withQueryIntervalCode(0x7f))
+	rm := newTestManager(t, fr)
+	mustOpen(t, rm)
+	subscribeActive(t, rm, tunnelFamilies["ipv4"].key)
+	// The chain is over within 3s; the first keepalive is due at 12.7s.
+	time.Sleep(6 * time.Second)
+	n := fr.requests.Load()
+	time.Sleep(4 * time.Second)
+	if got := fr.requests.Load(); got != n {
+		t.Errorf("Requests went from %d to %d with no keepalive due", n, got)
+	}
+}
+
 // TestWaitLeavesWaitsForLeavesTheRelayTakes: a relay that takes only the last
 // Request's nonce refuses both copies of a leave that come before its Query. Two
 // more go out after the Query, and WaitLeaves returns only then. With no Request

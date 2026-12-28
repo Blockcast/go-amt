@@ -13,6 +13,7 @@ package amt
 import "C"
 import (
 	"fmt"
+	"log/slog"
 	"net/netip"
 	"sync"
 	"time"
@@ -34,6 +35,7 @@ type CGOProtocol struct {
 	handle C.amt_gateway_handle_t
 	state  AMTState
 	mu     sync.Mutex
+	nonces nonceWatch
 }
 
 // NewCGOProtocol creates a new CGO-based protocol instance
@@ -149,7 +151,9 @@ func (p *CGOProtocol) CreateRequestMessage(preferNative bool) ([]byte, error) {
 	defer C.amt_buffer_free(outMsg)
 
 	p.state = AMTStateRequesting
-	return C.GoBytes(unsafe.Pointer(outMsg.data), C.int(outMsg.len)), nil
+	request := C.GoBytes(unsafe.Pointer(outMsg.data), C.int(outMsg.len))
+	p.nonces.observe(request)
+	return request, nil
 }
 
 func (p *CGOProtocol) HandleQuery(data []byte) ([]byte, time.Duration, error) {
@@ -358,12 +362,33 @@ func (p *CGOProtocol) CreateRebindTeardownMessage() ([]byte, error) {
 			Message: "protocol not initialized",
 		}
 	}
-	return rebindTeardown(p.handle)
+	return p.nonces.rebindTeardown(p.handle)
+}
+
+// nonceWatch notices a libamt_protocol from before each Request had its own
+// nonce. It builds the rebind Teardown too, but there a late copy of an old Query
+// passes for a new one, and the Teardown would end the live tunnel.
+type nonceWatch struct {
+	last   [4]byte
+	reused bool
+}
+
+// observe takes each new Request the library builds.
+func (w *nonceWatch) observe(request []byte) {
+	nonce := [4]byte(request[4:8])
+	if nonce == w.last && !w.reused {
+		w.reused = true
+		slog.Warn("amt: libamt_protocol reuses the Request nonce, so no rebind Teardown is sent; build it from the amt-protocol submodule")
+	}
+	w.last = nonce
 }
 
 // rebindTeardown is the Teardown for the old endpoint, owed after a Query that
 // reports a new one (RFC 7450 section 5.2.3.7.1), or nil.
-func rebindTeardown(handle C.amt_gateway_handle_t) ([]byte, error) {
+func (w *nonceWatch) rebindTeardown(handle C.amt_gateway_handle_t) ([]byte, error) {
+	if w.reused {
+		return nil, nil
+	}
 	var outMsg C.amt_buffer_t
 	if result := C.amt_gateway_rebind_teardown(handle, &outMsg); result != C.AMT_RESULT_OK {
 		return nil, fmt.Errorf("failed to build rebind teardown: error code %d", result)
