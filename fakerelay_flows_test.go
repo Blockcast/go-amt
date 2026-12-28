@@ -958,6 +958,26 @@ func TestNoHeldRequestGoesOutDuringAClose(t *testing.T) {
 	waitGoodbye(t, fr)
 }
 
+// TestCloseRightAfterAReconnectsJoins: nothing reads yet then, so no Query could come
+// for a Request that goes out with those joins, and the relay would refuse the goodbye.
+func TestCloseRightAfterAReconnectsJoins(t *testing.T) {
+	fr, rm := newHookedManager(t, &hookTransport{}, withLastNonceOnly())
+	mustOpen(t, rm)
+	rm.joinPending.Store(true) // keeps the join for the reconnect
+	if _, err := rm.Subscribe(lifecycleKey(0), SubscriptionCallbacks{OnStateChange: func(_, s SubscriptionState) {
+		if s == SubscriptionStateActive {
+			_ = rm.Close()
+		}
+	}}); err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	fr.dropRequests.Store(1) // so that one more follows the resent one
+	rm.reconnectWithBackoff()
+	if got, spec := fr.waitTeardowns(2); !bytes.Equal(got[1], spec) {
+		t.Errorf("Teardown = %x\nwant       %x", got[1], spec)
+	}
+}
+
 // TestCloseGivesUpOnAQueryThatNeverComes: the goodbye goes out after goodbyeWait all
 // the same, and no keepalive meanwhile.
 func TestCloseGivesUpOnAQueryThatNeverComes(t *testing.T) {

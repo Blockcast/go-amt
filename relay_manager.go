@@ -456,7 +456,7 @@ type RelayManager struct {
 	// then Linux before 7.4 refuses any Update, as it takes only the last Request's
 	// nonce. left holds the leaves that the next Query repeats, leavesPending counts the
 	// retransmissions not yet sent or abandoned, and heldRequest goes out after the
-	// next joins.
+	// next joins, once the loops run.
 	requestOut  bool
 	heldRequest []byte
 	// request is the last one built. While requestOut, keepaliveLoop sends it again
@@ -1427,12 +1427,18 @@ func (rm *RelayManager) sendJoins() ([]*Subscription, error) {
 			return nil, fmt.Errorf("failed to send membership update: %w", err)
 		}
 	}
-	if rm.heldRequest != nil && !rm.givingUp() {
+	rm.sendHeldRequest()
+	return subs, nil
+}
+
+// sendHeldRequest sends the Request that waited for the joins, once the loops run: a
+// Close before that could not wait for its Query. The caller holds joinMu.
+func (rm *RelayManager) sendHeldRequest() {
+	if rm.heldRequest != nil && rm.loopsRunning() && !rm.givingUp() {
 		_ = rm.transport.Send(rm.heldRequest)
 		rm.heldRequest = nil
 		rm.resendAt = time.Now().Add(rm.resendWait)
 	}
-	return subs, nil
 }
 
 // startLoops launches one read/keepalive pair and records its generation.
@@ -1928,6 +1934,9 @@ func (rm *RelayManager) reconnectWithBackoff() {
 		go rm.reconnectWithBackoff()
 		return
 	}
+	rm.joinMu.Lock()
+	rm.sendHeldRequest()
+	rm.joinMu.Unlock()
 
 	// Restore the suspended subscriptions. The batch above restored any it found Joining.
 	rm.subscriptions.Range(func(key SubscriptionKey, sub *Subscription) bool {
