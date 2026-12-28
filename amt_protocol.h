@@ -168,6 +168,9 @@ amt_result_t amt_gateway_handle_advertisement(
 /**
  * Request membership.
  *
+ * Every call mints a new nonce and a Query answering an earlier one is refused,
+ * so retransmit by resending the returned bytes.
+ *
  * @param handle Gateway handle
  * @param p_flag Prefer native multicast flag
  * @param out_message Pointer to receive encoded message buffer
