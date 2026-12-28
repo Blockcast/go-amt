@@ -1026,6 +1026,43 @@ func TestOnErrorStaysWithItsHolder(t *testing.T) {
 	}
 }
 
+// TestOnErrorStaysWithAHolderThatLeavesOnStateError: nor does one that
+// unsubscribes from OnStateChange.
+func TestOnErrorStaysWithAHolderThatLeavesOnStateError(t *testing.T) {
+	_, rm := newHookedManager(t, &hookTransport{})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	told := make(chan int, 2)
+	onError := func(i int) SubscriptionCallbacks {
+		return SubscriptionCallbacks{OnError: func(error) { told <- i }}
+	}
+	activeSubscriptions(t, ctx, rm, 1, func(int) SubscriptionCallbacks {
+		cb := onError(0)
+		cb.OnStateChange = func(_, new SubscriptionState) {
+			if new != SubscriptionStateError {
+				return
+			}
+			if err := rm.Unsubscribe(lifecycleKey(0)); err != nil {
+				t.Errorf("Unsubscribe: %v", err)
+			}
+		}
+		return cb
+	})
+	if _, err := rm.Subscribe(lifecycleKey(0), onError(1)); err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+
+	cancel()
+	select {
+	case i := <-told:
+		if i != 0 {
+			t.Errorf("OnError went to holder %d, want 0", i)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("no OnError")
+	}
+}
+
 // TestNoOnErrorStartsAfterClose: a Close during the report ends it.
 func TestNoOnErrorStartsAfterClose(t *testing.T) {
 	_, rm := newHookedManager(t, &hookTransport{})

@@ -1791,9 +1791,10 @@ func (rm *RelayManager) reconnectWithBackoff() {
 		subs := rm.allSubscriptions()
 		rm.subMu.Unlock()
 		for _, sub := range subs {
-			sub.setState(SubscriptionStateError)
-			// Read before the close: its reader may Unsubscribe and drop the holder.
+			// Read first: OnStateChange, or a DataChan reader that sees the close,
+			// may Unsubscribe and drop the holder.
 			cb := sub.cb()
+			sub.setState(SubscriptionStateError)
 			// Closed first, or an OnError that waits for the DataChan reader never returns.
 			sub.closeData()
 			// Skipped once Close has begun. Close does not wait for a call that got past this.
