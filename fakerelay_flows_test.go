@@ -895,7 +895,8 @@ func TestGoodbyeResendsTheRequestItWaitsFor(t *testing.T) {
 		{name: "Close", end: closeIt, lost: 1, within: goodbyeWait / 2},
 		{name: "Close, and the next Query is lost too", end: closeIt, lost: 2, within: goodbyeWait},
 		{name: "the end of Open's context", end: cancelIt, lost: 1, within: goodbyeWait / 2},
-		{name: "the same, and a slow answer to the Query", end: cancelIt, slow: true, lost: 1, within: goodbyeWait / 2},
+		{name: "the end of Open's context, and the next Query is lost too", end: cancelIt, lost: 2, within: goodbyeWait},
+		{name: "the end of Open's context, and a slow answer to the Query", end: cancelIt, slow: true, lost: 1, within: goodbyeWait / 2},
 		{name: "a reconnect for want of data", lost: 1, within: goodbyeWait / 2,
 			end: func(rm *RelayManager, _ func()) { go rm.reconnectWithBackoff() }},
 	} {
@@ -1056,7 +1057,8 @@ func TestCloseWaitsForNoQueryWithoutNeed(t *testing.T) {
 		}},
 		// The one after a resent Request waits for the first join.
 		"a Request not sent yet": {goodbye: true, opts: []fakeRelayOption{withLostRequests(1)},
-			before: func(t *testing.T, _ *fakeRelay, rm *RelayManager) {
+			before: func(t *testing.T, fr *fakeRelay, rm *RelayManager) {
+				fr.dropRequests.Store(1 << 30) // or an answer would hide that it was sent
 				rm.joinMu.Lock()
 				defer rm.joinMu.Unlock()
 				if rm.heldRequest == nil {
