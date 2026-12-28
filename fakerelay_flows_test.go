@@ -105,13 +105,27 @@ func TestHandshakeRetransmitsLostRequest(t *testing.T) {
 	}
 }
 
+// TestKeepaliveWaitsForTheAnswerToAQuery holds the lock of answerQuery past a tick.
+func TestKeepaliveWaitsForTheAnswerToAQuery(t *testing.T) {
+	fr := newFakeRelay(t, withQueryIntervalCode(5)) // 500 ms
+	rm := newTestManager(t, fr)
+	mustOpen(t, rm)
+
+	rm.queryMu.Lock()
+	before := fr.requests.Load()
+	time.Sleep(750 * time.Millisecond)
+	during := fr.requests.Load() - before
+	rm.queryMu.Unlock()
+	if during != 0 {
+		t.Errorf("Requests sent while a Query is answered = %d, want 0", during)
+	}
+	waitFor(t, 2*time.Second, func() bool { return fr.requests.Load() > before }, "the keepalive after it")
+}
+
 // sendKeepalive sends a Request as keepaliveLoop does, and returns its nonce.
 func sendKeepalive(t *testing.T, rm *RelayManager) (nonce []byte) {
 	t.Helper()
-	request, err := rm.createRequest()
-	if err == nil {
-		err = rm.transport.Send(request)
-	}
+	request, err := rm.sendKeepalive()
 	if err != nil {
 		t.Fatalf("keepalive Request: %v", err)
 	}
@@ -140,7 +154,7 @@ func keepaliveUpdate(t *testing.T, fr *fakeRelay, rm *RelayManager) []byte {
 // TestLateAnswerToAResentRequestIsRefused: the endpoint moves between the two
 // copies of a handshake's Request, so their answers name two endpoints. Whichever
 // comes second, the tunnel at the newer one stays up, and no keepalive is needed to
-// get there. With cgo no Teardown could end it, so no further Request is sent.
+// get there.
 func TestLateAnswerToAResentRequestIsRefused(t *testing.T) {
 	for family, opts := range map[string][]fakeRelayOption{"ipv4": nil, "ipv6": {withIPv6()}} {
 		for _, olderFirst := range []bool{false, true} {
@@ -169,16 +183,6 @@ func TestLateAnswerToAResentRequestIsRefused(t *testing.T) {
 					fr.sendRaw(slices.Concat([]byte{0x04, 0x01, u[2] ^ 0xff}, u[3:12], fr.encapsulatedIGMPQuery(), []byte{0xc3, 0x50}, v6Source.AsSlice()))
 					fr.SendData(testHarnessSource, testHarnessGroup, testHarnessPort, testHarnessPort, []byte("data"))
 					waitFor(t, 2*time.Second, func() bool { return rm.lastDataMessage.Load().After(data) }, "the data behind the late answer")
-					if IsCGOAvailable() { // which takes the late answer
-						if _, err := fr.WaitForUpdate(2 * time.Second); err != nil {
-							t.Fatalf("the Update for the late answer: %v", err)
-						}
-						if n := fr.requests.Load(); n != 2 {
-							t.Errorf("%d Requests, want only the lost one and its retransmission", n)
-						}
-						return u
-					}
-
 					subscribeActive(t, rm, SubscriptionKey{Source: testHarnessSource, Group: testHarnessGroup, Port: testHarnessPort})
 					fr.waitTeardowns(len(before) + teardowns)
 					keepaliveUpdate(t, fr, rm)
@@ -191,13 +195,11 @@ func TestLateAnswerToAResentRequestIsRefused(t *testing.T) {
 				open := func() { mustOpen(t, rm) }
 				if !olderFirst {
 					check(open, 0)
-				} else if u := check(open, 1); !IsCGOAvailable() {
+				} else {
+					u := check(open, 1)
 					if got, _ := fr.waitTeardowns(1); !bytes.Equal(got[0][2:12], u[2:12]) {
 						t.Errorf("Teardown = %x, want the MAC and nonce %x", got[0], u[2:12])
 					}
-				}
-				if IsCGOAvailable() {
-					return
 				}
 				// The reconnect tears its old tunnel down. Its first answer is the newer one.
 				fr.dropRequests.Store(1)
@@ -242,9 +244,6 @@ func TestJoinsGoAheadOfTheRequestAfterAResentOne(t *testing.T) {
 				if join := update(when + ": the join"); !bytes.Equal(join[8:12], answer[8:12]) {
 					t.Errorf("%s: the relay took no join before the one with nonce %x, want one with %x", when, join[8:12], answer[8:12])
 				}
-				if IsCGOAvailable() {
-					return // it sends no further Request
-				}
 				if u := update(when + ": the Update after the further Request"); bytes.Equal(u[8:12], answer[8:12]) {
 					t.Errorf("%s: another Update with nonce %x, want a new one", when, u[8:12])
 				}
@@ -257,9 +256,6 @@ func TestJoinsGoAheadOfTheRequestAfterAResentOne(t *testing.T) {
 			rm.reconnectWithBackoff()
 			check("reconnect")
 			want := int64(6) // per handshake the lost one, its retransmission and one more
-			if IsCGOAvailable() {
-				want = 4
-			}
 			if n := fr.requests.Load(); n != want {
 				t.Errorf("%d Requests, want %d", n, want)
 			}
@@ -297,6 +293,124 @@ func TestKeepaliveReplacesTheRequestAfterAResentOne(t *testing.T) {
 	keepaliveUpdate(t, fr, rm)
 	if n := fr.requests.Load(); n != 4 {
 		t.Errorf("%d Requests, want 4: the lost one, its retransmission and two keepalives", n)
+	}
+}
+
+// TestUnansweredKeepaliveRequestIsResent: until its Query, a relay that takes only
+// the last Request's nonce refuses joins, so the same Request goes out again. Both
+// copies can be answered, so one more follows the answer.
+func TestUnansweredKeepaliveRequestIsResent(t *testing.T) {
+	answered := make(chan []byte, 16)
+	fr := newFakeRelay(t, withGatewayAddress(), withQueryIntervalCode(0x7f),
+		withBeforeAnswer(func(_ *fakeRelay, _ *net.UDPAddr, msg []byte) {
+			if m.MessageType(msg[0]&0x0F) == m.RequestType {
+				answered <- slices.Clone(msg[4:8])
+			}
+		}))
+	rm := newTestManager(t, fr)
+	mustOpen(t, rm)
+	subscribeActive(t, rm, tunnelFamilies["ipv4"].key)
+	<-answered // the handshake's
+
+	next := func(what string) []byte {
+		t.Helper()
+		select {
+		case nonce := <-answered:
+			return nonce
+		case <-time.After(4 * time.Second):
+			t.Fatalf("no %s", what)
+			return nil
+		}
+	}
+	fr.dropRequests.Store(1)
+	nonce := sendKeepalive(t, rm)
+	if got := next("resent Request"); !bytes.Equal(got, nonce) {
+		t.Errorf("resent nonce = %x, want %x", got, nonce)
+	}
+	if got := next("further Request"); bytes.Equal(got, nonce) {
+		t.Errorf("further Request has nonce %x again", got)
+	}
+}
+
+// TestResendBackOffIsRandom: each further copy waits between the first back-off and
+// a limit that doubles (RFC 7450 section 5.2.3.5.3).
+func TestResendBackOffIsRandom(t *testing.T) {
+	fr := newFakeRelay(t, withGatewayAddress(), withQueryIntervalCode(0x7f))
+	rm := newTestManager(t, fr)
+	mustOpen(t, rm)
+	fr.dropRequests.Store(1 << 30)
+	sendKeepalive(t, rm)
+
+	const limit = 4 * handshakeRetransmit
+	below := 0
+	for range 20 {
+		rm.joinMu.Lock()
+		rm.resendWait, rm.resendAt = limit/2, time.Time{}
+		rm.joinMu.Unlock()
+		before := time.Now()
+		rm.resendRequest()
+		after := time.Now()
+		rm.joinMu.Lock()
+		due := rm.resendAt
+		rm.joinMu.Unlock()
+		if due.Sub(before) < handshakeRetransmit || due.Sub(after) > limit {
+			t.Fatalf("the next copy is due in %v, want between %v and %v", due.Sub(after), handshakeRetransmit, limit)
+		}
+		if due.Sub(before) < limit*3/4 {
+			below++
+		}
+	}
+	if below == 0 {
+		t.Errorf("20 back-offs were all near the limit of %v", limit)
+	}
+
+	// A new Request is due sooner than a copy far into its back-off.
+	rm.joinMu.Lock()
+	rm.resendAt = time.Now().Add(time.Hour)
+	rm.joinMu.Unlock()
+	if wait := rm.resendRequest(); wait > handshakeRetransmit {
+		t.Errorf("the loop looks again in %v, want within %v", wait, handshakeRetransmit)
+	}
+}
+
+// TestResendGoesOutWhenDue: rounded up to the loop's next whole second, the random
+// back-off after the second copy would always be 2s.
+func TestResendGoesOutWhenDue(t *testing.T) {
+	fr := newFakeRelay(t, withGatewayAddress(), withQueryIntervalCode(0x7f))
+	rm := newTestManager(t, fr)
+	mustOpen(t, rm)
+	fr.dropRequests.Store(1 << 30)
+	before := fr.requests.Load()
+	sendKeepalive(t, rm)
+	arrived := func(copies int64) {
+		t.Helper()
+		waitFor(t, 4*time.Second, func() bool { return fr.requests.Load() >= before+copies }, "the next copy")
+	}
+	arrived(2)
+	rm.joinMu.Lock()
+	due := time.Now().Add(handshakeRetransmit + 100*time.Millisecond)
+	rm.resendAt = due
+	rm.joinMu.Unlock()
+	arrived(3)
+	if late := time.Since(due); late < 0 || late > 500*time.Millisecond {
+		t.Errorf("the third copy came %v after it was due", late)
+	}
+}
+
+// TestFurtherRequestsEndOnASlowPath: every Request here is resent before its
+// Query arrives, and that must not earn another one for ever.
+func TestFurtherRequestsEndOnASlowPath(t *testing.T) {
+	t.Parallel()
+	fr := newFakeRelay(t, withGatewayAddress(), withQueryDelay(2200*time.Millisecond), withQueryIntervalCode(0x7f))
+	rm := newTestManager(t, fr)
+	mustOpen(t, rm)
+	subscribeActive(t, rm, tunnelFamilies["ipv4"].key)
+	// The chain is over within 4.5s; the first keepalive is due at 12.7s.
+	time.Sleep(6 * time.Second)
+	n := fr.requests.Load()
+	time.Sleep(4 * time.Second)
+	if got := fr.requests.Load(); got != n {
+		t.Errorf("Requests went from %d to %d with no keepalive due", n, got)
 	}
 }
 
@@ -415,7 +529,6 @@ func TestWaitLeavesWithoutNeed(t *testing.T) {
 // of the last Request it got, so it refuses a leave sent ahead of the answer. The
 // leave goes out again with that answer's nonce, once, and only while nobody has
 // subscribed to its (S,G) again. The Teardown for a new endpoint still comes first.
-// With cgo the nonce stays the same, so only a leave that failed to go out is repeated.
 func TestNextQueryRepeatsALeave(t *testing.T) {
 	for name, tc := range tunnelFamilies {
 		t.Run(name, func(t *testing.T) {
@@ -440,15 +553,11 @@ func TestNextQueryRepeatsALeave(t *testing.T) {
 			}
 
 			leaveBeforeQuery()
-			if u := keepaliveUpdate(t, fr, rm); isLeave(u) == IsCGOAvailable() {
-				t.Errorf("the next Query was answered with %x, want the leave again, and not with cgo", u)
+			if u := keepaliveUpdate(t, fr, rm); !isLeave(u) {
+				t.Errorf("the next Query was answered with %x, want the leave again", u)
 			}
-			want := 1
-			if IsCGOAvailable() {
-				want = 0
-			}
-			if got, _ := fr.waitTeardowns(0); len(got) != want {
-				t.Errorf("Teardowns = %x, want %d", got, want)
+			if got, _ := fr.waitTeardowns(0); len(got) != 1 {
+				t.Errorf("Teardowns = %x, want 1", got)
 			}
 			if u := keepaliveUpdate(t, fr, rm); isLeave(u) {
 				t.Errorf("the Query after that repeated the leave: %x", u)
@@ -692,6 +801,305 @@ func TestReconnectLeavesAtARelayWithoutTeardownSupport(t *testing.T) {
 
 	if rt, err := fr.WaitForLeaveRecord(2 * time.Second); err != nil || rt != m.IGMPv3BlockOldSources {
 		t.Errorf("leave record = %d, %v, want BLOCK_OLD_SOURCES", rt, err)
+	}
+}
+
+// waitGoodbye waits for the message that ends the tunnel: a Teardown with the fields
+// of the last Query, or a leave at a relay that does not support Teardown.
+func waitGoodbye(t *testing.T, fr *fakeRelay) {
+	t.Helper()
+	if !fr.gFlag {
+		waitForLeave(t, fr)
+		return
+	}
+	if got, spec := fr.waitTeardowns(1); !bytes.Equal(got[0], spec) {
+		t.Errorf("Teardown = %x\nwant       %x", got[0], spec)
+	}
+}
+
+// TestGoodbyeWaitsForTheOutstandingQuery: until a Request's Query is here, what ends
+// the tunnel has the nonce of an older Request. A relay that takes only the last one
+// refuses it and sends on to the closed port.
+func TestGoodbyeWaitsForTheOutstandingQuery(t *testing.T) {
+	for how, end := range map[string]func(t *testing.T, rm *RelayManager, cancelOpen func()){
+		"Close": func(_ *testing.T, rm *RelayManager, _ func()) { _ = rm.Close() },
+		"two Closes": func(_ *testing.T, rm *RelayManager, _ func()) {
+			second := inBackground(func() { _ = rm.Close() })
+			_ = rm.Close()
+			<-second
+		},
+		"Close from a callback": func(t *testing.T, rm *RelayManager, _ func()) {
+			closed := make(chan struct{})
+			if _, err := rm.Subscribe(lifecycleKey(0), SubscriptionCallbacks{OnStateChange: func(_, s SubscriptionState) {
+				if s == SubscriptionStateJoining {
+					_ = rm.Close()
+					close(closed)
+				}
+			}}); err != nil {
+				t.Fatalf("Subscribe: %v", err)
+			}
+			within(t, 5*time.Second, "the Close", closed)
+		},
+		"the end of Open's context":    func(_ *testing.T, _ *RelayManager, cancelOpen func()) { cancelOpen() },
+		"a reconnect for want of data": func(_ *testing.T, rm *RelayManager, _ func()) { go rm.reconnectWithBackoff() },
+		"Close during that reconnect": func(t *testing.T, rm *RelayManager, _ func()) {
+			go rm.reconnectWithBackoff()
+			waitFor(t, 2*time.Second, func() bool { return rm.State() != RelayStateActive }, "the reconnect")
+			_ = rm.Close()
+		},
+	} {
+		for family, tc := range tunnelFamilies {
+			for _, gFlag := range []bool{true, false} {
+				t.Run(fmt.Sprintf("%s, %s, G flag %v", how, family, gFlag), func(t *testing.T) {
+					t.Parallel()
+					fr := newFakeRelay(t, append(slices.Clone(tc.opts), func(fr *fakeRelay) { fr.gFlag = gFlag },
+						withLastNonceOnly(), withQueryDelay(300*time.Millisecond), withQueryIntervalCode(0x7f))...)
+					rm := newTestManager(t, fr)
+					rm.reportRetransmitDelay = func() time.Duration { return time.Hour }
+					ctx, cancel := context.WithCancel(context.Background())
+					defer cancel()
+					if err := rm.Open(ctx); err != nil {
+						t.Fatalf("Open: %v", err)
+					}
+					subscribeActive(t, rm, tc.key)
+					fr.dropDiscoveries.Store(1 << 30) // or a new tunnel's Query would be the last
+					before := fr.queried.Load()
+					sendKeepalive(t, rm)
+					waitFor(t, 2*time.Second, func() bool { return fr.queried.Load() > before }, "the keepalive's Request")
+
+					end(t, rm, func() {
+						cancel()
+						// The read loop has to go on after this.
+						fr.SendData(tc.key.Source, tc.key.Group, 4321, tc.key.Port, []byte("data"))
+					})
+					waitGoodbye(t, fr)
+				})
+			}
+		}
+	}
+}
+
+// TestGoodbyeResendsTheRequestItWaitsFor: the Query is lost, so the same Request goes
+// out again at once, as the next resend may be far away. Its answer is followed by no
+// further Request, whose nonce the goodbye would miss.
+func TestGoodbyeResendsTheRequestItWaitsFor(t *testing.T) {
+	closeIt := func(rm *RelayManager, _ func()) { _ = rm.Close() }
+	cancelIt := func(_ *RelayManager, cancelOpen func()) { cancelOpen() }
+	for _, tc := range []struct {
+		name   string
+		end    func(rm *RelayManager, cancelOpen func())
+		slow   bool
+		lost   int64
+		within time.Duration
+	}{
+		{name: "Close", end: closeIt, lost: 1, within: goodbyeWait / 2},
+		{name: "Close, and the next Query is lost too", end: closeIt, lost: 2, within: goodbyeWait},
+		{name: "the end of Open's context", end: cancelIt, lost: 1, within: goodbyeWait / 2},
+		{name: "the end of Open's context, and the next Query is lost too", end: cancelIt, lost: 2, within: goodbyeWait},
+		{name: "the end of Open's context, and a slow answer to the Query", end: cancelIt, slow: true, lost: 1, within: goodbyeWait / 2},
+		{name: "a reconnect for want of data", lost: 1, within: goodbyeWait / 2,
+			end: func(rm *RelayManager, _ func()) { go rm.reconnectWithBackoff() }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var rm *RelayManager
+			fr, rm := newHookedManager(t, &hookTransport{onSend: func(b []byte) error {
+				// Until the wait for that Query is over. A further Request would come after
+				// this, ahead of the goodbye.
+				for tc.slow && m.MessageType(b[0]&0x0F) == m.MembershipUpdateType && rm.State() == RelayStateReconnecting {
+					time.Sleep(time.Millisecond)
+				}
+				return nil
+			}}, withLastNonceOnly(), withQueryDelay(100*time.Millisecond))
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if err := rm.Open(ctx); err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			fr.dropQueries.Store(tc.lost)
+			fr.dropDiscoveries.Store(1 << 30) // or a new tunnel's Query would be the last
+			before := fr.requests.Load()
+			sendKeepalive(t, rm)
+			rm.joinMu.Lock()
+			rm.resendAt = time.Now().Add(time.Hour)
+			rm.joinMu.Unlock()
+			start := time.Now()
+			tc.end(rm, cancel)
+			waitGoodbye(t, fr)
+			if d := time.Since(start); d >= tc.within {
+				t.Errorf("the goodbye came after %v, want less than %v", d, tc.within)
+			}
+			if n := fr.requests.Load() - before; n != tc.lost+1 {
+				t.Errorf("%d Requests, want %d: the keepalive's and one copy per lost Query", n, tc.lost+1)
+			}
+		})
+	}
+}
+
+// TestNoHeldRequestGoesOutDuringAClose: a batch may be past its state check when the
+// Close starts, and the Close waits for no Request that is only held.
+func TestNoHeldRequestGoesOutDuringAClose(t *testing.T) {
+	fr := newFakeRelay(t, withGatewayAddress(), withLostRequests(1), withLastNonceOnly(), withQueryIntervalCode(0x7f))
+	rm := newTestManager(t, fr)
+	mustOpen(t, rm)
+	if _, err := rm.Subscribe(lifecycleKey(0), SubscriptionCallbacks{OnStateChange: func(_, s SubscriptionState) {
+		if s == SubscriptionStateJoining {
+			rm.state.Store(RelayStateClosed)
+		}
+	}}); err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	for {
+		if u, err := fr.WaitForUpdate(2 * time.Second); err != nil {
+			t.Fatalf("the join: %v", err)
+		} else if isJoinRecord(u) {
+			break
+		}
+	}
+	rm.sendTeardown() // waits for the batch to be sent
+	waitGoodbye(t, fr)
+}
+
+// TestCloseRightAfterAReconnectsJoins: nothing reads yet then, so no Query could come
+// for a Request that goes out with those joins, and the relay would refuse the goodbye.
+func TestCloseRightAfterAReconnectsJoins(t *testing.T) {
+	fr, rm := newHookedManager(t, &hookTransport{}, withLastNonceOnly())
+	mustOpen(t, rm)
+	rm.joinPending.Store(true) // keeps the join for the reconnect
+	if _, err := rm.Subscribe(lifecycleKey(0), SubscriptionCallbacks{OnStateChange: func(_, s SubscriptionState) {
+		if s == SubscriptionStateActive {
+			_ = rm.Close()
+		}
+	}}); err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	fr.dropRequests.Store(1) // so that one more follows the resent one
+	rm.reconnectWithBackoff()
+	if got, spec := fr.waitTeardowns(2); !bytes.Equal(got[1], spec) {
+		t.Errorf("Teardown = %x\nwant       %x", got[1], spec)
+	}
+}
+
+// TestCloseGivesUpOnAQueryThatNeverComes: the goodbye goes out after goodbyeWait all
+// the same, and no keepalive meanwhile.
+func TestCloseGivesUpOnAQueryThatNeverComes(t *testing.T) {
+	fr := newFakeRelay(t, withGatewayAddress(), withQueryIntervalCode(0x7f))
+	rm := newTestManager(t, fr)
+	mustOpen(t, rm)
+	fr.dropRequests.Store(1 << 30)
+	sendKeepalive(t, rm)
+	start := time.Now()
+	closed := inBackground(func() { _ = rm.Close() })
+	waitFor(t, time.Second, func() bool { return rm.State() == RelayStateClosed }, "the Close to start")
+	if _, err := rm.sendKeepalive(); !errors.Is(err, errTunnelClosed) {
+		t.Errorf("a keepalive during the Close: %v, want %v", err, errTunnelClosed)
+	}
+	within(t, goodbyeWait+time.Second, "Close", closed)
+	if d := time.Since(start); d < goodbyeWait {
+		t.Errorf("Close gave up after %v, want %v", d, goodbyeWait)
+	}
+	waitGoodbye(t, fr)
+}
+
+// TestReconnectGivesUpOnAQueryThatNeverComes: at a dead relay a reconnect starts one
+// handshakeRetransmit later, and a Close during that wait ends with it.
+func TestReconnectGivesUpOnAQueryThatNeverComes(t *testing.T) {
+	for name, end := range map[string]func(t *testing.T, fr *fakeRelay, rm *RelayManager){
+		"the reconnect": func(t *testing.T, fr *fakeRelay, _ *RelayManager) {
+			waitFor(t, goodbyeWait, func() bool { return fr.discoveries.Load() == 2 }, "the new Discovery")
+		},
+		"Close": func(t *testing.T, _ *fakeRelay, rm *RelayManager) {
+			waitFor(t, goodbyeWait, func() bool { return rm.State() != RelayStateActive }, "the reconnect")
+			within(t, goodbyeWait, "Close", inBackground(func() { _ = rm.Close() }))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			fr := newFakeRelay(t, withGatewayAddress(), withQueryIntervalCode(0x7f))
+			rm := newTestManager(t, fr)
+			mustOpen(t, rm)
+			fr.dropRequests.Store(1 << 30)
+			sendKeepalive(t, rm)
+			start := time.Now()
+			go rm.reconnectWithBackoff()
+			end(t, fr, rm)
+			if d := time.Since(start); d < handshakeRetransmit || d >= goodbyeWait {
+				t.Errorf("%s took %v, want between %v and %v", name, d, handshakeRetransmit, goodbyeWait)
+			}
+			waitGoodbye(t, fr)
+		})
+	}
+}
+
+// noRequests is a protocol that cannot build a Request.
+type noRequests struct {
+	AMTProtocol
+	RebindTeardownReporter
+}
+
+func (noRequests) CreateRequestMessage(bool) ([]byte, error) { return nil, errors.New("no Request") }
+
+// TestCloseWaitsForNoQueryWithoutNeed: Close returns at once when no Query can come, or
+// none is wanted for the goodbye.
+func TestCloseWaitsForNoQueryWithoutNeed(t *testing.T) {
+	// unanswered sends a keepalive's Request that gets no answer, nor does any later one.
+	unanswered := func(t *testing.T, fr *fakeRelay, rm *RelayManager) {
+		fr.dropRequests.Store(1 << 30)
+		sendKeepalive(t, rm)
+	}
+	for name, tc := range map[string]struct {
+		opts    []fakeRelayOption
+		before  func(t *testing.T, fr *fakeRelay, rm *RelayManager)
+		goodbye bool
+	}{
+		"no Request outstanding": {goodbye: true, before: func(t *testing.T, fr *fakeRelay, rm *RelayManager) {
+			subscribeActive(t, rm, lifecycleKey(0))
+			keepaliveUpdate(t, fr, rm)
+		}},
+		// The one after a resent Request waits for the first join.
+		"a Request not sent yet": {goodbye: true, opts: []fakeRelayOption{withLostRequests(1)},
+			before: func(t *testing.T, fr *fakeRelay, rm *RelayManager) {
+				fr.dropRequests.Store(1 << 30) // or an answer would hide that it was sent
+				rm.joinMu.Lock()
+				defer rm.joinMu.Unlock()
+				if rm.heldRequest == nil {
+					t.Fatal("no Request is held")
+				}
+			}},
+		"a Request that could not be built": {goodbye: true, before: func(t *testing.T, _ *fakeRelay, rm *RelayManager) {
+			rm.protocol = noRequests{rm.protocol, rm.protocol.(RebindTeardownReporter)}
+			if _, err := rm.sendKeepalive(); err == nil {
+				t.Fatal("the build did not fail")
+			}
+		}},
+		"during a reconnect's handshake": {before: func(t *testing.T, fr *fakeRelay, rm *RelayManager) {
+			unanswered(t, fr, rm)
+			go rm.reconnectWithBackoff()
+			waitFor(t, 5*time.Second, func() bool { return rm.State() == RelayStateRequesting }, "the handshake")
+		}},
+		"the socket fails first": {before: func(t *testing.T, fr *fakeRelay, rm *RelayManager) {
+			unanswered(t, fr, rm)
+			_ = rm.transport.Close()
+		}},
+		"the socket fails meanwhile": {before: func(t *testing.T, fr *fakeRelay, rm *RelayManager) {
+			unanswered(t, fr, rm)
+			go func() {
+				for rm.State() != RelayStateClosed {
+					time.Sleep(time.Millisecond)
+				}
+				_ = rm.transport.Close()
+			}()
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fr := newFakeRelay(t, append(tc.opts, withGatewayAddress(), withLastNonceOnly(), withQueryIntervalCode(0x7f))...)
+			rm := newTestManager(t, fr)
+			mustOpen(t, rm)
+			tc.before(t, fr, rm)
+			within(t, goodbyeWait/2, "Close", inBackground(func() { _ = rm.Close() }))
+			if tc.goodbye {
+				waitGoodbye(t, fr)
+			}
+		})
 	}
 }
 
@@ -985,7 +1393,7 @@ func TestReconnectTearsTheOldTunnelDown(t *testing.T) {
 // sends to the old endpoint, so one Teardown naming it goes out ahead of the
 // Update (RFC 7450 section 5.2.3.7.1). None follows while the endpoint stays put,
 // nor for a Query from before the move that arrives late: it would name the live
-// tunnel. The Rust library cannot tell that one, so with cgo there is none at all.
+// tunnel.
 func TestKeepaliveQueryReportingANewEndpointTearsTheOldTunnelDown(t *testing.T) {
 	for name, opts := range map[string][]fakeRelayOption{"ipv4": nil, "ipv6": {withIPv6()}} {
 		t.Run(name, func(t *testing.T) {
@@ -1004,10 +1412,7 @@ func TestKeepaliveQueryReportingANewEndpointTearsTheOldTunnelDown(t *testing.T) 
 				t.Fatalf("the handshake's Update: %v", err)
 			}
 			_, first := fr.waitTeardowns(0)
-			var want [][]byte
-			if !IsCGOAvailable() {
-				want = [][]byte{first}
-			}
+			want := [][]byte{first}
 
 			keepalive := func(when string) {
 				t.Helper()
@@ -1029,17 +1434,12 @@ func TestKeepaliveQueryReportingANewEndpointTearsTheOldTunnelDown(t *testing.T) 
 				return slices.Concat([]byte{0x04, 0x01}, first[2:8], nonce, fr.encapsulatedIGMPQuery(), first[12:])
 			}
 			// settle returns once the read loop is done with a late Query: at the data
-			// behind it. The Rust library answers such a Query, so its Update goes too.
+			// behind it.
 			settle := func() {
 				t.Helper()
 				before := rm.lastDataMessage.Load()
 				fr.SendData(testHarnessSource, testHarnessGroup, testHarnessPort, testHarnessPort, []byte("data"))
 				waitFor(t, 2*time.Second, func() bool { return rm.lastDataMessage.Load().After(before) }, "the data behind the late Query")
-				if IsCGOAvailable() {
-					if _, err := fr.WaitForUpdate(2 * time.Second); err != nil {
-						t.Fatalf("the Update for the late Query: %v", err)
-					}
-				}
 			}
 			answerLate := func(nonce []byte) {
 				t.Helper()
@@ -1087,10 +1487,10 @@ func (p queryHookProtocol) HandleQuery(data []byte) ([]byte, time.Duration, erro
 // the last Update built, so a leave built before the Teardown is asked for would
 // answer the new Query and lose it.
 func TestLeaveDuringAQueryKeepsTheRebindTeardown(t *testing.T) {
+	typ := ProtocolTypePureGo
 	if IsCGOAvailable() {
-		t.Skip("the cgo protocol has no such Teardown to lose")
+		typ = ProtocolTypeCGO
 	}
-	const typ = ProtocolTypePureGo
 	factory := protocolRegistry[typ]
 	t.Cleanup(func() { protocolRegistry[typ] = factory })
 	var after atomic.Pointer[func()]

@@ -5,9 +5,11 @@ package amt
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -386,9 +388,92 @@ func TestCloseDuringAnUnansweredRediscoveryEndsTheTunnel(t *testing.T) {
 	}
 }
 
+// A keepalive's Query is lost and the data stops. The goodbye must have the nonce of
+// the last Request all the same, or a relay that takes only that refuses it: the one
+// that the rediscovery saves, and that of a Close which comes ahead of it.
+func TestGoodbyeAfterALostKeepaliveQuery(t *testing.T) {
+	for _, gFlag := range []bool{true, false} {
+		for _, rediscovered := range []bool{true, false} {
+			t.Run(fmt.Sprintf("G flag %v, rediscovered %v", gFlag, rediscovered), func(t *testing.T) {
+				// QQIC 0x05: a 500ms keepalive.
+				fr := newFakeRelay(t, func(fr *fakeRelay) { fr.gFlag = gFlag }, withLastNonceOnly(), withQueryIntervalCode(0x05))
+				gw := openTestGateway(t, fr)
+				reading := readQueries(gw)
+				fr.dropDiscoveries.Store(1 << 30)
+				requests, discoveries := fr.requests.Load(), fr.discoveries.Load()
+				if rediscovered {
+					fr.dropQueries.Store(1)
+				} else {
+					fr.dropQueries.Store(2) // the rediscovery's resend stays unanswered too
+				}
+				if err := gw.refreshMembership(); err != nil {
+					t.Fatalf("keepalive Request: %v", err)
+				}
+				if rediscovered {
+					waitFor(t, 5*time.Second, func() bool { return fr.discoveries.Load() > discoveries }, "the rediscovery")
+					// One more would need a second round trip within the same wait.
+					if n := fr.requests.Load() - requests; n != 2 {
+						t.Errorf("%d Requests ahead of the rediscovery, want the keepalive's and its retransmission", n)
+					}
+				} else {
+					waitFor(t, 5*time.Second, func() bool { return fr.requests.Load() == requests+2 }, "the resend ahead of the rediscovery")
+				}
+
+				if err := gw.Close(); err != nil {
+					t.Errorf("Close: %v", err)
+				}
+				within(t, 2*time.Second, "the reader", reading)
+				waitGoodbye(t, fr)
+				if n := fr.discoveries.Load(); !rediscovered && n != discoveries {
+					t.Error("a rediscovery started during the Close")
+				}
+			})
+		}
+	}
+}
+
+// readQueries answers Queries as a caller's read does, until the socket is closed.
+func readQueries(gw *Gateway) (done <-chan struct{}) {
+	return inBackground(func() {
+		buf := make([]byte, gw.MTU)
+		for {
+			n, _, _, err := gw.conn.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			if determineAMTmessageType(buf[:n]) == m.MembershipQueryType {
+				_ = gw.handleMembershipQuery(buf[:n])
+			}
+		}
+	})
+}
+
+// A relay that is gone is asked for the Query once, ahead of the first rediscovery.
+// Each later one sends its own Discovery at once.
+func TestRediscoveryOfADeadRelayResendsNothing(t *testing.T) {
+	fr := newFakeRelay(t, withGatewayAddress(), withQueryIntervalCode(0x02)) // 200ms
+	gw := openTestGateway(t, fr)
+	t.Cleanup(gw.abortOpen)
+	fr.dropDiscoveries.Store(1 << 30)
+	fr.dropRequests.Store(1 << 30)
+	before := fr.requests.Load()
+	if err := gw.refreshMembership(); err != nil {
+		t.Fatalf("keepalive Request: %v", err)
+	}
+	waitFor(t, 5*time.Second, func() bool { return fr.discoveries.Load() >= 5 }, "four rediscoveries")
+	if n := fr.requests.Load() - before; n != 2 {
+		t.Errorf("%d Requests, want the keepalive's and one retransmission", n)
+	}
+	nonces := fr.seenDiscoveryNonces()
+	slices.Sort(nonces)
+	if n := len(nonces); len(slices.Compact(nonces)) != n {
+		t.Error("a Discovery was sent twice")
+	}
+}
+
 // The relay that answers a rediscovery may be another one, as an anycast
 // address allows: the first is then told at once. The same relay keeps its
-// tunnel until Close.
+// tunnel until Close, whose goodbye has the nonce of the rediscovery's Request.
 func TestRediscoveryEndsTheTunnelAtAReplacedRelay(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -398,8 +483,7 @@ func TestRediscoveryEndsTheTunnelAtAReplacedRelay(t *testing.T) {
 		{"same relay", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			// QQIC 0x05: a 500ms keepalive.
-			first := newFakeRelay(t, withGatewayAddress(), withQueryIntervalCode(0x05))
+			first := newFakeRelay(t, withGatewayAddress(), withLastNonceOnly()) // a 1s keepalive
 			next := first
 			if tc.moved {
 				// The advertisement carries no port, so the second relay
@@ -413,11 +497,9 @@ func TestRediscoveryEndsTheTunnelAtAReplacedRelay(t *testing.T) {
 				first.advertise(net.IPv4(127, 0, 0, 2))
 			}
 			requests := next.requests.Load()
-			// Taken now: a Request after the rediscovery changes what it is.
-			_, spec := first.waitTeardowns(0)
 
 			// The next datagram is the answer to the rediscovery.
-			if err := gw.conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+			if err := gw.conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
 				t.Fatalf("SetReadDeadline: %v", err)
 			}
 			buf := make([]byte, gw.MTU)
@@ -442,7 +524,7 @@ func TestRediscoveryEndsTheTunnelAtAReplacedRelay(t *testing.T) {
 			if err := gw.Close(); err != nil {
 				t.Fatalf("Close: %v", err)
 			}
-			if got, _ := first.waitTeardowns(1); len(got) != 1 || !bytes.Equal(got[0], spec) {
+			if got, spec := first.waitTeardowns(1); len(got) != 1 || !bytes.Equal(got[0], spec) {
 				t.Errorf("Teardowns = %x\nwant one of %x", got, spec)
 			}
 			if tc.moved {

@@ -4,7 +4,9 @@ package amt
 
 import (
 	"net"
+	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -78,5 +80,48 @@ func TestGatewayOpenLogsWithoutARelayAddress(t *testing.T) {
 
 	if logged := out.String(); !strings.Contains(logged, "relay handshake failed") {
 		t.Errorf("a gateway with no relay address failed without saying so.\ngot:\n%s", logged)
+	}
+}
+
+// Nor may the Request after a resent one fail without naming its relay. The Update
+// before it reaches a closed port, and with IP_RECVERR the socket reports that at
+// its next write.
+func TestGatewayLogsTheRelayOfAFailedFurtherRequest(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("needs IP_RECVERR")
+	}
+	const ipRecvErr = 11 // syscall has no such name on macOS
+
+	fr := newFakeRelay(t, withGatewayAddress(), withQueryIntervalCode(0x7f))
+	gw := openTestGateway(t, fr)
+	t.Cleanup(gw.abortOpen)
+	if err := gw.refreshMembership(); err != nil {
+		t.Fatalf("keepalive Request: %v", err)
+	}
+	if err := gw.resendRequest(); err != nil {
+		t.Fatalf("resend: %v", err)
+	}
+	buffer := make([]byte, 1500)
+	n, _, _, err := gw.conn.ReadFrom(buffer)
+	if err != nil {
+		t.Fatalf("the Query: %v", err)
+	}
+	fr.Close()
+	raw, err := gw.conn.PacketConn.(*net.UDPConn).SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ctlErr := raw.Control(func(fd uintptr) {
+		err = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IP, ipRecvErr, 1)
+	}); ctlErr != nil || err != nil {
+		t.Fatalf("IP_RECVERR: %v, %v", ctlErr, err)
+	}
+
+	out := captureLogs(t)
+	if err := gw.handleMembershipQuery(buffer[:n]); err != nil {
+		t.Fatalf("handleMembershipQuery: %v", err)
+	}
+	if got := out.String(); !strings.Contains(got, "request after a retransmission failed") || !strings.Contains(got, "relay="+gw.RelayAddr.String()) {
+		t.Errorf("no warning that names relay %v.\ngot:\n%s", gw.RelayAddr, got)
 	}
 }

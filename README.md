@@ -19,10 +19,14 @@ is pure Go and builds as a static binary with `CGO_ENABLED=0`.
 
 To use the optimized Rust-based implementation via CGO:
 
-1. **Build the Rust library** from [pim-multicast-gateway](https://github.com/Blockcast/pim-multicast-gateway):
+1. **Build the Rust library** from [amt-protocol](https://github.com/Blockcast/amt-protocol),
+at the commit this module pins as its submodule (`git ls-tree HEAD amt-protocol` in a go-amt
+checkout). Rebuild it whenever you update go-amt.
 
 ```bash
-cd pim-multicast-gateway/packages/amt-protocol
+git clone https://github.com/Blockcast/amt-protocol
+cd amt-protocol
+git checkout <pinned commit>
 make ffi
 ```
 

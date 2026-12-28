@@ -30,7 +30,7 @@ func TestTwoHoldersSurviveOneClose(t *testing.T) {
 	if a.State() == SubscriptionStateClosed {
 		t.Fatal("first close ended reception for the other holder")
 	}
-	a.cb().OnPacket(nil, nil)
+	a.target().cb.OnPacket(nil, nil)
 	if len(got) != 1 || got[0] != "b" {
 		t.Fatalf("delivery target after first close = %v, want [b]", got)
 	}
@@ -54,7 +54,7 @@ func TestUnsubscribeHolderByID(t *testing.T) {
 	if err := rm.UnsubscribeHolder(key, idB); err != nil {
 		t.Fatal(err)
 	}
-	s.cb().OnPacket(nil, nil)
+	s.target().cb.OnPacket(nil, nil)
 	if len(got) != 1 || got[0] != "a" || s.State() == SubscriptionStateClosed {
 		t.Fatalf("standby close disturbed the target: got %v", got)
 	}

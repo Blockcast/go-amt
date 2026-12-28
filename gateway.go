@@ -81,6 +81,13 @@ type Gateway struct {
 	// (RFC 7450 sections 5.2.3.4.5 and 5.2.3.5.6). Atomic because the keepalive
 	// goroutine sends both kinds too.
 	outstanding atomic.Pointer[[]byte]
+	// resent is set once the outstanding Request has gone out twice, so both
+	// copies can be answered.
+	resent atomic.Bool
+	// nonces and requestOut, which is set from each Request to its Query, are guarded
+	// by handleMu once Open has returned.
+	nonces     nonceWatch
+	requestOut bool
 	// relayDest is the unicast relay address taken from the Relay
 	// Advertisement, nil until one names another address than RelayAddr. See dest.
 	//
@@ -237,6 +244,9 @@ func (g *Gateway) sendRequest() error {
 	defer C.amt_buffer_free(outMsg)
 
 	data := C.GoBytes(unsafe.Pointer(outMsg.data), C.int(outMsg.len))
+	g.nonces.observe(data)
+	g.requestOut = true
+	g.resent.Store(false)
 	g.outstanding.Store(&data)
 	_, err := g.conn.WriteTo(data, g.cm, g.dest())
 	return err
@@ -375,6 +385,35 @@ func (g *Gateway) saveGoodbye() {
 	g.owed = &goodbye{msg: msg, to: g.dest()}
 }
 
+// awaitQuery resends a keepalive's Request that is still unanswered and waits for the
+// Query, for up to handshakeRetransmit or until stop is closed. Without it the goodbye
+// that saveGoodbye builds has the nonce of an older Request, which a relay that takes
+// only the last one refuses. A caller's read has to take the Query.
+func (g *Gateway) awaitQuery(stop <-chan struct{}) {
+	g.handleMu.Lock()
+	// Only Active has a tunnel to save a goodbye for.
+	waiting := g.requestOut && C.amt_gateway_state(g.handle) == C.AMT_STATE_ACTIVE
+	if waiting {
+		// Not writeRequestAgain, or one more Request would follow the Query, with a nonce
+		// newer than the goodbye's. What comes next, a reset or Close's own Request,
+		// refuses a late second answer as well.
+		_, _ = g.conn.WriteTo(*g.outstanding.Load(), g.cm, g.dest())
+	}
+	g.handleMu.Unlock()
+	for timeout := time.After(handshakeRetransmit); waiting; {
+		select {
+		case <-stop:
+			return
+		case <-timeout:
+			return
+		case <-time.After(10 * time.Millisecond):
+		}
+		g.handleMu.Lock()
+		waiting = g.requestOut
+		g.handleMu.Unlock()
+	}
+}
+
 // sendOwed sends the saved goodbye, if there is one. The caller holds handleMu.
 func (g *Gateway) sendOwed() error {
 	if g.owed == nil {
@@ -491,6 +530,9 @@ func (g *Gateway) Open() (err error) {
 				}
 				if _, err = g.conn.WriteTo(*g.outstanding.Load(), g.cm, to); err != nil {
 					return fmt.Errorf("error retransmitting: %w", err)
+				}
+				if advertised {
+					g.resent.Store(true)
 				}
 				retries++
 				retransmitted++
@@ -663,6 +705,10 @@ func (g *Gateway) startKeepalive(relay string) {
 						"dropped_for_sender", dropped, "sender", from)
 				}
 				stalled, named = true, dropped > 0
+				g.awaitQuery(stop)
+				if g.leave.Load() {
+					return // Close asks for a Query itself, which a reset would prevent
+				}
 				// Reset and rediscover
 				g.handleMu.Lock()
 				g.saveGoodbye()
@@ -697,16 +743,27 @@ func (g *Gateway) refreshMembership() error {
 	defer g.handleMu.Unlock()
 	// A rediscovery lost a datagram while old data still arrives: the library
 	// refuses a new Request here, so resend what is outstanding, with its nonce.
-	var to net.Addr
 	switch C.amt_gateway_state(g.handle) {
 	case C.AMT_STATE_DISCOVERING:
-		to = g.RelayAddr
+		_, err := g.conn.WriteTo(*g.outstanding.Load(), g.cm, g.RelayAddr)
+		return err
 	case C.AMT_STATE_REQUESTING:
-		to = g.dest()
-	default:
-		return g.sendRequest()
+		return g.writeRequestAgain()
 	}
-	_, err := g.conn.WriteTo(*g.outstanding.Load(), g.cm, to)
+	return g.sendRequest()
+}
+
+// resendRequest writes the outstanding Request again.
+func (g *Gateway) resendRequest() error {
+	g.handleMu.Lock()
+	defer g.handleMu.Unlock()
+	return g.writeRequestAgain()
+}
+
+// writeRequestAgain is resendRequest for a caller that holds handleMu.
+func (g *Gateway) writeRequestAgain() error {
+	g.resent.Store(true)
+	_, err := g.conn.WriteTo(*g.outstanding.Load(), g.cm, g.dest())
 	return err
 }
 
@@ -812,6 +869,7 @@ func (g *Gateway) handleMembershipQuery(data []byte) error {
 		return rejectedError(fmt.Sprintf("failed to handle query: %d", result))
 	}
 	defer C.amt_buffer_free(outQueryData)
+	g.requestOut = false
 	if betweenQueryAndUpdate != nil {
 		betweenQueryAndUpdate(g)
 	}
@@ -850,6 +908,16 @@ func (g *Gateway) handleMembershipQuery(data []byte) error {
 		g.owed = nil
 	}
 
+	// The relay still sends to an endpoint this Query no longer reports, so that
+	// tunnel's Teardown goes ahead of the Update (RFC 7450 section 5.2.3.7.1).
+	teardown, err := g.nonces.rebindTeardown(g.handle)
+	if err != nil {
+		return err
+	}
+	if teardown != nil {
+		_, _ = g.conn.WriteTo(teardown, g.cm, g.dest())
+	}
+
 	if g.leave.Load() {
 		// No G flag: the relay does not support Teardown, so it gets a leave.
 		if !membershipQuery.HasGatewayAddress {
@@ -871,6 +939,15 @@ func (g *Gateway) handleMembershipQuery(data []byte) error {
 	// Send membership update
 	if err = g.sendMembershipUpdate(*membershipQuery); err != nil {
 		return fmt.Errorf("error in sendMembershipUpdate: %w", err)
+	}
+
+	// Both copies of a resent Request can be answered. The late one would pass
+	// for a new endpoint and end the live tunnel; one more Request, with its own
+	// nonce, gets it refused. A Query without the G flag names no endpoint.
+	if g.resent.Load() && membershipQuery.HasGatewayAddress {
+		if err := g.sendRequest(); err != nil {
+			slog.Warn("amt: request after a retransmission failed", "relay", relayAddrString(g.RelayAddr), "error", err)
+		}
 	}
 
 	return nil
@@ -910,14 +987,15 @@ func (g *Gateway) Close() error {
 		}
 	}()
 
-	// One Request, resent with back-off until a Query answers it. The timer is
+	// One Request, resent with back-off until a Query answers it: the same bytes,
+	// as a new Request's nonce would refuse the answer to this one. The timer is
 	// not a read deadline, which would also end a read the caller has in progress.
 	timeout := time.After(5 * time.Second)
 	err := g.refreshMembership()
 	for wait := handshakeRetransmit; err == nil; wait *= 2 {
 		select {
 		case <-time.After(wait):
-			err = g.refreshMembership()
+			err = g.resendRequest()
 			continue
 		case err = <-errc:
 		case <-timeout:
@@ -954,9 +1032,12 @@ func (g *Gateway) Close() error {
 
 // closeIfNotActive closes a gateway that a rediscovery reset. It cannot ask for
 // the Query a new goodbye is built from, so the saved one is all there is to send.
+// Once the same relay has the rediscovery's Request, Close waits for that Query: the
+// saved goodbye has an older nonce, which a relay that takes only the last one refuses.
 func (g *Gateway) closeIfNotActive() (closed bool, err error) {
 	g.handleMu.Lock()
-	active := C.amt_gateway_state(g.handle) == C.AMT_STATE_ACTIVE
+	state := C.amt_gateway_state(g.handle)
+	active := state == C.AMT_STATE_ACTIVE || state == C.AMT_STATE_REQUESTING && g.owed != nil
 	if !active {
 		_ = g.conn.SetWriteDeadline(time.Time{}) // the caller's may have passed
 		err = g.sendOwed()

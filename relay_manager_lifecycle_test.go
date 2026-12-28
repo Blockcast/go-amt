@@ -1026,19 +1026,69 @@ func TestOnErrorStaysWithItsHolder(t *testing.T) {
 	}
 }
 
-// TestNoOnErrorStartsAfterClose: a Close during the report ends it.
+// TestOnErrorStaysWithAHolderThatLeavesOnStateError: nor does one that
+// unsubscribes from OnStateChange. The holder that takes over is told after it.
+func TestOnErrorStaysWithAHolderThatLeavesOnStateError(t *testing.T) {
+	_, rm := newHookedManager(t, &hookTransport{})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	told := make(chan int, 2)
+	onError := func(i int) SubscriptionCallbacks {
+		return SubscriptionCallbacks{OnError: func(error) { told <- i }}
+	}
+	activeSubscriptions(t, ctx, rm, 1, func(int) SubscriptionCallbacks {
+		cb := onError(0)
+		cb.OnStateChange = func(_, new SubscriptionState) {
+			if new != SubscriptionStateError {
+				return
+			}
+			if err := rm.Unsubscribe(lifecycleKey(0)); err != nil {
+				t.Errorf("Unsubscribe: %v", err)
+			}
+		}
+		return cb
+	})
+	if _, err := rm.Subscribe(lifecycleKey(0), onError(1)); err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+
+	cancel()
+	for want := range 2 {
+		select {
+		case i := <-told:
+			if i != want {
+				t.Errorf("OnError went to holder %d, want %d", i, want)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("no OnError for holder %d", want)
+		}
+	}
+}
+
+// TestNoOnErrorStartsAfterClose: a Close during the report ends it, for other
+// subscriptions and for the holder that took over.
 func TestNoOnErrorStartsAfterClose(t *testing.T) {
 	_, rm := newHookedManager(t, &hookTransport{})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	var calls atomic.Int32
 	closed := make(chan error, 2)
-	activeSubscriptions(t, ctx, rm, 2, func(int) SubscriptionCallbacks {
-		return SubscriptionCallbacks{OnError: func(error) {
-			calls.Add(1)
-			closed <- rm.Close()
+	onError := func(error) {
+		calls.Add(1)
+		closed <- rm.Close()
+	}
+	activeSubscriptions(t, ctx, rm, 2, func(i int) SubscriptionCallbacks {
+		return SubscriptionCallbacks{OnError: onError, OnStateChange: func(_, new SubscriptionState) {
+			if new == SubscriptionStateError {
+				_ = rm.Unsubscribe(lifecycleKey(i))
+			}
 		}}
 	})
+	for i := range 2 {
+		if _, err := rm.Subscribe(lifecycleKey(i), SubscriptionCallbacks{OnError: onError}); err != nil {
+			t.Fatalf("Subscribe: %v", err)
+		}
+	}
 	cancel()
 	select {
 	case err := <-closed:
