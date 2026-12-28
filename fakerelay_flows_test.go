@@ -804,6 +804,220 @@ func TestReconnectLeavesAtARelayWithoutTeardownSupport(t *testing.T) {
 	}
 }
 
+// waitGoodbye waits for the message that ends the tunnel: a Teardown with the fields
+// of the last Query, or a leave at a relay that does not support Teardown.
+func waitGoodbye(t *testing.T, fr *fakeRelay) {
+	t.Helper()
+	if !fr.gFlag {
+		waitForLeave(t, fr)
+		return
+	}
+	if got, spec := fr.waitTeardowns(1); !bytes.Equal(got[0], spec) {
+		t.Errorf("Teardown = %x\nwant       %x", got[0], spec)
+	}
+}
+
+// TestGoodbyeWaitsForTheOutstandingQuery: until a Request's Query is here, what ends
+// the tunnel has the nonce of an older Request. A relay that takes only the last one
+// refuses it and sends on to the closed port.
+func TestGoodbyeWaitsForTheOutstandingQuery(t *testing.T) {
+	for how, end := range map[string]func(t *testing.T, rm *RelayManager, cancelOpen func()){
+		"Close": func(_ *testing.T, rm *RelayManager, _ func()) { _ = rm.Close() },
+		"two Closes": func(_ *testing.T, rm *RelayManager, _ func()) {
+			second := inBackground(func() { _ = rm.Close() })
+			_ = rm.Close()
+			<-second
+		},
+		"Close from a callback": func(t *testing.T, rm *RelayManager, _ func()) {
+			closed := make(chan struct{})
+			if _, err := rm.Subscribe(lifecycleKey(0), SubscriptionCallbacks{OnStateChange: func(_, s SubscriptionState) {
+				if s == SubscriptionStateJoining {
+					_ = rm.Close()
+					close(closed)
+				}
+			}}); err != nil {
+				t.Fatalf("Subscribe: %v", err)
+			}
+			within(t, 5*time.Second, "the Close", closed)
+		},
+		"the end of Open's context": func(_ *testing.T, _ *RelayManager, cancelOpen func()) { cancelOpen() },
+	} {
+		for family, tc := range tunnelFamilies {
+			for _, gFlag := range []bool{true, false} {
+				t.Run(fmt.Sprintf("%s, %s, G flag %v", how, family, gFlag), func(t *testing.T) {
+					t.Parallel()
+					fr := newFakeRelay(t, append(slices.Clone(tc.opts), func(fr *fakeRelay) { fr.gFlag = gFlag },
+						withLastNonceOnly(), withQueryDelay(300*time.Millisecond), withQueryIntervalCode(0x7f))...)
+					rm := newTestManager(t, fr)
+					rm.reportRetransmitDelay = func() time.Duration { return time.Hour }
+					ctx, cancel := context.WithCancel(context.Background())
+					defer cancel()
+					if err := rm.Open(ctx); err != nil {
+						t.Fatalf("Open: %v", err)
+					}
+					subscribeActive(t, rm, tc.key)
+					before := fr.queried.Load()
+					sendKeepalive(t, rm)
+					waitFor(t, 2*time.Second, func() bool { return fr.queried.Load() > before }, "the keepalive's Request")
+
+					end(t, rm, func() {
+						cancel()
+						// The read loop has to go on after this.
+						fr.SendData(tc.key.Source, tc.key.Group, 4321, tc.key.Port, []byte("data"))
+					})
+					waitGoodbye(t, fr)
+				})
+			}
+		}
+	}
+}
+
+// TestGoodbyeResendsTheRequestItWaitsFor: the Query is lost, so the same Request goes
+// out again. Its answer is followed by no further Request, whose nonce the goodbye
+// would miss.
+func TestGoodbyeResendsTheRequestItWaitsFor(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		byContext, slow bool
+	}{
+		{name: "Close"},
+		{name: "the end of Open's context", byContext: true},
+		{name: "the same, and a slow answer to the Query", byContext: true, slow: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var rm *RelayManager
+			fr, rm := newHookedManager(t, &hookTransport{onSend: func(b []byte) error {
+				// Until the wait for that Query is over. A further Request would come after
+				// this, ahead of the goodbye.
+				for tc.slow && m.MessageType(b[0]&0x0F) == m.MembershipUpdateType && rm.State() == RelayStateReconnecting {
+					time.Sleep(time.Millisecond)
+				}
+				return nil
+			}}, withLastNonceOnly(), withQueryDelay(100*time.Millisecond))
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if err := rm.Open(ctx); err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			fr.dropQueries.Store(1)
+			before := fr.requests.Load()
+			sendKeepalive(t, rm)
+			if tc.byContext {
+				cancel()
+			} else {
+				_ = rm.Close()
+			}
+			waitGoodbye(t, fr)
+			if n := fr.requests.Load() - before; n != 2 {
+				t.Errorf("%d Requests, want the keepalive's and its retransmission", n)
+			}
+		})
+	}
+}
+
+// TestNoHeldRequestGoesOutDuringAClose: a batch may be past its state check when the
+// Close starts, and the Close waits for no Request that is only held.
+func TestNoHeldRequestGoesOutDuringAClose(t *testing.T) {
+	fr := newFakeRelay(t, withGatewayAddress(), withLostRequests(1), withLastNonceOnly(), withQueryIntervalCode(0x7f))
+	rm := newTestManager(t, fr)
+	mustOpen(t, rm)
+	if _, err := rm.Subscribe(lifecycleKey(0), SubscriptionCallbacks{OnStateChange: func(_, s SubscriptionState) {
+		if s == SubscriptionStateJoining {
+			rm.state.Store(RelayStateClosed)
+		}
+	}}); err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	for {
+		if u, err := fr.WaitForUpdate(2 * time.Second); err != nil {
+			t.Fatalf("the join: %v", err)
+		} else if isJoinRecord(u) {
+			break
+		}
+	}
+	rm.sendTeardown() // waits for the batch to be sent
+	waitGoodbye(t, fr)
+}
+
+// TestCloseGivesUpOnAQueryThatNeverComes: the goodbye goes out after goodbyeWait all
+// the same, and no keepalive meanwhile.
+func TestCloseGivesUpOnAQueryThatNeverComes(t *testing.T) {
+	fr := newFakeRelay(t, withGatewayAddress(), withQueryIntervalCode(0x7f))
+	rm := newTestManager(t, fr)
+	mustOpen(t, rm)
+	fr.dropRequests.Store(1 << 30)
+	sendKeepalive(t, rm)
+	start := time.Now()
+	closed := inBackground(func() { _ = rm.Close() })
+	waitFor(t, time.Second, func() bool { return rm.State() == RelayStateClosed }, "the Close to start")
+	if _, err := rm.sendKeepalive(); !errors.Is(err, errTunnelClosed) {
+		t.Errorf("a keepalive during the Close: %v, want %v", err, errTunnelClosed)
+	}
+	within(t, goodbyeWait+time.Second, "Close", closed)
+	if d := time.Since(start); d < goodbyeWait {
+		t.Errorf("Close gave up after %v, want %v", d, goodbyeWait)
+	}
+	waitGoodbye(t, fr)
+}
+
+// TestCloseWaitsForNoQueryWithoutNeed: Close returns at once when no Query can come, or
+// none is wanted for the goodbye.
+func TestCloseWaitsForNoQueryWithoutNeed(t *testing.T) {
+	// unanswered sends a keepalive's Request that gets no answer, nor does any later one.
+	unanswered := func(t *testing.T, fr *fakeRelay, rm *RelayManager) {
+		fr.dropRequests.Store(1 << 30)
+		sendKeepalive(t, rm)
+	}
+	for name, tc := range map[string]struct {
+		opts    []fakeRelayOption
+		before  func(t *testing.T, fr *fakeRelay, rm *RelayManager)
+		goodbye bool
+	}{
+		"no Request outstanding": {goodbye: true, before: func(t *testing.T, fr *fakeRelay, rm *RelayManager) {
+			subscribeActive(t, rm, lifecycleKey(0))
+			keepaliveUpdate(t, fr, rm)
+		}},
+		// The one after a resent Request waits for the first join.
+		"a Request not sent yet": {goodbye: true, opts: []fakeRelayOption{withLostRequests(1)},
+			before: func(t *testing.T, _ *fakeRelay, rm *RelayManager) {
+				rm.joinMu.Lock()
+				defer rm.joinMu.Unlock()
+				if rm.heldRequest == nil {
+					t.Fatal("no Request is held")
+				}
+			}},
+		"during a reconnect's handshake": {before: func(t *testing.T, fr *fakeRelay, rm *RelayManager) {
+			unanswered(t, fr, rm)
+			go rm.reconnectWithBackoff()
+			waitFor(t, 2*time.Second, func() bool { return rm.State() == RelayStateRequesting }, "the handshake")
+		}},
+		"the socket fails first": {before: func(t *testing.T, fr *fakeRelay, rm *RelayManager) {
+			unanswered(t, fr, rm)
+			_ = rm.transport.Close()
+		}},
+		"the socket fails meanwhile": {before: func(t *testing.T, fr *fakeRelay, rm *RelayManager) {
+			unanswered(t, fr, rm)
+			go func() {
+				for rm.State() != RelayStateClosed {
+					time.Sleep(time.Millisecond)
+				}
+				_ = rm.transport.Close()
+			}()
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fr := newFakeRelay(t, append(tc.opts, withGatewayAddress(), withLastNonceOnly(), withQueryIntervalCode(0x7f))...)
+			rm := newTestManager(t, fr)
+			mustOpen(t, rm)
+			tc.before(t, fr, rm)
+			within(t, goodbyeWait/2, "Close", inBackground(func() { _ = rm.Close() }))
+			if tc.goodbye {
+				waitGoodbye(t, fr)
+			}
+		})
+	}
+}
+
 // TestKeepaliveQueryWithNothingSubscribedIsAnswered: an unanswered Query parks
 // the Rust gateway in Querying, where it refuses the next Request and the
 // Teardown.

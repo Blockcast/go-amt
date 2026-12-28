@@ -56,9 +56,11 @@ type fakeRelay struct {
 	// Guarded by mu.
 	discoveryNonces []uint32
 	// dropDiscoveries and dropRequests are how many more of each the relay
-	// ignores, standing in for a datagram lost on the way.
+	// ignores, standing in for a datagram lost on the way. dropQueries is how many
+	// more Queries are lost: the relay has taken their Requests' nonces.
 	dropDiscoveries atomic.Int64
 	dropRequests    atomic.Int64
+	dropQueries     atomic.Int64
 	// advertDelays and queryDelay hold Relay Advertisements and Membership
 	// Queries back, standing in for a slow answer rather than a lost one: the
 	// n-th Advertisement waits advertDelays[n-1], or the last entry once they
@@ -97,12 +99,13 @@ type fakeRelay struct {
 	gFlag bool
 	// rebinds changes the port and MAC from the second Query on; see withRebinding.
 	rebinds bool
-	// lastNonceOnly ignores an Update without lastNonce, the nonce of the last
-	// Request that was not lost; see withLastNonceOnly. Only serve uses lastNonce.
+	// lastNonceOnly ignores an Update or a Teardown without lastNonce, the nonce of
+	// the last Request that was not lost; see withLastNonceOnly. Only serve uses
+	// lastNonce.
 	lastNonceOnly bool
 	lastNonce     []byte
-	// teardowns is every Teardown that arrived, and gatewayFields the 18 bytes
-	// of the last Query's gateway endpoint. Guarded by mu.
+	// teardowns is every Teardown that arrived and was not ignored, and gatewayFields
+	// the 18 bytes of the last Query's gateway endpoint. Guarded by mu.
 	teardowns     [][]byte
 	gatewayFields []byte
 
@@ -191,7 +194,7 @@ func withRebinding() fakeRelayOption {
 }
 
 // withLastNonceOnly makes the relay ignore any Update without the nonce of the last
-// Request, as Linux before 7.4 does.
+// Request, as Linux before 7.4 does, and any such Teardown.
 func withLastNonceOnly() fakeRelayOption {
 	return func(fr *fakeRelay) { fr.lastNonceOnly = true }
 }
@@ -383,6 +386,9 @@ func (fr *fakeRelay) serve() {
 				fr.handleUpdate(msg)
 			}
 		case m.TeardownType:
+			if fr.lastNonceOnly && !bytes.Equal(msg[8:12], fr.lastNonce) {
+				continue
+			}
 			fr.mu.Lock()
 			fr.teardowns = append(fr.teardowns, msg)
 			fr.mu.Unlock()
@@ -494,6 +500,9 @@ func (fr *fakeRelay) handleRequest(msg []byte, addr *net.UDPAddr) {
 		fr.mu.Lock()
 		fr.gatewayFields = append(append([]byte(nil), query[2:12]...), query[len(query)-18:]...)
 		fr.mu.Unlock()
+	}
+	if fr.dropQueries.Add(-1) >= 0 {
+		return
 	}
 	fr.sendAfter(fr.queryDelay, fr.conn, query, addr)
 }

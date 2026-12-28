@@ -510,7 +510,8 @@ func (rm *RelayManager) setState(state RelayState) bool {
 }
 
 // Open initializes and connects the relay manager. When ctx ends, the manager
-// gives up its tunnel: it goes to Error, and each subscription is told and closed.
+// gives up its tunnel, after the same wait as Close: it goes to Error, and each
+// subscription is told and closed.
 func (rm *RelayManager) Open(ctx context.Context) error {
 	rm.mu.Lock()
 	defer rm.mu.Unlock()
@@ -676,13 +677,15 @@ func (rm *RelayManager) setRelay(relayAddr net.UDPAddr) error {
 	return nil
 }
 
-// Close shuts down the relay manager. While another Close runs, a second one,
-// also one from a callback that the first one calls, may return before the first
-// has finished its callbacks.
+// Close shuts down the relay manager. If a keepalive's Request is unanswered, it first
+// waits up to 2 s for the Query, and data is still delivered then. While another Close
+// runs, a second one, also one from a callback that the first one calls, may return
+// before the first has finished its callbacks.
 func (rm *RelayManager) Close() error {
+	rm.state.Store(RelayStateClosed)
+	rm.awaitQuery()
 	// Before mu, which is locked while the transport opens and during the first
 	// handshake: ctx ends both.
-	rm.state.Store(RelayStateClosed)
 	if cancel := rm.cancel.Load(); cancel != nil {
 		(*cancel)()
 	}
@@ -1019,12 +1022,49 @@ func (rm *RelayManager) retransmitLeave(key SubscriptionKey) {
 // process that exits right after unsubscribing calls it, or its retransmissions die
 // with it.
 func (rm *RelayManager) WaitLeaves(ctx context.Context) error {
+	return rm.waitWhile(ctx, func() bool {
+		return rm.leavesPending > 0 ||
+			rm.requestOut && len(rm.left) > 0 && rm.tunnelUp && rm.ctx.Err() == nil
+	})
+}
+
+// goodbyeWait bounds awaitQuery. A Request that was just sent is resent halfway
+// through, so one lost datagram does not cost the goodbye.
+const goodbyeWait = 2 * handshakeRetransmit
+
+// awaitQuery waits for the Query of an outstanding Request before the tunnel is ended
+// for good. Until then a Teardown, or the leaves in its place, would have the nonce
+// of an older Request. A relay that takes only the last one refuses that and sends on
+// until the membership times out. The caller has set a state in which no newer Request
+// is sent, see givingUp, and stops the loops after this: the read loop takes the Query.
+//
+// A reconnect to a silent relay does not call it. A Request that is still unanswered
+// then has been resent for a whole keepalive interval, so waiting only adds to the
+// outage.
+func (rm *RelayManager) awaitQuery() {
+	ctx, cancel := context.WithTimeout(context.Background(), goodbyeWait)
+	defer cancel()
+	_ = rm.waitWhile(ctx, func() bool {
+		// A held Request was never sent, so the relay's last one has been answered.
+		return rm.requestOut && rm.heldRequest == nil && rm.loopsRunning()
+	})
+}
+
+// givingUp reports whether the current tunnel is about to end. A Request sent then
+// would leave its goodbye with the nonce of an older one.
+func (rm *RelayManager) givingUp() bool {
+	state := rm.State()
+	return state == RelayStateClosed || state == RelayStateReconnecting || state == RelayStateError
+}
+
+// waitWhile blocks while waiting, called with joinMu held, returns true, or until ctx
+// is done.
+func (rm *RelayManager) waitWhile(ctx context.Context, waiting func() bool) error {
 	for {
 		rm.joinMu.Lock()
-		waiting := rm.leavesPending > 0 ||
-			rm.requestOut && len(rm.left) > 0 && rm.tunnelUp && rm.ctx.Err() == nil
+		wait := waiting()
 		rm.joinMu.Unlock()
-		if !waiting {
+		if !wait {
 			return nil
 		}
 		select {
@@ -1383,7 +1423,7 @@ func (rm *RelayManager) sendJoins() ([]*Subscription, error) {
 			return nil, fmt.Errorf("failed to send membership update: %w", err)
 		}
 	}
-	if rm.heldRequest != nil {
+	if rm.heldRequest != nil && !rm.givingUp() {
 		_ = rm.transport.Send(rm.heldRequest)
 		rm.heldRequest = nil
 		rm.resendAt = time.Now().Add(rm.resendWait)
@@ -1398,7 +1438,8 @@ func (rm *RelayManager) startLoops() {
 	if rm.loopsCancel != nil {
 		return
 	}
-	loopCtx, cancel := context.WithCancel(rm.ctx)
+	// Not rm.ctx: the reconnect that its end starts may still wait for a Query.
+	loopCtx, cancel := context.WithCancel(context.Background())
 	rm.loopsCancel = cancel
 	rm.loopGeneration++
 	generation := rm.loopGeneration
@@ -1422,6 +1463,12 @@ func (rm *RelayManager) waitLoops() {
 	rm.loopsWG.Wait()
 }
 
+func (rm *RelayManager) loopsRunning() bool {
+	rm.loopsMu.Lock()
+	defer rm.loopsMu.Unlock()
+	return rm.loopsCancel != nil
+}
+
 func (rm *RelayManager) generationActive(generation uint64) bool {
 	rm.loopsMu.Lock()
 	defer rm.loopsMu.Unlock()
@@ -1431,6 +1478,7 @@ func (rm *RelayManager) generationActive(generation uint64) bool {
 // readLoop continuously reads from the transport
 func (rm *RelayManager) readLoop(ctx context.Context, generation uint64) {
 	defer rm.loopsWG.Done()
+	defer rm.stopLoops() // ends an awaitQuery, as nothing reads a Query any more
 	buffer := make([]byte, tunnelReadBuffer)
 
 	for {
@@ -1700,6 +1748,9 @@ func (rm *RelayManager) reconnectWithBackoff() {
 	}
 	rm.reconnectMu.Lock()
 	defer rm.reconnectMu.Unlock()
+	if rm.ctx.Err() != nil {
+		rm.awaitQuery() // as in Close
+	}
 	rm.stopLoops()
 
 	// Configure exponential backoff
@@ -1972,12 +2023,16 @@ func CloseRelayManager(relayAddr net.UDPAddr) error {
 	return rm.Close()
 }
 
-// createRequest builds a Request, with the E flag when the config asks for it. It
-// holds joinMu, so that a leave is either sent ahead of the Request or finds
-// requestOut set, and drops a held Request, whose nonce is no longer the last.
+// createRequest builds a Request, with the E flag when the config asks for it, unless
+// the tunnel is about to end. It holds joinMu, so that a leave is either sent ahead of
+// the Request or finds requestOut set, and drops a held Request, whose nonce is no
+// longer the last.
 func (rm *RelayManager) createRequest() ([]byte, error) {
 	rm.joinMu.Lock()
 	defer rm.joinMu.Unlock()
+	if rm.givingUp() {
+		return nil, errTunnelClosed
+	}
 	rm.heldRequest = nil
 	_, rm.requestOut = rm.protocol.(RebindTeardownReporter)
 	req, err := rm.protocol.CreateRequestMessage(false)

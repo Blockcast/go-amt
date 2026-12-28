@@ -84,8 +84,10 @@ type Gateway struct {
 	// resent is set once the outstanding Request has gone out twice, so both
 	// copies can be answered.
 	resent atomic.Bool
-	// nonces is guarded by handleMu once Open has returned.
-	nonces nonceWatch
+	// nonces and requestOut, which is set from each Request to its Query, are guarded
+	// by handleMu once Open has returned.
+	nonces     nonceWatch
+	requestOut bool
 	// relayDest is the unicast relay address taken from the Relay
 	// Advertisement, nil until one names another address than RelayAddr. See dest.
 	//
@@ -243,6 +245,7 @@ func (g *Gateway) sendRequest() error {
 
 	data := C.GoBytes(unsafe.Pointer(outMsg.data), C.int(outMsg.len))
 	g.nonces.observe(data)
+	g.requestOut = true
 	g.resent.Store(false)
 	g.outstanding.Store(&data)
 	_, err := g.conn.WriteTo(data, g.cm, g.dest())
@@ -380,6 +383,32 @@ func (g *Gateway) saveGoodbye() {
 		return
 	}
 	g.owed = &goodbye{msg: msg, to: g.dest()}
+}
+
+// awaitQuery resends a keepalive's Request that is still unanswered and waits for the
+// Query, for up to handshakeRetransmit or until stop is closed. Without it the goodbye
+// that saveGoodbye builds has the nonce of an older Request, which a relay that takes
+// only the last one refuses. A caller's read has to take the Query.
+func (g *Gateway) awaitQuery(stop <-chan struct{}) {
+	g.handleMu.Lock()
+	// Only Active has a tunnel to save a goodbye for.
+	waiting := g.requestOut && C.amt_gateway_state(g.handle) == C.AMT_STATE_ACTIVE
+	if waiting {
+		_ = g.writeRequestAgain()
+	}
+	g.handleMu.Unlock()
+	for timeout := time.After(handshakeRetransmit); waiting; {
+		select {
+		case <-stop:
+			return
+		case <-timeout:
+			return
+		case <-time.After(10 * time.Millisecond):
+		}
+		g.handleMu.Lock()
+		waiting = g.requestOut
+		g.handleMu.Unlock()
+	}
 }
 
 // sendOwed sends the saved goodbye, if there is one. The caller holds handleMu.
@@ -673,6 +702,10 @@ func (g *Gateway) startKeepalive(relay string) {
 						"dropped_for_sender", dropped, "sender", from)
 				}
 				stalled, named = true, dropped > 0
+				g.awaitQuery(stop)
+				if g.leave.Load() {
+					return // Close asks for a Query itself, which a reset would prevent
+				}
 				// Reset and rediscover
 				g.handleMu.Lock()
 				g.saveGoodbye()
@@ -833,6 +866,7 @@ func (g *Gateway) handleMembershipQuery(data []byte) error {
 		return rejectedError(fmt.Sprintf("failed to handle query: %d", result))
 	}
 	defer C.amt_buffer_free(outQueryData)
+	g.requestOut = false
 	if betweenQueryAndUpdate != nil {
 		betweenQueryAndUpdate(g)
 	}
