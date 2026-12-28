@@ -394,7 +394,10 @@ func (g *Gateway) awaitQuery(stop <-chan struct{}) {
 	// Only Active has a tunnel to save a goodbye for.
 	waiting := g.requestOut && C.amt_gateway_state(g.handle) == C.AMT_STATE_ACTIVE
 	if waiting {
-		_ = g.writeRequestAgain()
+		// Not writeRequestAgain, or one more Request would follow the Query, with a nonce
+		// newer than the goodbye's. What comes next, a reset or Close's own Request,
+		// refuses a late second answer as well.
+		_, _ = g.conn.WriteTo(*g.outstanding.Load(), g.cm, g.dest())
 	}
 	g.handleMu.Unlock()
 	for timeout := time.After(handshakeRetransmit); waiting; {
@@ -1029,9 +1032,12 @@ func (g *Gateway) Close() error {
 
 // closeIfNotActive closes a gateway that a rediscovery reset. It cannot ask for
 // the Query a new goodbye is built from, so the saved one is all there is to send.
+// Once the same relay has the rediscovery's Request, Close waits for that Query: the
+// saved goodbye has an older nonce, which a relay that takes only the last one refuses.
 func (g *Gateway) closeIfNotActive() (closed bool, err error) {
 	g.handleMu.Lock()
-	active := C.amt_gateway_state(g.handle) == C.AMT_STATE_ACTIVE
+	state := C.amt_gateway_state(g.handle)
+	active := state == C.AMT_STATE_ACTIVE || state == C.AMT_STATE_REQUESTING && g.owed != nil
 	if !active {
 		_ = g.conn.SetWriteDeadline(time.Time{}) // the caller's may have passed
 		err = g.sendOwed()

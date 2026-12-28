@@ -411,6 +411,10 @@ func TestGoodbyeAfterALostKeepaliveQuery(t *testing.T) {
 				}
 				if rediscovered {
 					waitFor(t, 5*time.Second, func() bool { return fr.discoveries.Load() > discoveries }, "the rediscovery")
+					// One more would need a second round trip within the same wait.
+					if n := fr.requests.Load() - requests; n != 2 {
+						t.Errorf("%d Requests ahead of the rediscovery, want the keepalive's and its retransmission", n)
+					}
 				} else {
 					waitFor(t, 5*time.Second, func() bool { return fr.requests.Load() == requests+2 }, "the resend ahead of the rediscovery")
 				}
@@ -469,7 +473,7 @@ func TestRediscoveryOfADeadRelayResendsNothing(t *testing.T) {
 
 // The relay that answers a rediscovery may be another one, as an anycast
 // address allows: the first is then told at once. The same relay keeps its
-// tunnel until Close.
+// tunnel until Close, whose goodbye has the nonce of the rediscovery's Request.
 func TestRediscoveryEndsTheTunnelAtAReplacedRelay(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -479,8 +483,7 @@ func TestRediscoveryEndsTheTunnelAtAReplacedRelay(t *testing.T) {
 		{"same relay", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			// QQIC 0x05: a 500ms keepalive.
-			first := newFakeRelay(t, withGatewayAddress(), withQueryIntervalCode(0x05))
+			first := newFakeRelay(t, withGatewayAddress(), withLastNonceOnly()) // a 1s keepalive
 			next := first
 			if tc.moved {
 				// The advertisement carries no port, so the second relay
@@ -494,11 +497,9 @@ func TestRediscoveryEndsTheTunnelAtAReplacedRelay(t *testing.T) {
 				first.advertise(net.IPv4(127, 0, 0, 2))
 			}
 			requests := next.requests.Load()
-			// Taken now: a Request after the rediscovery changes what it is.
-			_, spec := first.waitTeardowns(0)
 
 			// The next datagram is the answer to the rediscovery.
-			if err := gw.conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+			if err := gw.conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
 				t.Fatalf("SetReadDeadline: %v", err)
 			}
 			buf := make([]byte, gw.MTU)
@@ -523,7 +524,7 @@ func TestRediscoveryEndsTheTunnelAtAReplacedRelay(t *testing.T) {
 			if err := gw.Close(); err != nil {
 				t.Fatalf("Close: %v", err)
 			}
-			if got, _ := first.waitTeardowns(1); len(got) != 1 || !bytes.Equal(got[0], spec) {
+			if got, spec := first.waitTeardowns(1); len(got) != 1 || !bytes.Equal(got[0], spec) {
 				t.Errorf("Teardowns = %x\nwant one of %x", got, spec)
 			}
 			if tc.moved {
