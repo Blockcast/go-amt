@@ -79,6 +79,16 @@ func (mc *MulticastConn) IsUsingTunnel() bool {
 	return mc.managed.IsUsingTunnel()
 }
 
+// MoveToTunnel moves an open native connection to an AMT tunnel without closing
+// it. See ManagedConn.MoveToTunnel; timeout is the caller's first-data window.
+func (mc *MulticastConn) MoveToTunnel(timeout time.Duration) error {
+	managed, err := mc.managedConn()
+	if err != nil {
+		return err
+	}
+	return managed.MoveToTunnel(timeout)
+}
+
 func (mc *MulticastConn) managedConn() (*ManagedConn, error) {
 	if mc.managed == nil {
 		return nil, fmt.Errorf("multicast connection is not open")
