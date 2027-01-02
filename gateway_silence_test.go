@@ -91,9 +91,12 @@ func TestGatewaySilenceRediscoveryResendGoesToDiscoveryAddress(t *testing.T) {
 	gw.lastData.Store(time.Now())
 	gw.dataMsgs.Add(1)
 
-	disc := anycast.discoveries.Load()
+	disc, firstDisc := anycast.discoveries.Load(), first.discoveries.Load()
 	anycast.mute.Store(true)
 	first.mute.Store(true)
 	waitFor(t, 8*time.Second, func() bool { return anycast.discoveries.Load() > disc }, "the reconnect's Discovery")
 	waitFor(t, 4*time.Second, func() bool { return anycast.discoveries.Load() > disc+1 }, "a Discovery resent to the discovery address")
+	if n := first.discoveries.Load(); n != firstDisc {
+		t.Errorf("the advertised unicast relay got %d Discovery(ies), want none", n-firstDisc)
+	}
 }
