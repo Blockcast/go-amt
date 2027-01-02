@@ -68,6 +68,30 @@ func TestGatewaySilenceRediscoveryIsRetried(t *testing.T) {
 	fr.mute.Store(false) // that Discovery is lost; the relay is back
 	reqs := fr.requests.Load()
 	waitFor(t, 4*time.Second, func() bool { return fr.requests.Load() > reqs }, "a Request after the resent Discovery")
+	// Out of Discovering, the resend stops.
+	after := fr.discoveries.Load()
+	time.Sleep(3 * time.Second)
+	if n := fr.discoveries.Load(); n != after {
+		t.Errorf("%d Discovery(ies) resent after leaving Discovering, want none", n-after)
+	}
+}
+
+// A silence reconnect's Discovery is resent at most maxRediscoverResends times.
+func TestGatewaySilenceRediscoveryResendIsCapped(t *testing.T) {
+	fr := newFakeRelay(t, withQueryIntervalCode(longQQIC))
+	mc := tunnelMulticastConn(t, fr)
+	t.Cleanup(func() { _ = mc.Close() })
+	mc.amtGw.lastData.Store(time.Now())
+	mc.amtGw.dataMsgs.Add(1)
+
+	disc := fr.discoveries.Load()
+	fr.mute.Store(true) // never answered
+	want := disc + 1 + maxRediscoverResends
+	waitFor(t, 20*time.Second, func() bool { return fr.discoveries.Load() >= want }, "the reconnect's Discovery and its resends")
+	time.Sleep(3 * time.Second)
+	if n := fr.discoveries.Load(); n != want {
+		t.Errorf("%d Discoveries, want %d: the resend is capped", n-disc, want-disc)
+	}
 }
 
 // The resent Discovery goes to RelayAddr, not to the unicast relay an anycast
