@@ -789,7 +789,11 @@ func (g *Gateway) silenceStep(w *silenceWatch) error {
 			w.unsent() // no probe went out, so the give-up clock must not run
 			return nil
 		}
-		return g.refreshMembershipLocked()
+		err := g.refreshMembershipLocked()
+		if err != nil {
+			w.unsent() // the Request never left, so the give-up clock must not run
+		}
+		return err
 	case silenceResend:
 		if C.amt_gateway_state(g.handle) == C.AMT_STATE_REQUESTING && g.outstanding.Load() != nil {
 			return g.writeRequestAgain()

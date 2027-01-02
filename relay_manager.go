@@ -1772,6 +1772,9 @@ func (rm *RelayManager) silenceStep(w *silenceWatch) bool {
 		}
 		rm.joinMu.Unlock()
 	case silenceReconnect:
+		if rm.subscriptions.Size() == 0 { // nobody wants the tunnel: no reconnect, no count
+			return false
+		}
 		slog.Warn("amt: live flow silent and relay not answering, reconnecting",
 			"relay", rm.config.TransportConfig.RelayAddr.String())
 		if at := rm.silentDeadAt.Load(); !at.IsZero() && time.Since(at) > silentDeadWindow {
