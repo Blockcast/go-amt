@@ -71,12 +71,7 @@ type silenceWatch struct {
 // a flow that never had data behaves as before. A zero limit or answer takes the
 // default; a negative limit turns the watch off.
 func newSilenceWatch(limit, answer time.Duration, count uint64) *silenceWatch {
-	if limit == 0 {
-		limit = DefaultSilenceLimit
-	}
-	if answer == 0 {
-		answer = DefaultSilenceAnswer
-	}
+	limit, answer = silenceTimes(limit, answer)
 	return &silenceWatch{limit: limit, answer: answer, count: count}
 }
 
@@ -127,4 +122,16 @@ func (s *silenceWatch) step(now, lastData time.Time, count uint64, answered func
 		return silenceResend
 	}
 	return silenceNone
+}
+
+// silenceTimes applies the defaults for zero, so that two configs can be compared by
+// what they do.
+func silenceTimes(limit, answer time.Duration) (time.Duration, time.Duration) {
+	if limit == 0 {
+		limit = DefaultSilenceLimit
+	}
+	if answer == 0 {
+		answer = DefaultSilenceAnswer
+	}
+	return limit, answer
 }

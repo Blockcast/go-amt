@@ -2068,7 +2068,9 @@ func GetOrCreateRelayManager(relayAddr net.UDPAddr, config *RelayManagerConfig) 
 		}
 		state := rm.State()
 		if state == RelayStateActive {
-			if rm.config.SilenceLimit != cfg.SilenceLimit || rm.config.SilenceAnswer != cfg.SilenceAnswer {
+			haveL, haveA := silenceTimes(rm.config.SilenceLimit, rm.config.SilenceAnswer)
+			wantL, wantA := silenceTimes(cfg.SilenceLimit, cfg.SilenceAnswer)
+			if haveL != wantL || haveA != wantA {
 				slog.Warn("amt: this relay's tunnel keeps the silence times of its first connection", "relay", key,
 					"limit", rm.config.SilenceLimit, "answer", rm.config.SilenceAnswer)
 			}

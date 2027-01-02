@@ -270,3 +270,13 @@ func TestSilenceWatchUnsentRearmsResend(t *testing.T) {
 		t.Fatalf("resend after unsent: %v", a)
 	}
 }
+
+func TestSilenceTimesZeroMeansDefault(t *testing.T) {
+	l, a := silenceTimes(0, 0)
+	if l != DefaultSilenceLimit || a != DefaultSilenceAnswer {
+		t.Fatalf("silenceTimes(0,0) = %v,%v", l, a)
+	}
+	if l, _ := silenceTimes(-1, 0); l != -1 {
+		t.Fatalf("negative limit must stay off, got %v", l)
+	}
+}
