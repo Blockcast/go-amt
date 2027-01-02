@@ -48,6 +48,32 @@ func TestGatewaySilentLiveFlowRediscovers(t *testing.T) {
 	}
 }
 
+// The probe on a live tunnel is sent a second time when it gets no answer, so one lost
+// datagram does not make the gateway leave a relay that is well.
+func TestGatewaySilenceProbeIsSentAgain(t *testing.T) {
+	fr := newFakeRelay(t, withQueryIntervalCode(longQQIC), withGatewayAddress())
+	mc := tunnelMulticastConn(t, fr)
+	t.Cleanup(func() { _ = mc.Close() })
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			if _, _, err := mc.ReadFrom(buf); err != nil {
+				return
+			}
+		}
+	}()
+	disc, reqs := fr.discoveries.Load(), fr.requests.Load()
+	fr.dropRequests.Store(1)
+	mc.amtGw.lastData.Store(time.Now())
+	mc.amtGw.dataMsgs.Add(1)
+
+	waitFor(t, 8*time.Second, func() bool { return fr.requests.Load() >= reqs+2 || fr.discoveries.Load() > disc }, "a second Request")
+	time.Sleep(DefaultSilenceAnswer) // the relay would be given up by now
+	if n := fr.discoveries.Load(); n != disc {
+		t.Errorf("%d Discovery(ies) after one lost Request, want none: the relay answers", n-disc)
+	}
+}
+
 // A Discovery lost after a silence reconnect is sent again within seconds, not left
 // to the keepalive interval.
 func TestGatewaySilenceRediscoveryIsRetried(t *testing.T) {

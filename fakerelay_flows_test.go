@@ -201,9 +201,9 @@ func TestLateAnswerToAResentRequestIsRefused(t *testing.T) {
 						t.Errorf("Teardown = %x, want the MAC and nonce %x", got[0], u[2:12])
 					}
 				}
-				// The reconnect tears its old tunnel down. Its first answer is the newer one.
+				// The reconnect tears its old tunnel down, and again at its Query. Its first answer is the newer one.
 				fr.dropRequests.Store(1)
-				check(rm.reconnectWithBackoff, 1)
+				check(rm.reconnectWithBackoff, 2)
 			})
 		}
 	}
@@ -1373,6 +1373,7 @@ func TestCloseDuringAReconnectOpensNoTunnel(t *testing.T) {
 func TestReconnectTearsTheOldTunnelDown(t *testing.T) {
 	fr := newFakeRelay(t, withGatewayAddress())
 	rm := newTestManager(t, fr)
+	rm.reportRetransmitDelay = func() time.Duration { return time.Hour } // no third copy
 	if err := rm.Open(context.Background()); err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -1380,9 +1381,9 @@ func TestReconnectTearsTheOldTunnelDown(t *testing.T) {
 
 	rm.reconnectWithBackoff()
 
-	got, current := fr.waitTeardowns(1)
-	if len(got) != 1 || !bytes.Equal(got[0], old) {
-		t.Errorf("Teardowns = %x\nwant one of %x", got, old)
+	got, current := fr.waitTeardowns(2) // the second goes out at the new handshake's Query
+	if len(got) != 2 || !bytes.Equal(got[0], old) || !bytes.Equal(got[1], old) {
+		t.Errorf("Teardowns = %x\nwant two of %x", got, old)
 	}
 	if bytes.Equal(old, current) {
 		t.Error("the reconnect kept the old tunnel's endpoint and nonce")

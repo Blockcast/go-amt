@@ -1,6 +1,7 @@
 package amt
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -436,9 +437,10 @@ type RelayManager struct {
 	wake            chan struct{} // ends a reconnect's backoff sleep, the current or the next
 	handshakeMu     sync.Mutex
 	receiveMu       sync.Mutex
-	queryMu         sync.Mutex // keeps a Teardown and a keepalive out of a Query's answer
-	joinMu          sync.Mutex // keeps a Teardown out of a join or leave being sent
-	tunnelUp        bool       // guarded by joinMu: the relay has our Update and no Teardown
+	queryMu         sync.Mutex     // keeps a Teardown and a keepalive out of a Query's answer
+	joinMu          sync.Mutex     // keeps a Teardown out of a join or leave being sent
+	tunnelUp        bool           // guarded by joinMu: the relay has our Update and no Teardown
+	owed            []owedTeardown // guarded by joinMu: see settleOwed
 	loopsMu         sync.Mutex
 	loopsCancel     context.CancelFunc
 	loopsWG         sync.WaitGroup
@@ -772,6 +774,7 @@ func (rm *RelayManager) sendTeardown() {
 	rm.tunnelUp = false
 	teardown, err := rm.protocol.CreateTeardownMessage()
 	if err == nil {
+		rm.owed = append(rm.owed, owedTeardown{teardown, rm.transport.RelayAddr()})
 		_ = rm.transport.Send(teardown)
 	}
 	if !errors.Is(err, ErrTeardownUnsupported) {
@@ -784,6 +787,47 @@ func (rm *RelayManager) sendTeardown() {
 	// One that waits for its batch may have kept Unsubscribe from leaving its (S,G).
 	rm.pendingJoins.Range(leave)
 	rm.subscriptions.Range(leave)
+}
+
+// owedTeardown is a Teardown that may not have arrived, and the relay it is for.
+type owedTeardown struct {
+	msg   []byte
+	relay net.Addr
+}
+
+// settleOwed sends the Teardowns of the tunnels that were given up again, now that a
+// relay has answered with query, and once more a second later (RFC 7450 section
+// 5.2.3.7.2). What made the tunnel silent can be a dead link, which takes the first copy
+// with it, and the relay would feed the old tunnel beside the new one for minutes. Not one
+// for the endpoint in query: that is the new tunnel's too, and the relay would end it.
+func (rm *RelayManager) settleOwed(query []byte) {
+	rm.joinMu.Lock()
+	defer rm.joinMu.Unlock()
+	owed := rm.owed
+	rm.owed = nil
+	owed = slices.DeleteFunc(owed, func(o owedTeardown) bool {
+		return bytes.HasSuffix(query, o.msg[len(o.msg)-18:]) // both end in port and address
+	})
+	if len(owed) == 0 {
+		return
+	}
+	send := func() {
+		for _, o := range owed {
+			if t, ok := rm.transport.(interface{ SendTo([]byte, net.Addr) error }); ok {
+				_ = t.SendTo(o.msg, o.relay)
+			} else {
+				_ = rm.transport.Send(o.msg)
+			}
+		}
+	}
+	send()
+	time.AfterFunc(rm.reportRetransmitDelay(), func() {
+		rm.joinMu.Lock()
+		defer rm.joinMu.Unlock()
+		if rm.tunnelUp { // else the socket may be another's by now
+			send()
+		}
+	})
 }
 
 // sendLeave sends a leave for key's (S,G). The next Query repeats it if that fails
@@ -1274,6 +1318,7 @@ func (rm *RelayManager) performHandshake() error {
 				return errTunnelClosed
 			}
 			rm.intervalTime = interval
+			rm.settleOwed(buffer[:n])
 
 			// Answer the Query with a current-state Membership Update before
 			// declaring the handshake complete. This is not optional bookkeeping:
@@ -1711,7 +1756,7 @@ func (rm *RelayManager) keepaliveLoop(ctx context.Context, generation, droppedBe
 	resend := time.NewTimer(handshakeRetransmit)
 	defer resend.Stop()
 	watch := newSilenceWatch(rm.config.SilenceLimit, rm.config.SilenceAnswer, rm.dataMsgs.Load())
-	silence := time.NewTicker(silenceTick)
+	silence := time.NewTimer(silenceTick)
 	defer silence.Stop()
 
 	for {
@@ -1726,6 +1771,7 @@ func (rm *RelayManager) keepaliveLoop(ctx context.Context, generation, droppedBe
 				go rm.reconnectWithBackoff()
 				return
 			}
+			silence.Reset(watch.next())
 		case <-resend.C:
 			resend.Reset(rm.resendRequest())
 		case <-ticker.C:

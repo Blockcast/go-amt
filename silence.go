@@ -65,6 +65,7 @@ type silenceWatch struct {
 	probeAt time.Time // zero until a Request is sent for this silence
 	resent  bool
 	giveUp  time.Duration
+	wait    time.Duration // from the last call on, how long nothing can become due
 }
 
 // newSilenceWatch returns a watch that treats data seen so far as before its time:
@@ -77,39 +78,54 @@ func newSilenceWatch(limit, answer time.Duration, count uint64) *silenceWatch {
 
 // unsent takes back a Request that could not be sent, so the next step tries again
 // and the give-up clock starts only once a probe is out.
-func (s *silenceWatch) unsent() { s.probeAt, s.resent = time.Time{}, false }
+func (s *silenceWatch) unsent() { s.probeAt, s.resent, s.wait = time.Time{}, false, 0 }
 
 // hold starts the silence anew at now, without a Request for it.
 func (s *silenceWatch) hold(now time.Time) {
-	s.heldAt, s.probeAt, s.resent = now, time.Time{}, false
+	s.heldAt, s.probeAt, s.resent, s.wait = now, time.Time{}, false, s.limit
 }
 
 // disarm ends the watch until data comes again.
-func (s *silenceWatch) disarm() { s.armed, s.probeAt, s.resent = false, time.Time{}, false }
+func (s *silenceWatch) disarm() {
+	s.armed, s.probeAt, s.resent, s.wait = false, time.Time{}, false, s.limit
+}
 
-// step is called every silenceTick with the number of data messages so far, when the
-// last one came, and answered, which tells whether the relay has spoken since probeAt.
+// next is when to call step again: on a phone each look wakes the CPU.
+func (s *silenceWatch) next() time.Duration {
+	if s.limit < 0 {
+		return time.Hour
+	}
+	return max(s.wait, silenceTick)
+}
+
+// step is called every silenceTick, or after next, with the number of data messages so
+// far, when the last one came, and answered, which tells whether the relay has spoken
+// since probeAt.
 func (s *silenceWatch) step(now, lastData time.Time, count uint64, answered func(probeAt time.Time) bool) silenceAction {
 	if s.limit < 0 {
 		return silenceNone
 	}
 	if count != s.count { // data came: the flow is live and the relay answers
 		s.count, s.armed, s.probeAt, s.resent = count, true, time.Time{}, false
+		s.wait = s.limit - now.Sub(lastData)
 		return silenceNone
 	}
 	if !s.armed {
+		s.wait = s.limit
 		return silenceNone
 	}
 	if s.probeAt.IsZero() {
-		if now.Sub(lastData) < s.limit || now.Sub(s.heldAt) < s.limit {
+		if quiet := min(now.Sub(lastData), now.Sub(s.heldAt)); quiet < s.limit {
+			s.wait = s.limit - quiet
 			return silenceNone
 		}
-		s.probeAt = now
+		s.probeAt, s.wait = now, 0
 		// Never before the resend, or the second Request would have no chance.
 		s.giveUp = max(s.answer-rand.N(silenceJitter), time.Second+silenceTick)
 		return silenceRequest
 	}
 	if answered(s.probeAt) {
+		s.wait = s.limit
 		return silenceNone
 	}
 	waited := now.Sub(s.probeAt)

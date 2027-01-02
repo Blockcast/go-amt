@@ -541,7 +541,7 @@ func TestCloseWaitsForAnUpdateBeingSent(t *testing.T) {
 		{"leave retransmission", isLeave, 2, func(rm *RelayManager) { _ = rm.Unsubscribe(lifecycleKey(0)) }, 0},
 		{"a reconnect's answer to the Query", func(b []byte) bool {
 			return m.MessageType(b[0]&0x0F) == m.MembershipUpdateType && !isJoinRecord(b)
-		}, 2, func(rm *RelayManager) { rm.reconnectWithBackoff() }, 1},
+		}, 2, func(rm *RelayManager) { rm.reconnectWithBackoff() }, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sending, resume := make(chan struct{}), make(chan struct{})

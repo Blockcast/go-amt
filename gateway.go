@@ -804,7 +804,7 @@ func (g *Gateway) silenceStep(w *silenceWatch) error {
 		}
 		return err
 	case silenceResend:
-		if C.amt_gateway_state(g.handle) == C.AMT_STATE_REQUESTING && g.outstanding.Load() != nil {
+		if g.requestOut { // not the library's state: a live tunnel stays in Active
 			return g.writeRequestAgain()
 		}
 	case silenceReconnect:

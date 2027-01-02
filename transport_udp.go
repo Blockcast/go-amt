@@ -82,14 +82,18 @@ func (t *UDPTransport) Close() error {
 	return nil
 }
 
-func (t *UDPTransport) Send(data []byte) error {
+func (t *UDPTransport) Send(data []byte) error { return t.SendTo(data, t.relayAddr.Load()) }
+
+// SendTo sends data to relay, which need not be the one Send writes to, as for the
+// Teardown of a tunnel at the relay before it.
+func (t *UDPTransport) SendTo(data []byte, relay net.Addr) error {
 	if t.conn == nil {
 		return &TransportError{
 			Type:    TransportTypeUDP,
 			Message: "transport not open",
 		}
 	}
-	_, err := t.conn.WriteTo(data, t.cm, t.relayAddr.Load())
+	_, err := t.conn.WriteTo(data, t.cm, relay)
 	if err != nil {
 		return &TransportError{
 			Type:    TransportTypeUDP,
