@@ -94,6 +94,7 @@ type Gateway struct {
 	// by handleMu once Open has returned.
 	nonces     nonceWatch
 	requestOut bool
+	queryAt    time.Time // when the last Query came, for the silence watch
 	// relayDest is the unicast relay address taken from the Relay
 	// Advertisement, nil until one names another address than RelayAddr. See dest.
 	//
@@ -235,6 +236,7 @@ func (g *Gateway) sendDiscovery() error {
 	defer C.amt_buffer_free(outMsg)
 
 	data := C.GoBytes(unsafe.Pointer(outMsg.data), C.int(outMsg.len))
+	g.requestOut = false
 	g.outstanding.Store(&data)
 	_, err := g.conn.WriteTo(data, g.cm, g.RelayAddr)
 	return err
@@ -761,15 +763,16 @@ func (g *Gateway) startKeepalive(relay string) {
 func (g *Gateway) silenceStep(w *silenceWatch) error {
 	g.handleMu.Lock()
 	defer g.handleMu.Unlock()
-	// requestOut is false once a Query has answered.
-	answered := func(time.Time) bool { return !g.requestOut }
+	// Answered means a Query came after the probe; requestOut says nothing of a probe
+	// that was never sent (Discovering, or a Request the library refused).
+	answered := func(probeAt time.Time) bool { return g.queryAt.After(probeAt) }
 	switch w.step(time.Now(), g.lastData.Load(), g.dataMsgs.Load(), answered) {
 	case silenceRequest:
 		// Not refreshMembership, which returns what the state allows: from Querying
 		// the Request is refused, and the watch then goes on to the give-up.
 		return g.refreshMembershipLocked()
 	case silenceResend:
-		if g.requestOut && g.outstanding.Load() != nil {
+		if C.amt_gateway_state(g.handle) == C.AMT_STATE_REQUESTING && g.outstanding.Load() != nil {
 			return g.writeRequestAgain()
 		}
 	case silenceReconnect:
@@ -923,6 +926,7 @@ func (g *Gateway) handleMembershipQuery(data []byte) error {
 	}
 	defer C.amt_buffer_free(outQueryData)
 	g.requestOut = false
+	g.queryAt = time.Now()
 	if betweenQueryAndUpdate != nil {
 		betweenQueryAndUpdate(g)
 	}
