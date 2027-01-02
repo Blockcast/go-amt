@@ -688,6 +688,7 @@ func (mc *MulticastConn) processAMTBatch(gw *Gateway, ms []ipv4.Message, N int) 
 				continue
 			}
 			gw.lastData.Store(time.Now())
+			gw.dataMsgs.Add(1)
 			p := gopacket.NewPacket(cur.Buffers[0][m.DataMsgHdrLen:n], layers.LayerTypeIPv4, gopacket.NoCopy)
 			ipHdr := p.NetworkLayer().(*layers.IPv4)
 			udpHdr, ok := p.TransportLayer().(*layers.UDP)
@@ -813,6 +814,7 @@ func (mc *MulticastConn) ReadFromWithControlMessage(buf []byte) (n int, cm *ipv4
 				break
 			}
 			mc.amtGw.lastData.Store(time.Now())
+			mc.amtGw.dataMsgs.Add(1)
 			p := gopacket.NewPacket(data[m.DataMsgHdrLen:], layers.LayerTypeIPv4, gopacket.NoCopy)
 			ipHdr := p.NetworkLayer().(*layers.IPv4)
 			udpHdr, ok := p.TransportLayer().(*layers.UDP)

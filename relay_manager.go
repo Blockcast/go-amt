@@ -333,6 +333,15 @@ type RelayManagerConfig struct {
 	// KeepaliveInterval is the interval for sending keepalive requests
 	KeepaliveInterval time.Duration
 
+	// SilenceLimit and SilenceAnswer time the check on a live flow that goes quiet:
+	// after SilenceLimit without data a Request is sent, and again after 1s; a relay
+	// that has not answered SilenceAnswer after the first one is taken for dead and the
+	// manager reconnects, which begins with a Discovery. Zero takes the defaults (2s and
+	// 3s), a negative SilenceLimit turns the check off. A flow that never had data is not
+	// checked. The keepalive interval, which the relay's Query replaces, does not matter.
+	SilenceLimit  time.Duration
+	SilenceAnswer time.Duration
+
 	// RequestECN sets the AMT E flag on Requests (RFC 9601 section 6.1.4), so a
 	// relay that understands it carries ECN through the tunnel. Off by default:
 	// a caller that sets nothing gets the Requests it always sent (BLO-58854, E8).
@@ -436,7 +445,10 @@ type RelayManager struct {
 	intervalTime    time.Duration
 	lastAnyMessage  atomic.Time
 	lastDataMessage atomic.Time
-	reconnectCount  atomic.Uint64
+	// dataMsgs counts Multicast Data messages, for the silence watch: lastDataMessage
+	// is also set when a tunnel comes up.
+	dataMsgs       atomic.Uint64
+	reconnectCount atomic.Uint64
 	// starved counts the reconnects for want of data since data last came or the
 	// other relays were asked, quietMoves how often they were asked for that
 	// since data last came; see forgetStarved.
@@ -1525,6 +1537,7 @@ func (rm *RelayManager) readLoop(ctx context.Context, generation uint64) {
 		switch msgType {
 		case m.MulticastDataType:
 			rm.lastDataMessage.Store(time.Now())
+			rm.dataMsgs.Add(1)
 			rm.forgetStarved()
 			rm.routeDataToSubscription(buffer[:n])
 
@@ -1686,6 +1699,9 @@ func (rm *RelayManager) keepaliveLoop(ctx context.Context, generation, droppedBe
 	defer ticker.Stop()
 	resend := time.NewTimer(handshakeRetransmit)
 	defer resend.Stop()
+	watch := newSilenceWatch(rm.config.SilenceLimit, rm.config.SilenceAnswer, rm.dataMsgs.Load())
+	silence := time.NewTicker(silenceTick)
+	defer silence.Stop()
 
 	for {
 		if !rm.generationActive(generation) {
@@ -1694,6 +1710,11 @@ func (rm *RelayManager) keepaliveLoop(ctx context.Context, generation, droppedBe
 		select {
 		case <-ctx.Done():
 			return
+		case <-silence.C:
+			if rm.State() == RelayStateActive && rm.silenceStep(watch) {
+				go rm.reconnectWithBackoff()
+				return
+			}
 		case <-resend.C:
 			resend.Reset(rm.resendRequest())
 		case <-ticker.C:
@@ -1724,6 +1745,31 @@ func (rm *RelayManager) keepaliveLoop(ctx context.Context, generation, droppedBe
 			}
 		}
 	}
+}
+
+// silenceStep acts on the silence watch and reports whether the relay is dead.
+func (rm *RelayManager) silenceStep(w *silenceWatch) bool {
+	answered := func(probeAt time.Time) bool { return rm.lastAnyMessage.Load().After(probeAt) }
+	switch w.step(time.Now(), rm.lastDataMessage.Load(), rm.dataMsgs.Load(), answered) {
+	case silenceRequest:
+		_, _ = rm.sendKeepalive()
+	case silenceResend:
+		rm.joinMu.Lock()
+		if rm.request != nil {
+			_ = rm.transport.Send(rm.request)
+			rm.resent = true
+		}
+		rm.joinMu.Unlock()
+	case silenceReconnect:
+		slog.Warn("amt: live flow silent and relay not answering, reconnecting",
+			"relay", rm.config.TransportConfig.RelayAddr.String())
+		// The relay has had its chance: the reconnect need not wait for a Query.
+		rm.joinMu.Lock()
+		rm.requestOut = false
+		rm.joinMu.Unlock()
+		return true
+	}
+	return false
 }
 
 // sendKeepalive sends a new Request. It holds queryMu: the Rust library refuses a
