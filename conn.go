@@ -59,6 +59,7 @@ type MulticastConn struct {
 	// SilenceLimit and SilenceAnswer time the probe of a live flow that goes quiet;
 	// see Gateway. Zero uses the 2s/3s defaults, a negative SilenceLimit turns it off
 	// (a source that pauses for longer than 2s would otherwise get a Request).
+	// The values are per relay: the first connection to a relay sets them.
 	SilenceLimit  time.Duration
 	SilenceAnswer time.Duration
 

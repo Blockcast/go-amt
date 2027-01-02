@@ -56,6 +56,10 @@ func newSilenceWatch(limit, answer time.Duration, count uint64) *silenceWatch {
 	return &silenceWatch{limit: limit, answer: answer, count: count}
 }
 
+// unsent takes back a Request that could not be sent, so the next step tries again
+// and the give-up clock starts only once a probe is out.
+func (s *silenceWatch) unsent() { s.probeAt = time.Time{} }
+
 // step is called every silenceTick with the number of data messages so far, when the
 // last one came, and answered, which tells whether the relay has spoken since probeAt.
 func (s *silenceWatch) step(now, lastData time.Time, count uint64, answered func(probeAt time.Time) bool) silenceAction {

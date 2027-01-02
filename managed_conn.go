@@ -43,7 +43,8 @@ type ManagedConn struct {
 	RcvBufBytes int
 	SndBufBytes int
 
-	// SilenceLimit and SilenceAnswer mirror MulticastConn.
+	// SilenceLimit and SilenceAnswer mirror MulticastConn. They are per relay: the
+	// first connection to a relay sets them.
 	SilenceLimit  time.Duration
 	SilenceAnswer time.Duration
 

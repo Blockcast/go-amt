@@ -1759,12 +1759,16 @@ func (rm *RelayManager) silenceStep(w *silenceWatch) bool {
 	answered := func(probeAt time.Time) bool { return rm.lastAnyMessage.Load().After(probeAt) }
 	switch w.step(time.Now(), rm.lastDataMessage.Load(), rm.dataMsgs.Load(), answered) {
 	case silenceRequest:
-		_, _ = rm.sendKeepalive()
+		if _, err := rm.sendKeepalive(); err != nil {
+			w.unsent() // a probe never sent must not count as unanswered
+		}
 	case silenceResend:
 		rm.joinMu.Lock()
-		if rm.request != nil {
+		// The guards resendRequest uses: a held or unsent Request is not to be repeated.
+		if rm.request != nil && rm.requestOut && rm.tunnelUp && rm.heldRequest == nil {
 			_ = rm.transport.Send(rm.request)
 			rm.resent = true
+			rm.resendAt = time.Now().Add(handshakeRetransmit)
 		}
 		rm.joinMu.Unlock()
 	case silenceReconnect:

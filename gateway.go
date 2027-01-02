@@ -786,6 +786,7 @@ func (g *Gateway) silenceStep(w *silenceWatch) error {
 		// From Querying the library refuses the Request; that is not a send error, and
 		// the watch goes on to the give-up, so it must not reach loopErr.
 		if C.amt_gateway_state(g.handle) == C.AMT_STATE_QUERYING {
+			w.unsent() // no probe went out, so the give-up clock must not run
 			return nil
 		}
 		return g.refreshMembershipLocked()

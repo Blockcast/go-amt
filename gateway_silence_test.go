@@ -123,3 +123,40 @@ func TestGatewaySilenceRediscoveryResendGoesToDiscoveryAddress(t *testing.T) {
 		t.Errorf("the advertised unicast relay got %d Discovery(ies), want none", n-firstDisc)
 	}
 }
+
+// A Query whose Update could not be made leaves the library in Querying, where it refuses
+// a Request. The silence watch then sends no probe, reports no send error, and does not
+// start the clock after which it gives the relay up.
+func TestGatewaySilentWhileQuerying(t *testing.T) {
+	fr := newFakeRelay(t, withQueryIntervalCode(longQQIC))
+	addr := fr.Addr()
+	gw := &Gateway{
+		RelayAddr:  &addr,
+		GroupAddr:  net.ParseIP("232.0.0.1"),
+		SourceAddr: net.ParseIP("192.0.2.1"),
+		MTU:        1500,
+		Timeout:    5 * time.Second,
+	}
+	w := newSilenceWatch(0, 0, 0)
+	w.armed = true // as after data
+	stepped, err := false, error(nil)
+	betweenQueryAndUpdate = func(g *Gateway) { // the caller holds handleMu, which the step takes
+		g.handleMu.Unlock()
+		defer g.handleMu.Lock()
+		stepped, err = true, g.silenceStep(w)
+	}
+	t.Cleanup(func() { betweenQueryAndUpdate = nil })
+	if openErr := gw.Open(); openErr != nil {
+		t.Fatalf("Open: %v", openErr)
+	}
+	defer gw.abortOpen()
+	if !stepped {
+		t.Fatal("no Query was handled")
+	}
+	if err != nil {
+		t.Errorf("silenceStep from Querying: %v, want no error", err)
+	}
+	if !w.probeAt.IsZero() {
+		t.Error("the give-up clock runs, but no Request went out")
+	}
+}
