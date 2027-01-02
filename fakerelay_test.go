@@ -61,6 +61,7 @@ type fakeRelay struct {
 	dropDiscoveries atomic.Int64
 	dropRequests    atomic.Int64
 	dropQueries     atomic.Int64
+	dropTeardowns   atomic.Int64
 	// mute makes the relay ignore every Discovery and Request, as a dead one does.
 	mute atomic.Bool
 	// advertDelays and queryDelay hold Relay Advertisements and Membership
@@ -388,7 +389,7 @@ func (fr *fakeRelay) serve() {
 				fr.handleUpdate(msg)
 			}
 		case m.TeardownType:
-			if fr.lastNonceOnly && !bytes.Equal(msg[8:12], fr.lastNonce) {
+			if fr.dropTeardowns.Add(-1) >= 0 || fr.lastNonceOnly && !bytes.Equal(msg[8:12], fr.lastNonce) {
 				continue
 			}
 			fr.mu.Lock()

@@ -1,8 +1,10 @@
 package amt
 
 import (
+	"bytes"
 	"context"
 	"net"
+	"slices"
 	"testing"
 	"time"
 )
@@ -279,4 +281,110 @@ func TestSilenceTimesZeroMeansDefault(t *testing.T) {
 	if l, _ := silenceTimes(-1, 0); l != -1 {
 		t.Fatalf("negative limit must stay off, got %v", l)
 	}
+}
+
+// next lets the watch sleep while nothing can become due, and never past the moment the
+// source has been quiet for the limit. The rest of the watch does not change with it.
+func TestSilenceWatchSleeps(t *testing.T) {
+	t0 := time.Unix(1000, 0)
+	at := func(d time.Duration) time.Time { return t0.Add(d) }
+	query := false
+	answered := func(time.Time) bool { return query }
+	w := newSilenceWatch(0, 0, 0)
+	want := func(when string, d time.Duration) {
+		t.Helper()
+		if n := w.next(); n != d {
+			t.Errorf("%s: looks again after %v, want %v", when, n, d)
+		}
+	}
+	w.step(t0, t0, 0, answered)
+	want("never any data", DefaultSilenceLimit)
+	w.step(at(time.Second), t0, 1, answered)
+	want("data 1s ago", time.Second)
+	w.step(at(2*time.Second-time.Millisecond), t0, 1, answered)
+	want("data nearly 2s ago", silenceTick)
+	if a := w.step(at(2*time.Second), t0, 1, answered); a != silenceRequest {
+		t.Fatalf("2s quiet: %v", a)
+	}
+	want("a Request is out", silenceTick)
+	query = true
+	w.step(at(2250*time.Millisecond), t0, 1, answered)
+	want("the relay lives and its source is quiet", DefaultSilenceLimit)
+	w.hold(at(3 * time.Second))
+	want("nobody reads", DefaultSilenceLimit)
+	w.disarm()
+	want("no subscription", DefaultSilenceLimit)
+	w.unsent()
+	want("the Request was refused", silenceTick)
+	if n := newSilenceWatch(-1, 0, 0).next(); n < time.Minute {
+		t.Errorf("turned off: looks again after %v", n)
+	}
+}
+
+// A dead link makes a tunnel silent and takes its Teardown with it. When the link is back
+// the relay must be told again, or it feeds the old tunnel beside the new one.
+func TestReconnectSendsALostTeardownAgain(t *testing.T) {
+	fr := newFakeRelay(t, withQueryIntervalCode(longQQIC), withGatewayAddress())
+	rm := newTestManager(t, fr)
+	quickWatch(rm)
+	rm.reportRetransmitDelay = func() time.Duration { return 200 * time.Millisecond } // after the Update, and well before waitTeardowns gives up
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	t.Cleanup(cancel)
+	if err := rm.Open(ctx); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	liveFlow(t, fr, rm)
+	_, old := fr.waitTeardowns(0)
+
+	disc := fr.discoveries.Load()
+	fr.dropTeardowns.Store(1)
+	fr.mute.Store(true)
+	waitFor(t, 8*time.Second, func() bool { return fr.discoveries.Load() > disc }, "the reconnect's Discovery")
+	fr.mute.Store(false)
+	// Once at the new handshake's Query, and once more in case that one is lost too.
+	got, now := fr.waitTeardowns(2)
+	for _, msg := range got {
+		if !bytes.Equal(msg, old) {
+			t.Errorf("Teardown %x, want the old tunnel's %x", msg, old)
+		}
+	}
+	if bytes.Equal(old, now) {
+		t.Errorf("the new tunnel has the old one's endpoint and nonce")
+	}
+}
+
+// An owed Teardown goes to the relay that had the tunnel, and not at all if it names the
+// endpoint that the new tunnel got.
+func TestSettleOwed(t *testing.T) {
+	fr, other := newFakeRelay(t, withGatewayAddress()), newFakeRelay(t)
+	rm := newTestManager(t, fr)
+	rm.reportRetransmitDelay = func() time.Duration { return 10 * time.Millisecond }
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	t.Cleanup(cancel)
+	if err := rm.Open(ctx); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	_, same := fr.waitTeardowns(0)
+	moved := slices.Clone(same)
+	moved[len(moved)-18]++ // another port
+	to, otherAddr := fr.Addr(), other.Addr()
+	rm.joinMu.Lock()
+	rm.owed = []owedTeardown{{same, &to}, {moved, &otherAddr}}
+	rm.joinMu.Unlock()
+	rm.settleOwed(same)
+	got, _ := other.waitTeardowns(2)
+	for _, msg := range got {
+		if !bytes.Equal(msg, moved) {
+			t.Errorf("Teardown %x, want %x", msg, moved)
+		}
+	}
+	if got, _ := fr.waitTeardowns(0); len(got) != 0 {
+		t.Errorf("%d Teardowns for the endpoint of the live tunnel, want none", len(got))
+	}
+	// The decoders accept a Query too short to name an endpoint.
+	rm.joinMu.Lock()
+	rm.owed = []owedTeardown{{moved, &otherAddr}}
+	rm.joinMu.Unlock()
+	rm.settleOwed(same[:12])
+	other.waitTeardowns(4)
 }
