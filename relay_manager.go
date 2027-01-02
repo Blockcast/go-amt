@@ -456,7 +456,8 @@ type RelayManager struct {
 	quietMoves atomic.Uint64
 	// silentDead counts the silence watch's reconnects, which data does not reset: a
 	// relay that bursts after each one is still dead. It ends at a move to another
-	// relay, at the last unsubscribe, or when silentDeadAt is over silentDeadWindow old.
+	// relay, at the last unsubscribe, or when silentDeadAt is over silentDeadWindow old;
+	// a sweep that finds no other relay leaves it, but an old count no longer counts.
 	silentDead   atomic.Uint64
 	silentDeadAt atomic.Time
 
@@ -1811,6 +1812,13 @@ func (rm *RelayManager) forgetStarved() {
 	rm.quietMoves.Store(0)
 }
 
+// silentDeadOut reports whether the silence reconnects held against the relay have
+// reached rediscoverAfter and are still inside silentDeadWindow.
+func (rm *RelayManager) silentDeadOut() bool {
+	at := rm.silentDeadAt.Load()
+	return rm.silentDead.Load() >= rediscoverAfter && !at.IsZero() && time.Since(at) <= silentDeadWindow
+}
+
 // forgetSilentDead drops the silence reconnects held against the relay.
 func (rm *RelayManager) forgetSilentDead() { rm.silentDead.Store(0) }
 
@@ -1926,7 +1934,7 @@ func (rm *RelayManager) reconnectWithBackoff() {
 		// A quiet source looks the same, so each such move doubles the wait for the next.
 		moves := rm.quietMoves.Load()
 		starvedOut := rm.starved.Load() >= rediscoverAfter<<min(moves, 4)
-		if starvedOut || rm.silentDead.Load() >= rediscoverAfter {
+		if starvedOut || rm.silentDeadOut() {
 			if starvedOut { // a silence move is not a quiet source's, so it backs nothing off
 				rm.quietMoves.Store(moves + 1)
 			}

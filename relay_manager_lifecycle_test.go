@@ -1679,6 +1679,7 @@ func TestSilenceReconnectsMoveToAnotherRelay(t *testing.T) {
 	rm := driadManager(t, make([]atomic.Bool, 2), relays...)
 	for range rediscoverAfter {
 		rm.silentDead.Add(1)
+		rm.silentDeadAt.Store(time.Now())
 		rm.forgetStarved() // the burst that re-arms the watch
 	}
 	if n := rm.silentDead.Load(); n != rediscoverAfter {
@@ -1698,11 +1699,28 @@ func TestSilenceReconnectsMoveToAnotherRelay(t *testing.T) {
 func TestSilenceReconnectWithNoOtherRelayKeepsItsCount(t *testing.T) {
 	rm := driadManager(t, make([]atomic.Bool, 1), newFakeRelay(t, withQueryIntervalCode(0x7f)))
 	rm.silentDead.Store(rediscoverAfter)
+	rm.silentDeadAt.Store(time.Now())
 	within(t, 5*time.Second, "the reconnect", inBackground(rm.reconnectWithBackoff))
 	if n := rm.silentDead.Load(); n != rediscoverAfter {
 		t.Errorf("silentDead = %d after no move, want %d", n, rediscoverAfter)
 	}
 	if m := rm.quietMoves.Load(); m != 0 {
 		t.Errorf("quietMoves = %d, want 0 for a silence trigger", m)
+	}
+}
+
+// TestStaleSilenceCountDoesNotTriggerASweep: a silence count older than
+// silentDeadWindow is forgiven by an ordinary reconnect, which stays on its relay.
+func TestStaleSilenceCountDoesNotTriggerASweep(t *testing.T) {
+	relays := []*fakeRelay{
+		newFakeRelay(t, withQueryIntervalCode(0x7f)),
+		newFakeRelay(t, withListenAddress(net.IPv4(127, 0, 0, 2)), withQueryIntervalCode(0x7f)),
+	}
+	rm := driadManager(t, make([]atomic.Bool, 2), relays...)
+	rm.silentDead.Store(rediscoverAfter)
+	rm.silentDeadAt.Store(time.Now().Add(-2 * silentDeadWindow))
+	within(t, 5*time.Second, "the reconnect", inBackground(rm.reconnectWithBackoff))
+	if got := rm.config.TransportConfig.RelayAddr.IP; !got.Equal(relays[0].loopback()) {
+		t.Fatalf("a stale silence count moved the gateway to %v, want to stay at %v", got, relays[0].loopback())
 	}
 }
