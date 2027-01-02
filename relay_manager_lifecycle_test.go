@@ -1692,3 +1692,17 @@ func TestSilenceReconnectsMoveToAnotherRelay(t *testing.T) {
 		t.Errorf("the new relay starts with %d silence reconnects against it", n)
 	}
 }
+
+// TestSilenceReconnectWithNoOtherRelayKeepsItsCount: a silence trigger that finds no
+// other relay ends nothing and backs nothing off.
+func TestSilenceReconnectWithNoOtherRelayKeepsItsCount(t *testing.T) {
+	rm := driadManager(t, make([]atomic.Bool, 1), newFakeRelay(t, withQueryIntervalCode(0x7f)))
+	rm.silentDead.Store(rediscoverAfter)
+	within(t, 5*time.Second, "the reconnect", inBackground(rm.reconnectWithBackoff))
+	if n := rm.silentDead.Load(); n != rediscoverAfter {
+		t.Errorf("silentDead = %d after no move, want %d", n, rediscoverAfter)
+	}
+	if m := rm.quietMoves.Load(); m != 0 {
+		t.Errorf("quietMoves = %d, want 0 for a silence trigger", m)
+	}
+}

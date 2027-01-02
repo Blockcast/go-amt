@@ -776,7 +776,9 @@ func (g *Gateway) silenceStep(w *silenceWatch) error {
 			g.rediscoverAt = time.Time{}
 		case time.Since(g.rediscoverAt) >= handshakeRetransmit:
 			g.rediscoverAt, g.rediscoverTries = time.Now(), g.rediscoverTries+1
-			return g.writeRequestAgain()
+			// The Discovery went to RelayAddr, not to the unicast relay that last answered.
+			_, err := g.conn.WriteTo(*g.outstanding.Load(), g.cm, g.RelayAddr)
+			return err
 		}
 	}
 	switch w.step(time.Now(), g.lastData.Load(), g.dataMsgs.Load(), answered) {

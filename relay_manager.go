@@ -1897,7 +1897,6 @@ func (rm *RelayManager) reconnectWithBackoff() {
 	// Only DRIAD can list others than failed.
 	attemptOthers := func(failed net.UDPAddr, silent bool) bool {
 		rm.starved.Store(0) // whichever relay comes of this starts afresh
-		rm.forgetSilentDead()
 		candidates, err := rm.relayCandidates()
 		if err != nil && rm.ctx.Err() == nil {
 			slog.Warn("amt: cannot look up other relays", "relay", failed.String(), "error", err)
@@ -1908,6 +1907,7 @@ func (rm *RelayManager) reconnectWithBackoff() {
 		}
 		for _, relay := range candidates {
 			if relay.String() != failed.String() && attempt(relay) {
+				rm.forgetSilentDead() // only a move ends the count
 				slog.Warn("amt: left the relay for another",
 					"relay", failed.String(), "new", relay.String())
 				return true
@@ -1924,8 +1924,12 @@ func (rm *RelayManager) reconnectWithBackoff() {
 		relay := rm.config.TransportConfig.RelayAddr // attemptOthers changes it
 		// A relay that handshakes and sends nothing passes attempt, so it comes last.
 		// A quiet source looks the same, so each such move doubles the wait for the next.
-		if moves := rm.quietMoves.Load(); rm.starved.Load() >= rediscoverAfter<<min(moves, 4) || rm.silentDead.Load() >= rediscoverAfter {
-			rm.quietMoves.Store(moves + 1)
+		moves := rm.quietMoves.Load()
+		starvedOut := rm.starved.Load() >= rediscoverAfter<<min(moves, 4)
+		if starvedOut || rm.silentDead.Load() >= rediscoverAfter {
+			if starvedOut { // a silence move is not a quiet source's, so it backs nothing off
+				rm.quietMoves.Store(moves + 1)
+			}
 			if attemptOthers(relay, true) {
 				return nil
 			}
