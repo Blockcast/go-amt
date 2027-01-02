@@ -43,6 +43,11 @@ type ManagedConn struct {
 	RcvBufBytes int
 	SndBufBytes int
 
+	// SilenceLimit and SilenceAnswer mirror MulticastConn. They are per relay: the
+	// first connection to a relay sets them.
+	SilenceLimit  time.Duration
+	SilenceAnswer time.Duration
+
 	// Mode selects native-vs-tunnel, and mirrors MulticastConn.Mode field for
 	// field. The zero value (AMTModeAuto) keeps the historical inference, where a
 	// configured RelayAddr makes the native join provisional. Set it explicitly
@@ -310,6 +315,7 @@ func (mc *ManagedConn) subscribeRelay(done chan struct{}, readBuffer chan *DataP
 	}
 	config.TransportConfig = transportCfg
 	config.RequestECN = mc.RequestECN
+	config.SilenceLimit, config.SilenceAnswer = mc.SilenceLimit, mc.SilenceAnswer
 
 	// For DRIAD, use source address as registry key since relay is unknown
 	registryKey := mc.RelayAddr

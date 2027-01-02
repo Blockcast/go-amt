@@ -1667,3 +1667,85 @@ func TestSilentRelaysAreTriedInTurn(t *testing.T) {
 	reconnect(16*rediscoverAfter-1, 0)
 	reconnect(16*rediscoverAfter, 1)
 }
+
+// TestSilenceReconnectsMoveToAnotherRelay: a relay that bursts after each silence
+// reconnect resets starved by its data, so the silence reconnects have a count of
+// their own, which data does not reset.
+func TestSilenceReconnectsMoveToAnotherRelay(t *testing.T) {
+	relays := []*fakeRelay{
+		newFakeRelay(t, withQueryIntervalCode(0x7f)),
+		newFakeRelay(t, withListenAddress(net.IPv4(127, 0, 0, 2)), withQueryIntervalCode(0x7f)),
+	}
+	rm := driadManager(t, make([]atomic.Bool, 2), relays...)
+	for range rediscoverAfter {
+		rm.silentDead.Add(1)
+		rm.silentDeadAt.Store(time.Now())
+		rm.forgetStarved() // the burst that re-arms the watch
+	}
+	rm.starved.Store(1)
+	if n := rm.silentDead.Load(); n != rediscoverAfter {
+		t.Fatalf("data reset the silence reconnects: %d", n)
+	}
+	within(t, 5*time.Second, "the reconnect", inBackground(rm.reconnectWithBackoff))
+	if got := rm.config.TransportConfig.RelayAddr.IP; !got.Equal(relays[1].loopback()) {
+		t.Fatalf("after %d silence reconnects at %v, want %v", rediscoverAfter, got, relays[1].loopback())
+	}
+	if n := rm.silentDead.Load(); n != 0 {
+		t.Errorf("the new relay starts with %d silence reconnects against it", n)
+	}
+	if n := rm.starved.Load(); n != 0 {
+		t.Errorf("the new relay starts with %d starved reconnects against it", n)
+	}
+}
+
+// TestSilenceReconnectWithNoOtherRelayKeepsItsCount: a silence trigger that finds no
+// other relay ends nothing and backs nothing off.
+func TestSilenceReconnectWithNoOtherRelayKeepsItsCount(t *testing.T) {
+	down := make([]atomic.Bool, 1)
+	rm := driadManager(t, down, newFakeRelay(t, withQueryIntervalCode(0x7f)))
+	rm.silentDead.Store(rediscoverAfter)
+	rm.silentDeadAt.Store(time.Now())
+	rm.starved.Store(1)
+	within(t, 5*time.Second, "the reconnect", inBackground(rm.reconnectWithBackoff))
+	if n := rm.silentDead.Load(); n != rediscoverAfter {
+		t.Errorf("silentDead = %d after no move, want %d", n, rediscoverAfter)
+	}
+	if n := rm.starved.Load(); n == 0 {
+		t.Error("the silence trigger ended the count of starved reconnects, which is not its own")
+	}
+	if m := rm.quietMoves.Load(); m != 0 {
+		t.Errorf("quietMoves = %d, want 0 for a silence trigger", m)
+	}
+
+	// A starved trigger that finds no other relay ends its own count: the next one needs as many again.
+	rm.silentDead.Store(0)
+	rm.starved.Store(rediscoverAfter)
+	within(t, 5*time.Second, "the starved reconnect", inBackground(rm.reconnectWithBackoff))
+	if n := rm.starved.Load(); n != 0 {
+		t.Errorf("starved = %d after its own trigger, want 0", n)
+	}
+
+	// So does a relay that does not answer at all.
+	rm.starved.Store(1)
+	down[0].Store(true)
+	done := inBackground(rm.reconnectWithBackoff)
+	waitFor(t, 5*time.Second, func() bool { return rm.starved.Load() == 0 }, "the end of the count, as the others were asked")
+	down[0].Store(false)
+	within(t, 5*time.Second, "the reconnect once the relay answers", done)
+}
+
+// TestStaleSilenceCountDoesNotTriggerASweep: a silence count older than
+// silentDeadWindow is forgiven by an ordinary reconnect, which stays on its relay.
+func TestStaleSilenceCountDoesNotTriggerASweep(t *testing.T) {
+	relays := []*fakeRelay{
+		newFakeRelay(t, withQueryIntervalCode(0x7f)),
+		newFakeRelay(t, withListenAddress(net.IPv4(127, 0, 0, 2)), withQueryIntervalCode(0x7f)),
+	}
+	rm := driadManager(t, make([]atomic.Bool, 2), relays...)
+	rm.silentDead.Store(rediscoverAfter)
+	rm.silentDeadAt.Store(time.Now().Add(-2 * silentDeadWindow))
+	within(t, 5*time.Second, "the reconnect", inBackground(rm.reconnectWithBackoff))
+	if got := rm.config.TransportConfig.RelayAddr.IP; !got.Equal(relays[0].loopback()) {
+		t.Fatalf("a stale silence count moved the gateway to %v, want to stay at %v", got, relays[0].loopback())
+	}
+}

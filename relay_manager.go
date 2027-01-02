@@ -333,6 +333,16 @@ type RelayManagerConfig struct {
 	// KeepaliveInterval is the interval for sending keepalive requests
 	KeepaliveInterval time.Duration
 
+	// SilenceLimit and SilenceAnswer time the check on a live flow that goes quiet:
+	// after SilenceLimit without data a Request is sent, and again after 1s; a relay
+	// that has not answered SilenceAnswer after the first one is taken for dead and the
+	// manager reconnects, which begins with a Discovery. Zero takes the defaults (2s and
+	// 3s), a negative SilenceLimit turns the check off. A flow that never had data is not
+	// checked, nor one while nobody reads from the relay's socket. The keepalive interval,
+	// which the relay's Query replaces, does not matter.
+	SilenceLimit  time.Duration
+	SilenceAnswer time.Duration
+
 	// RequestECN sets the AMT E flag on Requests (RFC 9601 section 6.1.4), so a
 	// relay that understands it carries ECN through the tunnel. Off by default:
 	// a caller that sets nothing gets the Requests it always sent (BLO-58854, E8).
@@ -436,12 +446,22 @@ type RelayManager struct {
 	intervalTime    time.Duration
 	lastAnyMessage  atomic.Time
 	lastDataMessage atomic.Time
-	reconnectCount  atomic.Uint64
+	// dataMsgs counts Multicast Data messages, for the silence watch: lastDataMessage
+	// is also set when a tunnel comes up.
+	dataMsgs       atomic.Uint64
+	reads          readGauge // readLoop's, which a callback can hold up
+	reconnectCount atomic.Uint64
 	// starved counts the reconnects for want of data since data last came or the
-	// other relays were asked, quietMoves how often they were asked for that
-	// since data last came; see forgetStarved.
+	// other relays were asked, unless the silence watch was why; quietMoves how
+	// often they were asked for that since data last came; see forgetStarved.
 	starved    atomic.Uint64
 	quietMoves atomic.Uint64
+	// silentDead counts the silence watch's reconnects, which data does not reset: a
+	// relay that bursts after each one is still dead. It ends at a move to another
+	// relay, at the last unsubscribe, or when silentDeadAt is over silentDeadWindow old;
+	// a sweep that finds no other relay leaves it, but an old count no longer counts.
+	silentDead   atomic.Uint64
+	silentDeadAt atomic.Time
 
 	// relayAddrs is where the relay may answer from: the address the Discovery
 	// went to and the one its Advertisement named; see fromRelay. Only
@@ -935,6 +955,7 @@ func (rm *RelayManager) UnsubscribeHolder(key SubscriptionKey, id uint64) error 
 	sub.closeData()
 	if rm.subscriptions.Size() == 0 && rm.pendingJoins.Size() == 0 {
 		rm.forgetStarved()
+		rm.forgetSilentDead()
 	}
 
 	// A relay keeps the previous membership until it receives a leave report.
@@ -1502,7 +1523,9 @@ func (rm *RelayManager) readLoop(ctx context.Context, generation uint64) {
 		}
 
 		rm.receiveMu.Lock()
+		rm.reads.enter()
 		n, from, err := rm.transport.Receive(buffer)
+		rm.reads.leave()
 		rm.receiveMu.Unlock()
 		if err != nil {
 			if ctx.Err() != nil || rm.ctx.Err() != nil {
@@ -1525,6 +1548,7 @@ func (rm *RelayManager) readLoop(ctx context.Context, generation uint64) {
 		switch msgType {
 		case m.MulticastDataType:
 			rm.lastDataMessage.Store(time.Now())
+			rm.dataMsgs.Add(1)
 			rm.forgetStarved()
 			rm.routeDataToSubscription(buffer[:n])
 
@@ -1686,6 +1710,9 @@ func (rm *RelayManager) keepaliveLoop(ctx context.Context, generation, droppedBe
 	defer ticker.Stop()
 	resend := time.NewTimer(handshakeRetransmit)
 	defer resend.Stop()
+	watch := newSilenceWatch(rm.config.SilenceLimit, rm.config.SilenceAnswer, rm.dataMsgs.Load())
+	silence := time.NewTicker(silenceTick)
+	defer silence.Stop()
 
 	for {
 		if !rm.generationActive(generation) {
@@ -1694,6 +1721,11 @@ func (rm *RelayManager) keepaliveLoop(ctx context.Context, generation, droppedBe
 		select {
 		case <-ctx.Done():
 			return
+		case <-silence.C:
+			if rm.State() == RelayStateActive && rm.silenceStep(watch) {
+				go rm.reconnectWithBackoff()
+				return
+			}
 		case <-resend.C:
 			resend.Reset(rm.resendRequest())
 		case <-ticker.C:
@@ -1726,6 +1758,49 @@ func (rm *RelayManager) keepaliveLoop(ctx context.Context, generation, droppedBe
 	}
 }
 
+// silenceStep acts on the silence watch and reports whether the relay is dead.
+func (rm *RelayManager) silenceStep(w *silenceWatch) bool {
+	now := time.Now()
+	switch {
+	case rm.subscriptions.Size() == 0 && rm.pendingJoins.Size() == 0:
+		w.disarm() // nobody wants data
+		return false
+	case rm.reads.away(now): // a callback holds readLoop up, which takes the relay's answers
+		w.hold(now)
+		return false
+	}
+	answered := func(probeAt time.Time) bool { return rm.lastAnyMessage.Load().After(probeAt) }
+	switch w.step(now, rm.lastDataMessage.Load(), rm.dataMsgs.Load(), answered) {
+	case silenceRequest:
+		if _, err := rm.sendKeepalive(); err != nil {
+			w.unsent() // a probe never sent must not count as unanswered
+		}
+	case silenceResend:
+		rm.joinMu.Lock()
+		// The guards resendRequest uses: a held or unsent Request is not to be repeated.
+		if rm.request != nil && rm.requestOut && rm.tunnelUp && rm.heldRequest == nil {
+			_ = rm.transport.Send(rm.request)
+			rm.resent = true
+			rm.resendAt = time.Now().Add(handshakeRetransmit)
+		}
+		rm.joinMu.Unlock()
+	case silenceReconnect:
+		slog.Warn("amt: live flow silent and relay not answering, reconnecting",
+			"relay", rm.config.TransportConfig.RelayAddr.String())
+		if at := rm.silentDeadAt.Load(); !at.IsZero() && time.Since(at) > silentDeadWindow {
+			rm.silentDead.Store(0)
+		}
+		rm.silentDead.Add(1)
+		rm.silentDeadAt.Store(time.Now())
+		// The relay has had its chance: the reconnect need not wait for a Query.
+		rm.joinMu.Lock()
+		rm.requestOut = false
+		rm.joinMu.Unlock()
+		return true
+	}
+	return false
+}
+
 // sendKeepalive sends a new Request. It holds queryMu: the Rust library refuses a
 // Request between a Query and its Update, and one that passes answerQuery's on the
 // way out would leave a relay that takes only the last nonce with the older one.
@@ -1744,11 +1819,25 @@ func (rm *RelayManager) sendKeepalive() ([]byte, error) {
 // a relay is given before the others are asked first.
 const rediscoverAfter = 3
 
+// silentDeadWindow is how long after its last silence reconnect a relay is forgiven
+// the ones before it.
+const silentDeadWindow = 10 * time.Minute
+
 // forgetStarved drops what was held against the relay for want of data.
 func (rm *RelayManager) forgetStarved() {
 	rm.starved.Store(0)
 	rm.quietMoves.Store(0)
 }
+
+// silentDeadOut reports whether the silence reconnects held against the relay have
+// reached rediscoverAfter and are still inside silentDeadWindow.
+func (rm *RelayManager) silentDeadOut() bool {
+	at := rm.silentDeadAt.Load()
+	return rm.silentDead.Load() >= rediscoverAfter && !at.IsZero() && time.Since(at) <= silentDeadWindow
+}
+
+// forgetSilentDead drops the silence reconnects held against the relay.
+func (rm *RelayManager) forgetSilentDead() { rm.silentDead.Store(0) }
 
 // reconnectWithBackoff attempts to reconnect with exponential backoff
 func (rm *RelayManager) reconnectWithBackoff() {
@@ -1832,7 +1921,9 @@ func (rm *RelayManager) reconnectWithBackoff() {
 
 	// Only DRIAD can list others than failed.
 	attemptOthers := func(failed net.UDPAddr, silent bool) bool {
-		rm.starved.Store(0) // whichever relay comes of this starts afresh
+		if !silent {
+			rm.starved.Store(0) // the others are asked because this relay does not answer at all
+		}
 		candidates, err := rm.relayCandidates()
 		if err != nil && rm.ctx.Err() == nil {
 			slog.Warn("amt: cannot look up other relays", "relay", failed.String(), "error", err)
@@ -1843,6 +1934,8 @@ func (rm *RelayManager) reconnectWithBackoff() {
 		}
 		for _, relay := range candidates {
 			if relay.String() != failed.String() && attempt(relay) {
+				rm.starved.Store(0)
+				rm.forgetSilentDead() // only a move ends the count, and starts the starved one afresh
 				slog.Warn("amt: left the relay for another",
 					"relay", failed.String(), "new", relay.String())
 				return true
@@ -1859,8 +1952,13 @@ func (rm *RelayManager) reconnectWithBackoff() {
 		relay := rm.config.TransportConfig.RelayAddr // attemptOthers changes it
 		// A relay that handshakes and sends nothing passes attempt, so it comes last.
 		// A quiet source looks the same, so each such move doubles the wait for the next.
-		if moves := rm.quietMoves.Load(); rm.starved.Load() >= rediscoverAfter<<min(moves, 4) {
-			rm.quietMoves.Store(moves + 1)
+		moves := rm.quietMoves.Load()
+		starvedOut := rm.starved.Load() >= rediscoverAfter<<min(moves, 4)
+		if starvedOut || rm.silentDeadOut() {
+			if starvedOut { // a silence move is not a quiet source's, so it backs nothing off
+				rm.quietMoves.Store(moves + 1)
+				rm.starved.Store(0) // a starved relay that finds no other is asked again only after more starving
+			}
 			if attemptOthers(relay, true) {
 				return nil
 			}
@@ -1973,6 +2071,12 @@ func GetOrCreateRelayManager(relayAddr net.UDPAddr, config *RelayManagerConfig) 
 		}
 		state := rm.State()
 		if state == RelayStateActive {
+			haveL, haveA := silenceTimes(rm.config.SilenceLimit, rm.config.SilenceAnswer)
+			wantL, wantA := silenceTimes(cfg.SilenceLimit, cfg.SilenceAnswer)
+			if haveL != wantL || haveA != wantA {
+				slog.Warn("amt: this relay's tunnel keeps the silence times of its first connection", "relay", key,
+					"limit", rm.config.SilenceLimit, "answer", rm.config.SilenceAnswer)
+			}
 			return rm, nil
 		}
 		if state == RelayStateClosed || state == RelayStateError {

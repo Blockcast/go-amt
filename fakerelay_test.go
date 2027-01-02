@@ -61,6 +61,8 @@ type fakeRelay struct {
 	dropDiscoveries atomic.Int64
 	dropRequests    atomic.Int64
 	dropQueries     atomic.Int64
+	// mute makes the relay ignore every Discovery and Request, as a dead one does.
+	mute atomic.Bool
 	// advertDelays and queryDelay hold Relay Advertisements and Membership
 	// Queries back, standing in for a slow answer rather than a lost one: the
 	// n-th Advertisement waits advertDelays[n-1], or the last entry once they
@@ -361,7 +363,7 @@ func (fr *fakeRelay) serve() {
 				fr.discoveryNonces = append(fr.discoveryNonces, binary.BigEndian.Uint32(msg[4:8]))
 				fr.mu.Unlock()
 			}
-			if fr.dropDiscoveries.Add(-1) >= 0 {
+			if fr.dropDiscoveries.Add(-1) >= 0 || fr.mute.Load() {
 				continue
 			}
 			if fr.beforeAnswer != nil {
@@ -373,7 +375,7 @@ func (fr *fakeRelay) serve() {
 			fr.mu.Lock()
 			fr.requestTimes = append(fr.requestTimes, time.Now())
 			fr.mu.Unlock()
-			if fr.dropRequests.Add(-1) >= 0 {
+			if fr.dropRequests.Add(-1) >= 0 || fr.mute.Load() {
 				continue
 			}
 			fr.lastNonce = msg[4:8]

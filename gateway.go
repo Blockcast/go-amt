@@ -49,9 +49,16 @@ type Gateway struct {
 	// selects DefaultOpenTimeout. Without a bound, a relay that never answers
 	// blocks Open forever — the caller has no way to recover, because the
 	// blocking read is internal to it.
-	Timeout  time.Duration
-	lastData atomic.Time
-	loopErr  atomic.Error
+	Timeout time.Duration
+	// SilenceLimit and SilenceAnswer time the check on a live flow that goes quiet;
+	// see RelayManagerConfig. Zero takes the defaults (2s and 3s), a negative
+	// SilenceLimit turns the check off.
+	SilenceLimit  time.Duration
+	SilenceAnswer time.Duration
+	lastData      atomic.Time
+	dataMsgs      atomic.Uint64 // data messages, for the silence watch
+	reads         readGauge     // the caller's reads, for the silence watch
+	loopErr       atomic.Error
 
 	// Internal fields
 	handle C.amt_gateway_handle_t
@@ -88,6 +95,11 @@ type Gateway struct {
 	// by handleMu once Open has returned.
 	nonces     nonceWatch
 	requestOut bool
+	queryAt    time.Time // when the last Query came, for the silence watch
+	// rediscoverAt and rediscoverTries (guarded by handleMu) date the Discovery a silence
+	// reconnect sent and count its resends, so a lost one is not left to the keepalive.
+	rediscoverAt    time.Time
+	rediscoverTries int
 	// relayDest is the unicast relay address taken from the Relay
 	// Advertisement, nil until one names another address than RelayAddr. See dest.
 	//
@@ -229,6 +241,7 @@ func (g *Gateway) sendDiscovery() error {
 	defer C.amt_buffer_free(outMsg)
 
 	data := C.GoBytes(unsafe.Pointer(outMsg.data), C.int(outMsg.len))
+	g.requestOut = false
 	g.outstanding.Store(&data)
 	_, err := g.conn.WriteTo(data, g.cm, g.RelayAddr)
 	return err
@@ -654,6 +667,7 @@ func (g *Gateway) startKeepalive(relay string) {
 	// droppedBefore is the drop count at the last wake-up that found new data,
 	// and dataBefore when that data came.
 	droppedBefore, dataBefore := g.drops.count.Load(), g.lastData.Load()
+	watch := newSilenceWatch(g.SilenceLimit, g.SilenceAnswer, g.dataMsgs.Load())
 
 	// `loopErr` is deliberately local: Open's named return is written by the
 	// read loop that called this, so assigning to it from here is a data race.
@@ -666,6 +680,9 @@ func (g *Gateway) startKeepalive(relay string) {
 		// logging filtered out precisely when it is needed.
 		// named is whether the warning of this stall has named a dropped sender.
 		var stalled, named bool
+		var warnedAt time.Time // of a Request of the silence watch that failed, which one can do every SilenceLimit
+		tick := time.NewTicker(silenceTick)
+		defer tick.Stop()
 		for {
 			// SLEEP FIRST. This loop used to run its body immediately on
 			// start. At that instant the Rust gateway was in Discovering (set
@@ -685,10 +702,26 @@ func (g *Gateway) startKeepalive(relay string) {
 			//
 			// The sleep is interruptible: stopKeepalive waits for this goroutine
 			// to return, and a relay-advertised interval can be minutes long.
-			select {
-			case <-time.After(g.intervalTime.Load()):
-			case <-stop:
-				return
+			timer := time.NewTimer(g.intervalTime.Load())
+		wait:
+			for {
+				select {
+				case <-timer.C:
+					break wait
+				case <-tick.C:
+					if g.leave.Load() {
+						continue
+					}
+					// Not into loopErr: the next try comes within seconds, and a reader may take
+					// an error for the end of the tunnel. What lasts, the keepalive reports.
+					if err := g.silenceStep(watch); err != nil && time.Since(warnedAt) > time.Minute {
+						warnedAt = time.Now()
+						slog.Warn("amt: keepalive send failed", "relay", relay, "error", err)
+					}
+				case <-stop:
+					timer.Stop()
+					return
+				}
 			}
 			if g.leave.Load() {
 				return
@@ -733,6 +766,61 @@ func (g *Gateway) startKeepalive(relay string) {
 	}()
 }
 
+// silenceStep acts on the silence watch: a Request, the same Request again, or, when
+// the relay has not answered, a reset and a new Discovery.
+func (g *Gateway) silenceStep(w *silenceWatch) error {
+	g.handleMu.Lock()
+	defer g.handleMu.Unlock()
+	now := time.Now()
+	if g.reads.away(now) { // the caller's reads take the relay's answers, so silence says nothing
+		w.hold(now)
+		return nil
+	}
+	// Answered means a Query came after the probe; requestOut says nothing of a probe
+	// that was never sent (Discovering, or a Request the library refused).
+	answered := func(probeAt time.Time) bool { return g.queryAt.After(probeAt) }
+	if !g.rediscoverAt.IsZero() {
+		switch {
+		case C.amt_gateway_state(g.handle) != C.AMT_STATE_DISCOVERING || g.outstanding.Load() == nil || g.rediscoverTries >= maxRediscoverResends:
+			g.rediscoverAt = time.Time{}
+		case time.Since(g.rediscoverAt) >= handshakeRetransmit:
+			g.rediscoverAt, g.rediscoverTries = time.Now(), g.rediscoverTries+1
+			// The Discovery went to RelayAddr, not to the unicast relay that last answered.
+			_, err := g.conn.WriteTo(*g.outstanding.Load(), g.cm, g.RelayAddr)
+			return err
+		}
+	}
+	switch w.step(now, g.lastData.Load(), g.dataMsgs.Load(), answered) {
+	case silenceRequest:
+		// From Querying the library refuses the Request. That is no send error, and no
+		// probe went out, so the give-up clock must not run: the next step tries again.
+		if C.amt_gateway_state(g.handle) == C.AMT_STATE_QUERYING {
+			w.unsent()
+			return nil
+		}
+		err := g.refreshMembershipLocked()
+		if err != nil {
+			w.hold(now) // no probe went out here either; the next try comes after another SilenceLimit
+		}
+		return err
+	case silenceResend:
+		if C.amt_gateway_state(g.handle) == C.AMT_STATE_REQUESTING && g.outstanding.Load() != nil {
+			return g.writeRequestAgain()
+		}
+	case silenceReconnect:
+		slog.Warn("amt: live flow silent and relay not answering, re-sending discovery", "relay", relayAddrString(g.RelayAddr))
+		g.saveGoodbye()
+		C.amt_gateway_reset(g.handle)
+		g.rediscoverAt, g.rediscoverTries = time.Now(), 0
+		return g.sendDiscovery()
+	}
+	return nil
+}
+
+// maxRediscoverResends bounds the resends of a silence reconnect's Discovery; after
+// that the keepalive's idle path takes over.
+const maxRediscoverResends = 5
+
 // refreshMembership re-sends the tunnel's Request from Active: RFC 7450
 // section 4.2.1.2's periodic Request/Query cycle (step 12), which is also how
 // the gateway picks up a fresh response MAC. It takes handleMu, so it waits for
@@ -741,6 +829,11 @@ func (g *Gateway) startKeepalive(relay string) {
 func (g *Gateway) refreshMembership() error {
 	g.handleMu.Lock()
 	defer g.handleMu.Unlock()
+	return g.refreshMembershipLocked()
+}
+
+// refreshMembershipLocked is refreshMembership for a caller that holds handleMu.
+func (g *Gateway) refreshMembershipLocked() error {
 	// A rediscovery lost a datagram while old data still arrives: the library
 	// refuses a new Request here, so resend what is outstanding, with its nonce.
 	switch C.amt_gateway_state(g.handle) {
@@ -870,6 +963,7 @@ func (g *Gateway) handleMembershipQuery(data []byte) error {
 	}
 	defer C.amt_buffer_free(outQueryData)
 	g.requestOut = false
+	g.queryAt = time.Now()
 	if betweenQueryAndUpdate != nil {
 		betweenQueryAndUpdate(g)
 	}

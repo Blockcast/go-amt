@@ -56,6 +56,14 @@ type MulticastConn struct {
 	// SndBufBytes is the send-side counterpart of RcvBufBytes.
 	SndBufBytes int
 
+	// SilenceLimit and SilenceAnswer time the probe of a live flow that goes quiet;
+	// see Gateway. Zero uses the 2s/3s defaults, a negative SilenceLimit turns it off
+	// (a source that pauses for longer than 2s would otherwise get a Request).
+	// A relay that several connections share keeps the values of the first one, and a
+	// later connection that asks for others gets a warning in the log.
+	SilenceLimit  time.Duration
+	SilenceAnswer time.Duration
+
 	// Mode selects native-vs-tunnel. The zero value (AMTModeAuto) keeps the
 	// historical inference, where a configured RelayAddr makes the native join
 	// provisional. Set it explicitly to stop a relay address that was inherited
@@ -457,6 +465,9 @@ func (mc *MulticastConn) openTunnel() (err error) {
 		RcvBufBytes: mc.RcvBufBytes,
 		SndBufBytes: mc.SndBufBytes,
 		Timeout:     gatewayOpenTimeout(relayHandshakeTimeout),
+
+		SilenceLimit:  mc.SilenceLimit,
+		SilenceAnswer: mc.SilenceAnswer,
 	}
 	if mc.SrcAddr.IsValid() && !mc.SrcAddr.IsUnspecified() {
 		gw.SourceAddr = mc.SrcAddr.AsSlice()
@@ -618,7 +629,9 @@ func (mc *MulticastConn) ReadBatch(ms []ipv4.Message, flags int) (int, error) {
 	if err := gw.loopErr.Swap(nil); err != nil {
 		return 0, err
 	}
+	gw.reads.enter()
 	N, err := gw.conn.ReadBatch(ms, flags)
+	gw.reads.leave()
 	if err != nil {
 		return 0, fmt.Errorf("error reading from connection: %w", err)
 	}
@@ -688,6 +701,7 @@ func (mc *MulticastConn) processAMTBatch(gw *Gateway, ms []ipv4.Message, N int) 
 				continue
 			}
 			gw.lastData.Store(time.Now())
+			gw.dataMsgs.Add(1)
 			p := gopacket.NewPacket(cur.Buffers[0][m.DataMsgHdrLen:n], layers.LayerTypeIPv4, gopacket.NoCopy)
 			ipHdr := p.NetworkLayer().(*layers.IPv4)
 			udpHdr, ok := p.TransportLayer().(*layers.UDP)
@@ -778,7 +792,9 @@ func (mc *MulticastConn) ReadFromWithControlMessage(buf []byte) (n int, cm *ipv4
 		return 0, nil, nil, err
 	}
 	for {
+		gw.reads.enter()
 		n, cm, src, err = gw.conn.ReadFrom(buf)
+		gw.reads.leave()
 		if err != nil || len(buf) == 0 {
 			return
 		}
@@ -813,6 +829,7 @@ func (mc *MulticastConn) ReadFromWithControlMessage(buf []byte) (n int, cm *ipv4
 				break
 			}
 			mc.amtGw.lastData.Store(time.Now())
+			mc.amtGw.dataMsgs.Add(1)
 			p := gopacket.NewPacket(data[m.DataMsgHdrLen:], layers.LayerTypeIPv4, gopacket.NoCopy)
 			ipHdr := p.NetworkLayer().(*layers.IPv4)
 			udpHdr, ok := p.TransportLayer().(*layers.UDP)
