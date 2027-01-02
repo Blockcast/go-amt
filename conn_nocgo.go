@@ -31,6 +31,9 @@ type MulticastConn struct {
 	Timestamp             bool
 	RcvBufBytes           int
 	SndBufBytes           int
+	// SilenceLimit and SilenceAnswer mirror the cgo build (see Gateway).
+	SilenceLimit  time.Duration
+	SilenceAnswer time.Duration
 	// Mode mirrors the cgo build's field so callers can set it under any build
 	// configuration without tag-specific code.
 	Mode AMTMode
