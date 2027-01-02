@@ -3,6 +3,8 @@ package amt
 import (
 	"math/rand/v2"
 	"time"
+
+	"go.uber.org/atomic"
 )
 
 // A live flow that falls silent is probed within seconds instead of waiting for the
@@ -19,7 +21,28 @@ const (
 	// silenceJitter spreads the give-up, so gateways that lose one relay do not send
 	// their Discoveries in the same instant. It only shortens the wait.
 	silenceJitter = time.Second
+	// readerAway is how long nobody has to have read from the relay's socket before silence
+	// no longer counts against the relay: its data and its Query then lie there unread.
+	// A give-up comes later than this after the last data, whatever the limits are.
+	readerAway = time.Second
 )
+
+// readGauge tells whether somebody reads from a relay's socket.
+type readGauge struct {
+	waiting atomic.Int32 // reads that are at the socket now
+	left    atomic.Time  // when the last one came back from it
+}
+
+func (r *readGauge) enter() { r.waiting.Add(1) }
+
+func (r *readGauge) leave() {
+	r.left.Store(time.Now())
+	r.waiting.Add(-1)
+}
+
+func (r *readGauge) away(now time.Time) bool {
+	return r.waiting.Load() == 0 && now.Sub(r.left.Load()) > readerAway
+}
 
 type silenceAction int
 
@@ -38,6 +61,7 @@ type silenceWatch struct {
 
 	count   uint64    // data messages seen when last looked
 	armed   bool      // data has come since the watch began or the last reconnect
+	heldAt  time.Time // silence before this does not count; see hold
 	probeAt time.Time // zero until a Request is sent for this silence
 	resent  bool
 	giveUp  time.Duration
@@ -60,6 +84,14 @@ func newSilenceWatch(limit, answer time.Duration, count uint64) *silenceWatch {
 // and the give-up clock starts only once a probe is out.
 func (s *silenceWatch) unsent() { s.probeAt = time.Time{} }
 
+// hold starts the silence anew at now, without a Request for it.
+func (s *silenceWatch) hold(now time.Time) {
+	s.heldAt, s.probeAt, s.resent = now, time.Time{}, false
+}
+
+// disarm ends the watch until data comes again.
+func (s *silenceWatch) disarm() { s.armed, s.probeAt, s.resent = false, time.Time{}, false }
+
 // step is called every silenceTick with the number of data messages so far, when the
 // last one came, and answered, which tells whether the relay has spoken since probeAt.
 func (s *silenceWatch) step(now, lastData time.Time, count uint64, answered func(probeAt time.Time) bool) silenceAction {
@@ -74,7 +106,7 @@ func (s *silenceWatch) step(now, lastData time.Time, count uint64, answered func
 		return silenceNone
 	}
 	if s.probeAt.IsZero() {
-		if now.Sub(lastData) < s.limit {
+		if now.Sub(lastData) < s.limit || now.Sub(s.heldAt) < s.limit {
 			return silenceNone
 		}
 		s.probeAt = now
@@ -87,7 +119,7 @@ func (s *silenceWatch) step(now, lastData time.Time, count uint64, answered func
 	}
 	waited := now.Sub(s.probeAt)
 	if waited >= s.giveUp {
-		s.armed, s.probeAt, s.resent = false, time.Time{}, false
+		s.disarm()
 		return silenceReconnect
 	}
 	if !s.resent && waited >= time.Second {

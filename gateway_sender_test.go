@@ -14,7 +14,7 @@ import (
 )
 
 // tunnelMulticastConn is a MulticastConn to fragGroup through the relay fr.
-func tunnelMulticastConn(t *testing.T, fr *fakeRelay) *MulticastConn {
+func tunnelMulticastConn(t *testing.T, fr *fakeRelay, opts ...func(*MulticastConn)) *MulticastConn {
 	t.Helper()
 	mc := &MulticastConn{
 		SrcAddr:               fragSource,
@@ -24,6 +24,9 @@ func tunnelMulticastConn(t *testing.T, fr *fakeRelay) *MulticastConn {
 		IFace:                 &net.Interface{Name: "gonotexist0", MTU: 1500},
 		Mode:                  AMTModeTunnel,
 		RelayHandshakeTimeout: 5 * time.Second,
+	}
+	for _, opt := range opts {
+		opt(mc)
 	}
 	if err := mc.Open(); err != nil {
 		t.Fatalf("Open: %v", err)

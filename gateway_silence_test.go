@@ -6,6 +6,8 @@ import (
 	"net"
 	"testing"
 	"time"
+
+	"golang.org/x/net/ipv4"
 )
 
 // A Gateway whose live flow falls silent asks its relay, and sends a new Discovery
@@ -28,7 +30,8 @@ func TestGatewaySilentLiveFlowRediscovers(t *testing.T) {
 		t.Fatalf("interval %v, want a long Query interval", gw.intervalTime.Load())
 	}
 
-	// What conn.go's read loop records for a data message.
+	// What conn.go's read loop records: a read that waits, and a data message before it.
+	gw.reads.enter()
 	gw.lastData.Store(time.Now())
 	gw.dataMsgs.Add(1)
 
@@ -81,6 +84,7 @@ func TestGatewaySilenceRediscoveryResendIsCapped(t *testing.T) {
 	fr := newFakeRelay(t, withQueryIntervalCode(longQQIC))
 	mc := tunnelMulticastConn(t, fr)
 	t.Cleanup(func() { _ = mc.Close() })
+	mc.amtGw.reads.enter() // a read waits
 	mc.amtGw.lastData.Store(time.Now())
 	mc.amtGw.dataMsgs.Add(1)
 
@@ -111,6 +115,7 @@ func TestGatewaySilenceRediscoveryResendGoesToDiscoveryAddress(t *testing.T) {
 		t.Fatalf("Open: %v", err)
 	}
 	defer gw.abortOpen()
+	gw.reads.enter() // a read waits
 	gw.lastData.Store(time.Now())
 	gw.dataMsgs.Add(1)
 
@@ -143,6 +148,7 @@ func TestGatewaySilentWhileQuerying(t *testing.T) {
 	betweenQueryAndUpdate = func(g *Gateway) { // the caller holds handleMu, which the step takes
 		g.handleMu.Unlock()
 		defer g.handleMu.Lock()
+		g.reads.enter()
 		stepped, err = true, g.silenceStep(w)
 	}
 	t.Cleanup(func() { betweenQueryAndUpdate = nil })
@@ -158,5 +164,91 @@ func TestGatewaySilentWhileQuerying(t *testing.T) {
 	}
 	if !w.probeAt.IsZero() {
 		t.Error("the give-up clock runs, but no Request went out")
+	}
+}
+
+// A caller that stops reading leaves the relay's data and its Query in the socket. That is
+// not the relay's silence: the gateway keeps its relay. Once the caller reads again, a relay
+// that really is dead is left.
+func TestGatewayKeepsItsRelayWhileNobodyReads(t *testing.T) {
+	for name, read := range map[string]func(*MulticastConn, []byte) (int, error){
+		"ReadFrom": func(mc *MulticastConn, buf []byte) (int, error) {
+			n, _, err := mc.ReadFrom(buf)
+			return n, err
+		},
+		"ReadBatch": func(mc *MulticastConn, buf []byte) (int, error) {
+			ms := []ipv4.Message{{Buffers: [][]byte{buf}}}
+			n, err := mc.ReadBatch(ms, 0)
+			if n == 0 {
+				return 0, err
+			}
+			return copy(buf, ms[0].Buffers[0][:ms[0].N]), err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			fr := newFakeRelay(t, withQueryIntervalCode(longQQIC))
+			mc := tunnelMulticastConn(t, fr, func(mc *MulticastConn) {
+				mc.SilenceLimit, mc.SilenceAnswer = 300*time.Millisecond, 300*time.Millisecond // gives up after about 1.6s
+			})
+			t.Cleanup(func() { _ = mc.Close() })
+			fr.SendData(fragSource, fragGroup, fragPort, fragPort, []byte("data"))
+			buf := make([]byte, 1500)
+			n, err := read(mc, buf)
+			for n == 0 && err == nil { // a control message
+				n, err = read(mc, buf)
+			}
+			if err != nil || string(buf[:n]) != "data" {
+				t.Fatalf("read %q, %v", buf[:n], err)
+			}
+
+			disc := fr.discoveries.Load()
+			time.Sleep(4 * time.Second)
+			if n := fr.discoveries.Load() - disc; n != 0 {
+				t.Fatalf("%d Discoveries while nobody read, want none: the relay answers", n)
+			}
+
+			fr.mute.Store(true)
+			go func() {
+				for {
+					if _, err := read(mc, buf); err != nil {
+						return
+					}
+				}
+			}()
+			waitFor(t, 4*time.Second, func() bool { return fr.discoveries.Load() > disc }, "a Discovery, now that somebody reads and the relay is dead")
+		})
+	}
+}
+
+// A Request that cannot be sent starts no give-up clock.
+func TestGatewaySilenceRequestThatFails(t *testing.T) {
+	fr := newFakeRelay(t, withQueryIntervalCode(longQQIC))
+	addr := fr.Addr()
+	gw := &Gateway{
+		RelayAddr:    &addr,
+		GroupAddr:    net.ParseIP("232.0.0.1"),
+		SourceAddr:   net.ParseIP("192.0.2.1"),
+		MTU:          1500,
+		Timeout:      5 * time.Second,
+		SilenceLimit: -1, // the gateway's own watch stays out of it
+	}
+	if err := gw.Open(); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer gw.abortOpen()
+	gw.reads.enter()
+	w := newSilenceWatch(0, 0, 0)
+	w.armed = true // as after data, which came long ago
+	gw.lastData.Store(time.Now().Add(-time.Minute))
+	_ = gw.conn.Close()
+	if err := gw.silenceStep(w); err == nil {
+		t.Fatal("silenceStep on a closed socket: no error")
+	}
+	if !w.probeAt.IsZero() {
+		t.Error("the give-up clock runs, but no Request went out")
+	}
+	if err := gw.silenceStep(w); err != nil {
+		t.Errorf("tried again at once: %v", err)
 	}
 }

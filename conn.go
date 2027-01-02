@@ -59,7 +59,8 @@ type MulticastConn struct {
 	// SilenceLimit and SilenceAnswer time the probe of a live flow that goes quiet;
 	// see Gateway. Zero uses the 2s/3s defaults, a negative SilenceLimit turns it off
 	// (a source that pauses for longer than 2s would otherwise get a Request).
-	// The values are per relay: the first connection to a relay sets them.
+	// A relay that several connections share keeps the values of the first one, and a
+	// later connection that asks for others gets a warning in the log.
 	SilenceLimit  time.Duration
 	SilenceAnswer time.Duration
 
@@ -628,7 +629,9 @@ func (mc *MulticastConn) ReadBatch(ms []ipv4.Message, flags int) (int, error) {
 	if err := gw.loopErr.Swap(nil); err != nil {
 		return 0, err
 	}
+	gw.reads.enter()
 	N, err := gw.conn.ReadBatch(ms, flags)
+	gw.reads.leave()
 	if err != nil {
 		return 0, fmt.Errorf("error reading from connection: %w", err)
 	}
@@ -789,7 +792,9 @@ func (mc *MulticastConn) ReadFromWithControlMessage(buf []byte) (n int, cm *ipv4
 		return 0, nil, nil, err
 	}
 	for {
+		gw.reads.enter()
 		n, cm, src, err = gw.conn.ReadFrom(buf)
+		gw.reads.leave()
 		if err != nil || len(buf) == 0 {
 			return
 		}

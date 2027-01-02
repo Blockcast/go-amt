@@ -57,6 +57,7 @@ type Gateway struct {
 	SilenceAnswer time.Duration
 	lastData      atomic.Time
 	dataMsgs      atomic.Uint64 // data messages, for the silence watch
+	reads         readGauge     // the caller's reads, for the silence watch
 	loopErr       atomic.Error
 
 	// Internal fields
@@ -767,6 +768,11 @@ func (g *Gateway) startKeepalive(relay string) {
 func (g *Gateway) silenceStep(w *silenceWatch) error {
 	g.handleMu.Lock()
 	defer g.handleMu.Unlock()
+	now := time.Now()
+	if g.reads.away(now) { // the caller's reads take the relay's answers, so silence says nothing
+		w.hold(now)
+		return nil
+	}
 	// Answered means a Query came after the probe; requestOut says nothing of a probe
 	// that was never sent (Discovering, or a Request the library refused).
 	answered := func(probeAt time.Time) bool { return g.queryAt.After(probeAt) }
@@ -781,7 +787,7 @@ func (g *Gateway) silenceStep(w *silenceWatch) error {
 			return err
 		}
 	}
-	switch w.step(time.Now(), g.lastData.Load(), g.dataMsgs.Load(), answered) {
+	switch w.step(now, g.lastData.Load(), g.dataMsgs.Load(), answered) {
 	case silenceRequest:
 		// From Querying the library refuses the Request; that is not a send error, and
 		// the watch goes on to the give-up, so it must not reach loopErr.
@@ -789,7 +795,11 @@ func (g *Gateway) silenceStep(w *silenceWatch) error {
 			w.unsent() // no probe went out, so the give-up clock must not run
 			return nil
 		}
-		return g.refreshMembershipLocked()
+		err := g.refreshMembershipLocked()
+		if err != nil {
+			w.hold(now) // nor here, and the next try comes after another SilenceLimit
+		}
+		return err
 	case silenceResend:
 		if C.amt_gateway_state(g.handle) == C.AMT_STATE_REQUESTING && g.outstanding.Load() != nil {
 			return g.writeRequestAgain()

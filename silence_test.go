@@ -2,6 +2,7 @@ package amt
 
 import (
 	"context"
+	"net"
 	"testing"
 	"time"
 )
@@ -158,5 +159,93 @@ func TestUnsentProbeIsRetriedWithoutStartingGiveUpClock(t *testing.T) {
 	w.unsent()
 	if a := w.step(t0.Add(10*time.Second), t0, 1, none); a != silenceRequest {
 		t.Errorf("got %v after an unsent probe, want a Request again, not a reconnect", a)
+	}
+}
+
+func TestSilenceWatchHeldStartsAnew(t *testing.T) {
+	t0 := time.Unix(1000, 0)
+	at := func(d time.Duration) time.Time { return t0.Add(d) }
+	never := func(time.Time) bool { return false }
+	w := newSilenceWatch(0, 0, 0)
+	w.step(t0, t0, 1, never)
+	if a := w.step(at(2*time.Second), t0, 1, never); a != silenceRequest {
+		t.Fatalf("2s quiet: %v", a)
+	}
+	// Held until 10s: neither the resend nor the give-up of that Request follows.
+	for d := 3 * time.Second; d <= 10*time.Second; d += silenceTick {
+		w.hold(at(d))
+	}
+	if a := w.step(at(11*time.Second), t0, 1, never); a != silenceNone {
+		t.Fatalf("1s after the hold: %v", a)
+	}
+	if a := w.step(at(12*time.Second), t0, 1, never); a != silenceRequest {
+		t.Fatalf("2s after the hold: %v", a)
+	}
+	w.disarm()
+	if a := w.step(at(time.Hour), t0, 1, never); a != silenceNone {
+		t.Fatalf("disarmed: %v", a)
+	}
+}
+
+// quickWatch makes the silence watch give up after about 1.6s.
+func quickWatch(rm *RelayManager) {
+	rm.config.SilenceLimit, rm.config.SilenceAnswer = 300*time.Millisecond, 300*time.Millisecond
+}
+
+// A tunnel that no subscription uses is not watched: its relay may be as silent as it likes.
+func TestSilenceWithoutSubscriptionIsNotProbed(t *testing.T) {
+	fr := newFakeRelay(t, withQueryIntervalCode(longQQIC))
+	rm := newTestManager(t, fr)
+	quickWatch(rm)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	t.Cleanup(cancel)
+	if err := rm.Open(ctx); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	liveFlow(t, fr, rm)
+	if err := rm.Unsubscribe(SubscriptionKey{Source: testHarnessSource, Group: testHarnessGroup, Port: testHarnessPort}); err != nil {
+		t.Fatalf("Unsubscribe: %v", err)
+	}
+	disc := fr.discoveries.Load()
+	fr.mute.Store(true)
+	time.Sleep(3 * time.Second)
+	if n := fr.discoveries.Load() - disc; n != 0 {
+		t.Errorf("%d Discoveries for a tunnel without a subscription", n)
+	}
+	if n := rm.silentDead.Load(); n != 0 {
+		t.Errorf("%d silence reconnects held against the relay", n)
+	}
+}
+
+// A callback that holds the read loop up leaves the relay's answers in the socket. That is
+// not the relay's silence.
+func TestSilenceWhileACallbackBlocksIsNotTheRelays(t *testing.T) {
+	fr := newFakeRelay(t, withQueryIntervalCode(longQQIC))
+	rm := newTestManager(t, fr)
+	quickWatch(rm)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	t.Cleanup(cancel)
+	if err := rm.Open(ctx); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	key := SubscriptionKey{Source: testHarnessSource, Group: testHarnessGroup, Port: testHarnessPort}
+	blocked, release := make(chan struct{}), make(chan struct{})
+	sub, err := rm.Subscribe(key, SubscriptionCallbacks{OnPacket: func([]byte, net.Addr) error {
+		close(blocked)
+		<-release
+		return nil
+	}})
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	waitFor(t, 5*time.Second, func() bool { return sub.State() == SubscriptionStateActive }, "the subscription")
+	disc := fr.discoveries.Load()
+	fr.SendData(key.Source, key.Group, key.Port, key.Port, []byte("data"))
+	<-blocked
+	time.Sleep(3 * time.Second)
+	close(release)
+	time.Sleep(time.Second) // a reconnect waits for the read loop, so its Discovery comes only now
+	if n := fr.discoveries.Load() - disc; n != 0 {
+		t.Errorf("%d Discoveries after a callback held the read loop up, want none: the relay answers", n)
 	}
 }

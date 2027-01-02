@@ -338,7 +338,8 @@ type RelayManagerConfig struct {
 	// that has not answered SilenceAnswer after the first one is taken for dead and the
 	// manager reconnects, which begins with a Discovery. Zero takes the defaults (2s and
 	// 3s), a negative SilenceLimit turns the check off. A flow that never had data is not
-	// checked. The keepalive interval, which the relay's Query replaces, does not matter.
+	// checked, nor one while nobody reads from the relay's socket. The keepalive interval,
+	// which the relay's Query replaces, does not matter.
 	SilenceLimit  time.Duration
 	SilenceAnswer time.Duration
 
@@ -448,6 +449,7 @@ type RelayManager struct {
 	// dataMsgs counts Multicast Data messages, for the silence watch: lastDataMessage
 	// is also set when a tunnel comes up.
 	dataMsgs       atomic.Uint64
+	reads          readGauge // readLoop's, which a callback can hold up
 	reconnectCount atomic.Uint64
 	// starved counts the reconnects for want of data since data last came or the
 	// other relays were asked, quietMoves how often they were asked for that
@@ -1521,7 +1523,9 @@ func (rm *RelayManager) readLoop(ctx context.Context, generation uint64) {
 		}
 
 		rm.receiveMu.Lock()
+		rm.reads.enter()
 		n, from, err := rm.transport.Receive(buffer)
+		rm.reads.leave()
 		rm.receiveMu.Unlock()
 		if err != nil {
 			if ctx.Err() != nil || rm.ctx.Err() != nil {
@@ -1756,8 +1760,17 @@ func (rm *RelayManager) keepaliveLoop(ctx context.Context, generation, droppedBe
 
 // silenceStep acts on the silence watch and reports whether the relay is dead.
 func (rm *RelayManager) silenceStep(w *silenceWatch) bool {
+	now := time.Now()
+	switch {
+	case rm.subscriptions.Size() == 0 && rm.pendingJoins.Size() == 0:
+		w.disarm() // nobody wants data
+		return false
+	case rm.reads.away(now): // a callback holds readLoop up, which takes the relay's answers
+		w.hold(now)
+		return false
+	}
 	answered := func(probeAt time.Time) bool { return rm.lastAnyMessage.Load().After(probeAt) }
-	switch w.step(time.Now(), rm.lastDataMessage.Load(), rm.dataMsgs.Load(), answered) {
+	switch w.step(now, rm.lastDataMessage.Load(), rm.dataMsgs.Load(), answered) {
 	case silenceRequest:
 		if _, err := rm.sendKeepalive(); err != nil {
 			w.unsent() // a probe never sent must not count as unanswered
@@ -2054,6 +2067,10 @@ func GetOrCreateRelayManager(relayAddr net.UDPAddr, config *RelayManagerConfig) 
 		}
 		state := rm.State()
 		if state == RelayStateActive {
+			if rm.config.SilenceLimit != cfg.SilenceLimit || rm.config.SilenceAnswer != cfg.SilenceAnswer {
+				slog.Warn("amt: this relay's tunnel keeps the silence times of its first connection", "relay", key,
+					"limit", rm.config.SilenceLimit, "answer", rm.config.SilenceAnswer)
+			}
 			return rm, nil
 		}
 		if state == RelayStateClosed || state == RelayStateError {
