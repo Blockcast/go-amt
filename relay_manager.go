@@ -452,8 +452,8 @@ type RelayManager struct {
 	reads          readGauge // readLoop's, which a callback can hold up
 	reconnectCount atomic.Uint64
 	// starved counts the reconnects for want of data since data last came or the
-	// other relays were asked, quietMoves how often they were asked for that
-	// since data last came; see forgetStarved.
+	// other relays were asked, unless the silence watch was why; quietMoves how
+	// often they were asked for that since data last came; see forgetStarved.
 	starved    atomic.Uint64
 	quietMoves atomic.Uint64
 	// silentDead counts the silence watch's reconnects, which data does not reset: a
@@ -1921,6 +1921,9 @@ func (rm *RelayManager) reconnectWithBackoff() {
 
 	// Only DRIAD can list others than failed.
 	attemptOthers := func(failed net.UDPAddr, silent bool) bool {
+		if !silent {
+			rm.starved.Store(0) // the others are asked because this relay does not answer at all
+		}
 		candidates, err := rm.relayCandidates()
 		if err != nil && rm.ctx.Err() == nil {
 			slog.Warn("amt: cannot look up other relays", "relay", failed.String(), "error", err)

@@ -1701,7 +1701,8 @@ func TestSilenceReconnectsMoveToAnotherRelay(t *testing.T) {
 // TestSilenceReconnectWithNoOtherRelayKeepsItsCount: a silence trigger that finds no
 // other relay ends nothing and backs nothing off.
 func TestSilenceReconnectWithNoOtherRelayKeepsItsCount(t *testing.T) {
-	rm := driadManager(t, make([]atomic.Bool, 1), newFakeRelay(t, withQueryIntervalCode(0x7f)))
+	down := make([]atomic.Bool, 1)
+	rm := driadManager(t, down, newFakeRelay(t, withQueryIntervalCode(0x7f)))
 	rm.silentDead.Store(rediscoverAfter)
 	rm.silentDeadAt.Store(time.Now())
 	rm.starved.Store(1)
@@ -1723,6 +1724,14 @@ func TestSilenceReconnectWithNoOtherRelayKeepsItsCount(t *testing.T) {
 	if n := rm.starved.Load(); n != 0 {
 		t.Errorf("starved = %d after its own trigger, want 0", n)
 	}
+
+	// So does a relay that does not answer at all.
+	rm.starved.Store(1)
+	down[0].Store(true)
+	done := inBackground(rm.reconnectWithBackoff)
+	waitFor(t, 5*time.Second, func() bool { return rm.starved.Load() == 0 }, "the end of the count, as the others were asked")
+	down[0].Store(false)
+	within(t, 5*time.Second, "the reconnect once the relay answers", done)
 }
 
 // TestStaleSilenceCountDoesNotTriggerASweep: a silence count older than

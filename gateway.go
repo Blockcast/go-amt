@@ -712,12 +712,11 @@ func (g *Gateway) startKeepalive(relay string) {
 					if g.leave.Load() {
 						continue
 					}
-					if err := g.silenceStep(watch); err != nil {
-						if time.Since(warnedAt) > time.Minute {
-							warnedAt = time.Now()
-							slog.Warn("amt: keepalive send failed", "relay", relay, "error", err)
-						}
-						g.loopErr.Store(err)
+					// Not into loopErr: the next try comes within seconds, and a reader may take
+					// an error for the end of the tunnel. What lasts, the keepalive reports.
+					if err := g.silenceStep(watch); err != nil && time.Since(warnedAt) > time.Minute {
+						warnedAt = time.Now()
+						slog.Warn("amt: keepalive send failed", "relay", relay, "error", err)
 					}
 				case <-stop:
 					timer.Stop()
@@ -793,15 +792,15 @@ func (g *Gateway) silenceStep(w *silenceWatch) error {
 	}
 	switch w.step(now, g.lastData.Load(), g.dataMsgs.Load(), answered) {
 	case silenceRequest:
-		// From Querying the library refuses the Request; that is not a send error, and
-		// the watch goes on to the give-up, so it must not reach loopErr.
+		// From Querying the library refuses the Request. That is no send error, and no
+		// probe went out, so the give-up clock must not run: the next step tries again.
 		if C.amt_gateway_state(g.handle) == C.AMT_STATE_QUERYING {
-			w.unsent() // no probe went out, so the give-up clock must not run
+			w.unsent()
 			return nil
 		}
 		err := g.refreshMembershipLocked()
 		if err != nil {
-			w.hold(now) // nor here, and the next try comes after another SilenceLimit
+			w.hold(now) // no probe went out here either; the next try comes after another SilenceLimit
 		}
 		return err
 	case silenceResend:

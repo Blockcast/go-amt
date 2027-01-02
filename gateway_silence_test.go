@@ -4,6 +4,7 @@ package amt
 
 import (
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -219,6 +220,36 @@ func TestGatewayKeepsItsRelayWhileNobodyReads(t *testing.T) {
 			waitFor(t, 4*time.Second, func() bool { return fr.discoveries.Load() > disc }, "a Discovery, now that somebody reads and the relay is dead")
 		})
 	}
+}
+
+// A probe that cannot be sent is not the reader's error: the next one follows within seconds.
+func TestGatewayFailedProbeDoesNotReachTheReader(t *testing.T) {
+	fr := newFakeRelay(t, withQueryIntervalCode(longQQIC))
+	mc := tunnelMulticastConn(t, fr, func(mc *MulticastConn) {
+		mc.SilenceLimit, mc.SilenceAnswer = 300*time.Millisecond, 300*time.Millisecond
+	})
+	t.Cleanup(func() { _ = mc.Close() })
+	read := func() {
+		t.Helper()
+		buf := make([]byte, 1500)
+		if n, _, err := mc.ReadFrom(buf); err != nil || string(buf[:n]) != "data" {
+			t.Fatalf("read %q, %v", buf[:n], err)
+		}
+	}
+	send := func() { fr.SendData(fragSource, fragGroup, fragPort, fragPort, []byte("data")) }
+	send()
+	read()
+	logs := captureLogs(t)
+	if err := mc.amtGw.conn.SetWriteDeadline(time.Unix(1, 0)); err != nil { // no send works, every read does
+		t.Fatal(err)
+	}
+	time.AfterFunc(1500*time.Millisecond, send)
+	read() // after a silence with Requests that failed
+	if n := strings.Count(logs.String(), "keepalive send failed"); n != 1 {
+		t.Errorf("%d log lines about the failed Requests, want one", n)
+	}
+	send()
+	read()
 }
 
 // A Request that cannot be sent starts no give-up clock.
