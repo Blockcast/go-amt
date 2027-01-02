@@ -790,6 +790,9 @@ func (mc *MulticastConn) ReadFromWithControlMessage(buf []byte) (n int, cm *ipv4
 	if err := gw.loopErr.Swap(nil); err != nil {
 		return 0, nil, nil, err
 	}
+	// Counted like ReadBatch: the silence watch must know a reader is inside.
+	gw.reading.Add(1)
+	defer func() { gw.readExit.Store(time.Now()); gw.reading.Add(-1) }()
 	for {
 		n, cm, src, err = gw.conn.ReadFrom(buf)
 		if err != nil || len(buf) == 0 {

@@ -57,7 +57,7 @@ type Gateway struct {
 	SilenceAnswer time.Duration
 	lastData      atomic.Time
 	dataMsgs      atomic.Uint64 // data messages, for the silence watch
-	// reading counts callers inside ReadBatch; readExit is when one last left. A Query
+	// reading counts callers inside ReadBatch or ReadFrom; readExit is when one last left. A Query
 	// is answered only there, so silence while nobody reads says nothing of the relay.
 	reading  atomic.Int32
 	readExit atomic.Time
