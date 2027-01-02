@@ -1682,6 +1682,7 @@ func TestSilenceReconnectsMoveToAnotherRelay(t *testing.T) {
 		rm.silentDeadAt.Store(time.Now())
 		rm.forgetStarved() // the burst that re-arms the watch
 	}
+	rm.starved.Store(1)
 	if n := rm.silentDead.Load(); n != rediscoverAfter {
 		t.Fatalf("data reset the silence reconnects: %d", n)
 	}
@@ -1692,6 +1693,9 @@ func TestSilenceReconnectsMoveToAnotherRelay(t *testing.T) {
 	if n := rm.silentDead.Load(); n != 0 {
 		t.Errorf("the new relay starts with %d silence reconnects against it", n)
 	}
+	if n := rm.starved.Load(); n != 0 {
+		t.Errorf("the new relay starts with %d starved reconnects against it", n)
+	}
 }
 
 // TestSilenceReconnectWithNoOtherRelayKeepsItsCount: a silence trigger that finds no
@@ -1700,12 +1704,24 @@ func TestSilenceReconnectWithNoOtherRelayKeepsItsCount(t *testing.T) {
 	rm := driadManager(t, make([]atomic.Bool, 1), newFakeRelay(t, withQueryIntervalCode(0x7f)))
 	rm.silentDead.Store(rediscoverAfter)
 	rm.silentDeadAt.Store(time.Now())
+	rm.starved.Store(1)
 	within(t, 5*time.Second, "the reconnect", inBackground(rm.reconnectWithBackoff))
 	if n := rm.silentDead.Load(); n != rediscoverAfter {
 		t.Errorf("silentDead = %d after no move, want %d", n, rediscoverAfter)
 	}
+	if n := rm.starved.Load(); n == 0 {
+		t.Error("the silence trigger ended the count of starved reconnects, which is not its own")
+	}
 	if m := rm.quietMoves.Load(); m != 0 {
 		t.Errorf("quietMoves = %d, want 0 for a silence trigger", m)
+	}
+
+	// A starved trigger that finds no other relay ends its own count: the next one needs as many again.
+	rm.silentDead.Store(0)
+	rm.starved.Store(rediscoverAfter)
+	within(t, 5*time.Second, "the starved reconnect", inBackground(rm.reconnectWithBackoff))
+	if n := rm.starved.Load(); n != 0 {
+		t.Errorf("starved = %d after its own trigger, want 0", n)
 	}
 }
 

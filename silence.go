@@ -82,7 +82,7 @@ func newSilenceWatch(limit, answer time.Duration, count uint64) *silenceWatch {
 
 // unsent takes back a Request that could not be sent, so the next step tries again
 // and the give-up clock starts only once a probe is out.
-func (s *silenceWatch) unsent() { s.probeAt = time.Time{} }
+func (s *silenceWatch) unsent() { s.probeAt, s.resent = time.Time{}, false }
 
 // hold starts the silence anew at now, without a Request for it.
 func (s *silenceWatch) hold(now time.Time) {

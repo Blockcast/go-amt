@@ -680,6 +680,7 @@ func (g *Gateway) startKeepalive(relay string) {
 		// logging filtered out precisely when it is needed.
 		// named is whether the warning of this stall has named a dropped sender.
 		var stalled, named bool
+		var warnedAt time.Time // of a Request of the silence watch that failed, which one can do every SilenceLimit
 		tick := time.NewTicker(silenceTick)
 		defer tick.Stop()
 		for {
@@ -712,7 +713,10 @@ func (g *Gateway) startKeepalive(relay string) {
 						continue
 					}
 					if err := g.silenceStep(watch); err != nil {
-						slog.Warn("amt: keepalive send failed", "relay", relay, "error", err)
+						if time.Since(warnedAt) > time.Minute {
+							warnedAt = time.Now()
+							slog.Warn("amt: keepalive send failed", "relay", relay, "error", err)
+						}
 						g.loopErr.Store(err)
 					}
 				case <-stop:
