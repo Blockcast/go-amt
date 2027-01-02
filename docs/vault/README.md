@@ -61,7 +61,7 @@ https://github.com/Blockcast/docs-vault/wiki/go-amt#2-where-it-sits
 |---|---|---|
 | `MulticastConn` | one group, as a `net.PacketConn`. Blockcast's multicast sender and receiver use this one | `type MulticastConn struct {` (`conn.go:35`) |
 | `ManagedConn` | the same, and it also works without cgo. `blockcast-shreds`, `txfeed-sub` and the phones use it | `type ManagedConn struct {` (`managed_conn.go:26`) |
-| `RelayManager` | one tunnel to one relay. All `ManagedConn` of a process that name the same relay share it | `one per relay address` (`relay_manager.go:1948`) |
+| `RelayManager` | one tunnel to one relay. All `ManagedConn` of a process that name the same relay share it | `one per relay address` (`relay_manager.go:2046`) |
 | `DiscoverRelays` | finds the relays of a multicast source in DNS (3.4) | `func DiscoverRelays(ctx context.Context, config DRIADConfig)` (`driad.go:144`) |
 | `SetForcedReceiveBuffer` | raises a socket's receive buffer, and says so if the kernel gave less | `func SetForcedReceiveBuffer(fd int, bytes int) error` (`sockbuf_linux.go:20`) |
 | `WriteSegments`, `EnableGRO` | many datagrams in one system call, to send and to receive. On `ErrSegmentsUnsupported` or `ErrGROUnsupported`, go on without. After `EnableGRO`, one read slot can hold several datagrams: split it with `SegmentSize` | `func SegmentSize(oob []byte) int` (`gro.go:67`) |
@@ -73,7 +73,7 @@ https://github.com/Blockcast/docs-vault/wiki/go-amt#2-where-it-sits
 |---|---|---|
 | Linux or macOS with cgo | the real one. Its IPv4 tunnel is `Gateway`, on the Rust library. Its IPv6 tunnel is a `ManagedConn` | `&& cgo && !purego` (`conn.go:1`) |
 | Android, iOS | a wrapper around `ManagedConn` | `return &ManagedConn{` (`conn_managed.go:9`) |
-| `CGO_ENABLED=0`, or the tag `purego` | a stub. It compiles, and `Open` always fails | `multicast connections require CGO; rebuild with CGO_ENABLED=1` (`conn_nocgo.go:47`) |
+| `CGO_ENABLED=0`, or the tag `purego` | a stub. It compiles, and `Open` always fails | `multicast connections require CGO; rebuild with CGO_ENABLED=1` (`conn_nocgo.go:50`) |
 
 So there are two IPv4 tunnels, `Gateway` and `RelayManager`. A fix in one does not fix the other.
 
@@ -81,14 +81,14 @@ So there are two IPv4 tunnels, `Gateway` and `RelayManager`. A fix in one does n
 
 | Field | What it does, and what unset means | Cited |
 |---|---|---|
-| `IFace`, `SrcAddr` | set both. A `MulticastConn` with a relay and no `IFace` can panic. A `ManagedConn` without `SrcAddr` does not open | `AMT source and group must be addresses of one family` (`managed_conn.go:278`) |
+| `IFace`, `SrcAddr` | set both. A `MulticastConn` with a relay and no `IFace` can panic. A `ManagedConn` without `SrcAddr` does not open | `AMT source and group must be addresses of one family` (`managed_conn.go:283`) |
 | `RelayAddr` | the relay. Unset means native only. So does a relay of the other IP family than the group | `return (relay.IP.To4() != nil) == group.Is4()` (`amtmode.go:19`) |
 | `Mode` | unset is `AMTModeAuto`: native first, then the tunnel. `AMTModeNative` never tunnels. `AMTModeTunnel` never tries native, but does if there is no relay | `AMTModeAuto AMTMode = iota` (`amtmode.go:54`) |
 | `ProbeWindow` | how long to wait for a native packet. **Anything below 10 seconds becomes 10 seconds**, unset too. `ManagedConn` (and so phones) keeps a value of 1 second or more, if set here rather than through `Timeout` | `if window < MinUsefulProbeWindow {` (`amtmode.go:158`) |
 | `RelayHandshakeTimeout` | how long the relay may take to answer. **Below 2 seconds counts as unset**, and unset is 10 seconds | `if timeout < MinRelayHandshakeTimeout {` (`amtmode.go:100`) |
 | `Timeout` | deprecated. It fills whichever of the two above is unset | `if probeWindow == 0 {` (`amtmode.go:31`) |
 | `EnableDRIAD` | find the relay in DNS. Used only when no usable `RelayAddr` is set. It counts as a relay, so `Mode` applies: native first in auto, only native in `AMTModeNative`, only the tunnel in `AMTModeTunnel` | `planProbe(mode, hasRelay \|\| enableDRIAD, probeWindow)` (`amtmode.go:221`) |
-| the same, on the real `MulticastConn` | `Open` fails, unless a `RelayAddr` is set too | `EnableDRIAD is only supported by the managed mobile path` (`conn.go:132`) |
+| the same, on the real `MulticastConn` | `Open` fails, unless a `RelayAddr` is set too | `EnableDRIAD is only supported by the managed mobile path` (`conn.go:140`) |
 | `Filter` | a packet filter on the native Linux socket. Refused when the plan could end in a tunnel, and on phones. macOS ignores it | `Filter requires AMTModeNative or no relay` (`amtmode.go:25`) |
 | `RcvBufBytes`, `SndBufBytes` | the socket buffers. Without `CAP_NET_ADMIN` the kernel's `rmem_max` or `wmem_max` is the limit, and a warning is logged | `slog.Warn("amt: udp receive buffer clamped",` (`sockbuf.go:63`) |
 
@@ -99,22 +99,25 @@ timeout are in use, look for `relay=` and `timeout=` in the log line `amt: start
 ### 3.3 What a caller must know
 
 - **`MulticastConn.Open` returns before the path is decided**, when a relay is set and native may be tried. The wait for a
-  native packet runs in the background: `go mc.probeNativeV4(plan.Window)` (`conn.go:268`). Until it ends, `IsUsingTunnel()`
+  native packet runs in the background: `go mc.probeNativeV4(plan.Window)` (`conn.go:276`). Until it ends, `IsUsingTunnel()`
   says false. `ManagedConn.Open` waits for the result instead.
 - **If the system refuses the native join, `MulticastConn.Open` fails** and does not try the tunnel, for example because `SrcAddr` is not an
-  address of `IFace`: `failed to create conn %s on %s` (`conn.go:243`). A `ManagedConn` goes on to the relay.
+  address of `IFace`: `failed to create conn %s on %s` (`conn.go:251`). A `ManagedConn` goes on to the relay.
 - **One native packet in that window settles it.** If native stops later, the library does not start the tunnel. On a
-  `ManagedConn` the caller can: `func (mc *ManagedConn) MoveToTunnel(` (`managed_conn.go:366`).
+  `ManagedConn`, and on the `MulticastConn` of Android and iOS, the caller can: `func (mc *ManagedConn) MoveToTunnel(` (`managed_conn.go:372`).
 - **A failed handshake is not tried again** until the caller closes the connection and opens a new one. `ManagedConn.Open`
   returns the error. So does `MulticastConn.Open` with `AMTModeTunnel`. In auto mode an IPv4 `MulticastConn` only logs it: `IsUsingTunnel()` says true, a read that was waiting goes on
-  waiting, and a new read gets "use of closed network connection". After a successful handshake, a silent relay is asked again and again. Only a
-  `ManagedConn` that found its relay in DNS moves to another address: it asks DNS again after three failed attempts,
-  or after three reconnects in a row for want of data with a group subscribed (twice as many after each such move, up to 48, until data comes), `const rediscoverAfter = 3` (`relay_manager.go:1745`).
+  waiting, and a new read gets "use of closed network connection". After a successful handshake, a silent relay is asked again and again.
+- **When data came through the tunnel and stops for 2 seconds, the library asks the relay.** One that does not answer within about 3 seconds more
+  counts as dead, and the library starts a new handshake: `DefaultSilenceLimit = 2 * time.Second` (`silence.go:15`). The fields
+  `SilenceLimit` and `SilenceAnswer` change the two times. A relay that answers is kept: then only the source is silent.
+- **Only a `ManagedConn` that found its relay in DNS moves to another address.** It asks DNS again after three failed attempts,
+  after three such deaths with at most 10 minutes from one to the next, or after three reconnects in a row for want of data with a group subscribed (twice as many after each such move, up to 48, until data comes), `const rediscoverAfter = 3` (`relay_manager.go:1820`).
 - **From the tunnel back to native:** an IPv4 `MulticastConn` goes back at the first native packet,
-  `mc.watchNativeV4()` (`conn.go:327`). IPv6 and `ManagedConn` do not go back.
-- **A tunnel cannot send:** `write not implemented for managed AMT tunnel` (`conn.go:853`).
+  `mc.watchNativeV4()` (`conn.go:335`). IPv6 and `ManagedConn` do not go back.
+- **A tunnel cannot send:** `write not implemented for managed AMT tunnel` (`conn.go:870`).
 - **`ManagedConn` keeps 100 tunnel packets** for a slow reader and drops the rest without a word:
-  `mc.readBuffer = make(chan *DataPacket, 100)` (`managed_conn.go:153`).
+  `mc.readBuffer = make(chan *DataPacket, 100)` (`managed_conn.go:158`).
 
 ### 3.4 Finding a relay: DRIAD (RFC 8777)
 
@@ -235,10 +238,10 @@ look at this one and all others yourself.
 **Is your change in a program?** `go version -m <program> | grep go-amt` prints a version like `v0.5.1-0.<date>-<commit>`, or a tag. Then,
 in this repo: `git merge-base --is-ancestor <your commit> <that commit or tag> && echo yes`.
 
-**See a tunnel in the log:** `amt: starting relay handshake` (`gateway.go:465`), in auto mode after 10 seconds or more without a
-native packet, then `amt: relay handshake complete` (`gateway.go:601`) or `amt: relay handshake failed` (`gateway.go:439`). **An IPv6
+**See a tunnel in the log:** `amt: starting relay handshake` (`gateway.go:478`), in auto mode after 10 seconds or more without a
+native packet, then `amt: relay handshake complete` (`gateway.go:614`) or `amt: relay handshake failed` (`gateway.go:452`). **An IPv6
 tunnel and a `ManagedConn` log none of the three,** so there an empty log proves nothing. In code, ask
-`func (mc *ManagedConn) Stats()` (`managed_conn.go:906`), or on a `MulticastConn` `IsUsingTunnel()`: it has no `Stats`.
+`func (mc *ManagedConn) Stats()` (`managed_conn.go:912`), or on a `MulticastConn` `IsUsingTunnel()`: it has no `Stats`.
 
 **Blockcast staff:** how a change reaches the sender and the receiver, what runs now and how to go back is in the wiki, on the pages
 [multicast](https://github.com/Blockcast/docs-vault/wiki/multicast#5-deployment) and
@@ -246,9 +249,9 @@ tunnel and a `ManagedConn` log none of the three,** so there an empty log proves
 
 ## 6. Code map
 
-| Path | Go files, with tests | What is there |
+| Path | Go files, with tests (2027-01-02) | What is there |
 |---|---|---|
-| root | 131 | package `amt`. Start at `amtmode.go`, which holds the whole decision between native and tunnel without a socket |
+| root | 135 | package `amt`. Start at `amtmode.go`, which holds the whole decision between native and tunnel without a socket |
 | `conn.go`, `gateway.go` | – | the real `MulticastConn`, and its IPv4 tunnel on the Rust library |
 | `managed_conn*.go`, `relay_manager.go`, `transport*.go`, `protocol_*.go`, `fragment.go` | – | the tunnel of `ManagedConn` and of IPv6. With cgo it uses Rust, `protocol_cgo.go`; without, `protocol_pure.go` |
 | `listen_*.go`, `probe.go`, `sockbuf*.go` | – | native joins per system, the wait for a first packet, socket buffers |
