@@ -43,3 +43,30 @@ func TestGatewaySilentLiveFlowRediscovers(t *testing.T) {
 		t.Errorf("no Request before the Discovery")
 	}
 }
+
+// A Discovery lost after a silence reconnect is sent again within seconds, not left
+// to the keepalive interval.
+func TestGatewaySilenceRediscoveryIsRetried(t *testing.T) {
+	fr := newFakeRelay(t, withQueryIntervalCode(longQQIC))
+	addr := fr.Addr()
+	gw := &Gateway{
+		RelayAddr:  &addr,
+		GroupAddr:  net.ParseIP("232.0.0.1"),
+		SourceAddr: net.ParseIP("192.0.2.1"),
+		MTU:        1500,
+		Timeout:    5 * time.Second,
+	}
+	if err := gw.Open(); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer gw.abortOpen()
+	gw.lastData.Store(time.Now())
+	gw.dataMsgs.Add(1)
+
+	disc := fr.discoveries.Load()
+	fr.mute.Store(true)
+	waitFor(t, 8*time.Second, func() bool { return fr.discoveries.Load() > disc }, "the reconnect's Discovery")
+	fr.mute.Store(false) // that Discovery is lost; the relay is back
+	reqs := fr.requests.Load()
+	waitFor(t, 4*time.Second, func() bool { return fr.requests.Load() > reqs }, "a Request after the resent Discovery")
+}

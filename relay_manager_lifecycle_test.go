@@ -1667,3 +1667,28 @@ func TestSilentRelaysAreTriedInTurn(t *testing.T) {
 	reconnect(16*rediscoverAfter-1, 0)
 	reconnect(16*rediscoverAfter, 1)
 }
+
+// TestSilenceReconnectsMoveToAnotherRelay: a relay that bursts after each silence
+// reconnect resets starved by its data, so the silence reconnects have a count of
+// their own, which data does not reset.
+func TestSilenceReconnectsMoveToAnotherRelay(t *testing.T) {
+	relays := []*fakeRelay{
+		newFakeRelay(t, withQueryIntervalCode(0x7f)),
+		newFakeRelay(t, withListenAddress(net.IPv4(127, 0, 0, 2)), withQueryIntervalCode(0x7f)),
+	}
+	rm := driadManager(t, make([]atomic.Bool, 2), relays...)
+	for range rediscoverAfter {
+		rm.silentDead.Add(1)
+		rm.forgetStarved() // the burst that re-arms the watch
+	}
+	if n := rm.silentDead.Load(); n != rediscoverAfter {
+		t.Fatalf("data reset the silence reconnects: %d", n)
+	}
+	within(t, 5*time.Second, "the reconnect", inBackground(rm.reconnectWithBackoff))
+	if got := rm.config.TransportConfig.RelayAddr.IP; !got.Equal(relays[1].loopback()) {
+		t.Fatalf("after %d silence reconnects at %v, want %v", rediscoverAfter, got, relays[1].loopback())
+	}
+	if n := rm.silentDead.Load(); n != 0 {
+		t.Errorf("the new relay starts with %d silence reconnects against it", n)
+	}
+}

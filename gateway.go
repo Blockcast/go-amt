@@ -95,6 +95,10 @@ type Gateway struct {
 	nonces     nonceWatch
 	requestOut bool
 	queryAt    time.Time // when the last Query came, for the silence watch
+	// rediscoverAt and rediscoverTries (guarded by handleMu) date the Discovery a silence
+	// reconnect sent and count its resends, so a lost one is not left to the keepalive.
+	rediscoverAt    time.Time
+	rediscoverTries int
 	// relayDest is the unicast relay address taken from the Relay
 	// Advertisement, nil until one names another address than RelayAddr. See dest.
 	//
@@ -766,6 +770,15 @@ func (g *Gateway) silenceStep(w *silenceWatch) error {
 	// Answered means a Query came after the probe; requestOut says nothing of a probe
 	// that was never sent (Discovering, or a Request the library refused).
 	answered := func(probeAt time.Time) bool { return g.queryAt.After(probeAt) }
+	if !g.rediscoverAt.IsZero() {
+		switch {
+		case C.amt_gateway_state(g.handle) != C.AMT_STATE_DISCOVERING || g.outstanding.Load() == nil || g.rediscoverTries >= maxRediscoverResends:
+			g.rediscoverAt = time.Time{}
+		case time.Since(g.rediscoverAt) >= handshakeRetransmit:
+			g.rediscoverAt, g.rediscoverTries = time.Now(), g.rediscoverTries+1
+			return g.writeRequestAgain()
+		}
+	}
 	switch w.step(time.Now(), g.lastData.Load(), g.dataMsgs.Load(), answered) {
 	case silenceRequest:
 		// From Querying the library refuses the Request; that is not a send error, and
@@ -782,10 +795,15 @@ func (g *Gateway) silenceStep(w *silenceWatch) error {
 		slog.Warn("amt: live flow silent and relay not answering, re-sending discovery", "relay", relayAddrString(g.RelayAddr))
 		g.saveGoodbye()
 		C.amt_gateway_reset(g.handle)
+		g.rediscoverAt, g.rediscoverTries = time.Now(), 0
 		return g.sendDiscovery()
 	}
 	return nil
 }
+
+// maxRediscoverResends bounds the resends of a silence reconnect's Discovery; after
+// that the keepalive's idle path takes over.
+const maxRediscoverResends = 5
 
 // refreshMembership re-sends the tunnel's Request from Active: RFC 7450
 // section 4.2.1.2's periodic Request/Query cycle (step 12), which is also how
