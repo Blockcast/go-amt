@@ -682,7 +682,7 @@ func (g *Gateway) startKeepalive(relay string) {
 		// line every intervalTime forever, which is the kind of noise that gets
 		// logging filtered out precisely when it is needed.
 		// named is whether the warning of this stall has named a dropped sender.
-		var stalled, named bool
+		var stalled, named, silenceErrLogged bool // silenceErrLogged: this send outage has logged
 		tick := time.NewTicker(silenceTick)
 		defer tick.Stop()
 		for {
@@ -715,8 +715,13 @@ func (g *Gateway) startKeepalive(relay string) {
 						continue
 					}
 					if err := g.silenceStep(watch); err != nil {
-						slog.Warn("amt: keepalive send failed", "relay", relay, "error", err)
+						if !silenceErrLogged { // a persistent error would otherwise log every tick
+							slog.Warn("amt: keepalive send failed", "relay", relay, "error", err)
+							silenceErrLogged = true
+						}
 						g.loopErr.Store(err)
+					} else {
+						silenceErrLogged = false
 					}
 				case <-stop:
 					timer.Stop()

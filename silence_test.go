@@ -160,3 +160,24 @@ func TestUnsentProbeIsRetriedWithoutStartingGiveUpClock(t *testing.T) {
 		t.Errorf("got %v after an unsent probe, want a Request again, not a reconnect", a)
 	}
 }
+
+// A probe taken back (the app stalled mid-probe) must get its same-nonce resend again.
+func TestSilenceWatchUnsentRearmsResend(t *testing.T) {
+	t0 := time.Unix(1000, 0)
+	never := func(time.Time) bool { return false }
+	w := newSilenceWatch(0, 0, 0)
+	w.step(t0, t0, 1, never)
+	now := t0.Add(2 * time.Second)
+	w.step(now, t0, 1, never) // Request
+	if a := w.step(now.Add(time.Second), t0, 1, never); a != silenceResend {
+		t.Fatalf("first resend: %v", a)
+	}
+	w.unsent()
+	later := now.Add(10 * time.Second)
+	if a := w.step(later, t0, 1, never); a != silenceRequest {
+		t.Fatalf("after unsent: %v", a)
+	}
+	if a := w.step(later.Add(time.Second), t0, 1, never); a != silenceResend {
+		t.Fatalf("resend after unsent: %v", a)
+	}
+}
