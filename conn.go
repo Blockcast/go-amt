@@ -628,6 +628,8 @@ func (mc *MulticastConn) ReadBatch(ms []ipv4.Message, flags int) (int, error) {
 	if err := gw.loopErr.Swap(nil); err != nil {
 		return 0, err
 	}
+	gw.reading.Add(1)
+	defer func() { gw.readExit.Store(time.Now()); gw.reading.Add(-1) }()
 	N, err := gw.conn.ReadBatch(ms, flags)
 	if err != nil {
 		return 0, fmt.Errorf("error reading from connection: %w", err)

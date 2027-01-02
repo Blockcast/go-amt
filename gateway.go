@@ -57,7 +57,11 @@ type Gateway struct {
 	SilenceAnswer time.Duration
 	lastData      atomic.Time
 	dataMsgs      atomic.Uint64 // data messages, for the silence watch
-	loopErr       atomic.Error
+	// reading counts callers inside ReadBatch; readExit is when one last left. A Query
+	// is answered only there, so silence while nobody reads says nothing of the relay.
+	reading  atomic.Int32
+	readExit atomic.Time
+	loopErr  atomic.Error
 
 	// Internal fields
 	handle C.amt_gateway_handle_t
@@ -780,6 +784,12 @@ func (g *Gateway) silenceStep(w *silenceWatch) error {
 			_, err := g.conn.WriteTo(*g.outstanding.Load(), g.cm, g.RelayAddr)
 			return err
 		}
+	}
+	// The app is not reading (GC pause, backpressure): a Query would sit unread, so do
+	// not count this silence against the relay; start the probe afresh once it reads.
+	if at := g.readExit.Load(); g.reading.Load() == 0 && !at.IsZero() && time.Since(at) > w.limit {
+		w.unsent()
+		return nil
 	}
 	switch w.step(time.Now(), g.lastData.Load(), g.dataMsgs.Load(), answered) {
 	case silenceRequest:
