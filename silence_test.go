@@ -146,3 +146,17 @@ func TestQuietFlowThatNeverHadDataIsNotProbed(t *testing.T) {
 		t.Errorf("%d Discoveries for a flow that never had data", n)
 	}
 }
+
+func TestUnsentProbeIsRetriedWithoutStartingGiveUpClock(t *testing.T) {
+	w := newSilenceWatch(time.Second, 3*time.Second, 0)
+	t0 := time.Now()
+	none := func(time.Time) bool { return false }
+	w.step(t0, t0, 1, none) // data seen: armed
+	if a := w.step(t0.Add(2*time.Second), t0, 1, none); a != silenceRequest {
+		t.Fatalf("got %v, want a Request", a)
+	}
+	w.unsent()
+	if a := w.step(t0.Add(10*time.Second), t0, 1, none); a != silenceRequest {
+		t.Errorf("got %v after an unsent probe, want a Request again, not a reconnect", a)
+	}
+}
