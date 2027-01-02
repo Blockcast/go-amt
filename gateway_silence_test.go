@@ -48,20 +48,19 @@ func TestGatewaySilentLiveFlowRediscovers(t *testing.T) {
 // to the keepalive interval.
 func TestGatewaySilenceRediscoveryIsRetried(t *testing.T) {
 	fr := newFakeRelay(t, withQueryIntervalCode(longQQIC))
-	addr := fr.Addr()
-	gw := &Gateway{
-		RelayAddr:  &addr,
-		GroupAddr:  net.ParseIP("232.0.0.1"),
-		SourceAddr: net.ParseIP("192.0.2.1"),
-		MTU:        1500,
-		Timeout:    5 * time.Second,
-	}
-	if err := gw.Open(); err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	defer gw.abortOpen()
-	gw.lastData.Store(time.Now())
-	gw.dataMsgs.Add(1)
+	mc := tunnelMulticastConn(t, fr)
+	t.Cleanup(func() { _ = mc.Close() })
+	// The Advertisement is handled by whoever reads the connection.
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			if _, _, err := mc.ReadFrom(buf); err != nil {
+				return
+			}
+		}
+	}()
+	mc.amtGw.lastData.Store(time.Now())
+	mc.amtGw.dataMsgs.Add(1)
 
 	disc := fr.discoveries.Load()
 	fr.mute.Store(true)
