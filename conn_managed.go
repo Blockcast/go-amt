@@ -19,6 +19,8 @@ func (mc *MulticastConn) newManagedConn() *ManagedConn {
 		Timestamp:             mc.Timestamp,
 		RcvBufBytes:           mc.RcvBufBytes,
 		SndBufBytes:           mc.SndBufBytes,
+		SilenceLimit:          mc.SilenceLimit,
+		SilenceAnswer:         mc.SilenceAnswer,
 		Mode:                  mc.Mode,
 		EnableDRIAD:           mc.EnableDRIAD,
 		DNSServers:            append([]string(nil), mc.DNSServers...),

@@ -56,6 +56,12 @@ type MulticastConn struct {
 	// SndBufBytes is the send-side counterpart of RcvBufBytes.
 	SndBufBytes int
 
+	// SilenceLimit and SilenceAnswer time the probe of a live flow that goes quiet;
+	// see Gateway. Zero uses the 2s/3s defaults, a negative SilenceLimit turns it off
+	// (a source that pauses for longer than 2s would otherwise get a Request).
+	SilenceLimit  time.Duration
+	SilenceAnswer time.Duration
+
 	// Mode selects native-vs-tunnel. The zero value (AMTModeAuto) keeps the
 	// historical inference, where a configured RelayAddr makes the native join
 	// provisional. Set it explicitly to stop a relay address that was inherited
@@ -457,6 +463,9 @@ func (mc *MulticastConn) openTunnel() (err error) {
 		RcvBufBytes: mc.RcvBufBytes,
 		SndBufBytes: mc.SndBufBytes,
 		Timeout:     gatewayOpenTimeout(relayHandshakeTimeout),
+
+		SilenceLimit:  mc.SilenceLimit,
+		SilenceAnswer: mc.SilenceAnswer,
 	}
 	if mc.SrcAddr.IsValid() && !mc.SrcAddr.IsUnspecified() {
 		gw.SourceAddr = mc.SrcAddr.AsSlice()

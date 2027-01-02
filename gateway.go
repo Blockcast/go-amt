@@ -768,8 +768,11 @@ func (g *Gateway) silenceStep(w *silenceWatch) error {
 	answered := func(probeAt time.Time) bool { return g.queryAt.After(probeAt) }
 	switch w.step(time.Now(), g.lastData.Load(), g.dataMsgs.Load(), answered) {
 	case silenceRequest:
-		// Not refreshMembership, which returns what the state allows: from Querying
-		// the Request is refused, and the watch then goes on to the give-up.
+		// From Querying the library refuses the Request; that is not a send error, and
+		// the watch goes on to the give-up, so it must not reach loopErr.
+		if C.amt_gateway_state(g.handle) == C.AMT_STATE_QUERYING {
+			return nil
+		}
 		return g.refreshMembershipLocked()
 	case silenceResend:
 		if C.amt_gateway_state(g.handle) == C.AMT_STATE_REQUESTING && g.outstanding.Load() != nil {

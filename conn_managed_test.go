@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"reflect"
 	"testing"
+	"time"
 )
 
 // The cgo lane runs this; the mobile lane only type-checks it, and runs the
@@ -34,5 +35,14 @@ func TestMulticastConnForwardsDRIADResolvers(t *testing.T) {
 	}
 	if managed.DoHServers[0] != "https://doh.example/dns-query" {
 		t.Fatalf("ManagedConn.DoHServers aliases caller slice: %v", managed.DoHServers)
+	}
+}
+
+func TestMulticastConnForwardsSilenceTimes(t *testing.T) {
+	conn := &MulticastConn{GroupAddr: netip.MustParseAddr("232.1.2.3"), GroupPort: 8000,
+		SilenceLimit: -1, SilenceAnswer: 5 * time.Second}
+	managed := conn.newManagedConn()
+	if managed.SilenceLimit != -1 || managed.SilenceAnswer != 5*time.Second {
+		t.Fatalf("ManagedConn silence = %v/%v", managed.SilenceLimit, managed.SilenceAnswer)
 	}
 }
